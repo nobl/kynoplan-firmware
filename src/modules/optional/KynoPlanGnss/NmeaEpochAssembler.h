@@ -1,9 +1,12 @@
 #pragma once
 
-#if defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)
+#if defined(KYNOPLAN_GNSS_STREAM)
 
 #include <stddef.h>
 #include <stdint.h>
+
+namespace kynoplan
+{
 
 // Why an epoch was closed and emitted.
 enum class GnssEpochClose : uint8_t { COMPLETE = 0, SUPERSEDED = 1, TIMEOUT = 2 };
@@ -50,9 +53,8 @@ struct NmeaEpochStats {
     uint32_t queueOverflows;   // epochs dropped (oldest first) because the output queue was full
 };
 
-// Choose epochs on a UTC-second grid: 1000 = every, 2000 = even seconds, 5000 = seconds % 5 == 0.
-// periodMs is rounded to whole seconds (minimum 1); the fractional part of the fix time is ignored.
-// Receivers above 1 Hz are out of scope: every epoch within a selected second passes.
+// Epochs on a UTC-second grid (1000 = every, 2000 = even seconds); periodMs rounds to whole seconds, minimum 1.
+// The fix time's fraction is ignored, so above 1 Hz every epoch within a selected second passes.
 bool selectForPeriod(const GnssEpoch &epoch, uint32_t periodMs);
 
 // Byte-fed NMEA parser for GGA/RMC (any talker) that emits one GnssEpoch per receiver fix time.
@@ -122,5 +124,7 @@ class NmeaEpochAssembler
 
     NmeaEpochStats counters = {};
 };
+
+} // namespace kynoplan
 
 #endif

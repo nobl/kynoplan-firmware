@@ -1,11 +1,32 @@
 #include "NmeaEpochAssembler.h"
 
-#if defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)
+#if defined(KYNOPLAN_GNSS_STREAM)
 
+namespace kynoplan
+{
 namespace
 {
+constexpr uint32_t MS_PER_S = 1000;
 constexpr uint32_t MS_PER_DAY = 86400000;
 constexpr size_t MAX_FIELDS = 24;
+constexpr size_t MAX_UINT32_DIGITS = 9;       // any 9 digits fit a uint32
+constexpr unsigned CENTI_DECIMALS = 2;        // parseFixed() places for HDOP x100, cm and centidegrees
+constexpr unsigned MICRO_DECIMALS = 6;        // parseFixed() places for micro-knots
+constexpr unsigned MAX_FIXED_INT_DIGITS = 12; // with up to MICRO_DECIMALS places, still inside int64
+constexpr size_t MAX_COORD_FRAC_DIGITS = 9;
+constexpr int32_t RMC_CENTURY = 2000; // RMC dates carry a two-digit year
+constexpr int64_t E7 = 10000000;      // degrees -> degrees * 1e7
+constexpr int64_t MAX_LAT_E7 = 90 * E7;
+constexpr int64_t MAX_LON_E7 = 180 * E7;
+constexpr size_t GGA_MIN_FIELDS = 12; // address + 11 fields, through the geoid separation
+constexpr size_t RMC_MIN_FIELDS = 10; // address + 9 fields, through the date
+constexpr size_t RMC_MODE_FIELD = 12; // NMEA 2.3+ mode indicator
+constexpr size_t GGA_MAX_SATS_DIGITS = 3;
+constexpr int64_t MAX_SPEED_UKNOTS = 999999999999LL; // 999999 kn; keeps v * M_PER_NAUTICAL_MILE inside int64
+constexpr int64_t M_PER_NAUTICAL_MILE = 1852;
+constexpr int64_t UKNOT_M_TO_MM_S = 3600000; // micro-knots * m/nmi -> mm/s: 1e6 * 3600 s / 1000 mm/m
+constexpr int64_t CDEG_PER_TURN = 36000;
+constexpr uint8_t MAX_MEASURED_GGA_QUALITY = 5; // 1 GPS .. 5 float RTK; 6+ are estimated, manual or simulated
 
 bool isDigit(char c)
 {
@@ -25,7 +46,7 @@ int hexValue(char c)
 
 bool parseDigits(const char *p, size_t n, uint32_t &out)
 {
-    if (n == 0 || n > 9)
+    if (n == 0 || n > MAX_UINT32_DIGITS)
         return false;
     uint32_t v = 0;
     for (size_t i = 0; i < n; i++) {
@@ -50,7 +71,7 @@ bool parseFixed(const char *p, size_t n, unsigned decimals, int64_t &out)
     unsigned intDigits = 0, used = 0;
     bool any = false, dropped = false, roundUp = false;
     for (; i < n && isDigit(p[i]); i++) {
-        if (++intDigits > 12)
+        if (++intDigits > MAX_FIXED_INT_DIGITS)
             return false;
         v = v * 10 + (p[i] - '0');
         any = true;
@@ -98,7 +119,7 @@ bool parseTime(const char *p, size_t n, uint32_t &tod)
             scale /= 10;
         }
     }
-    tod = ((hh * 60 + mm) * 60 + ss) * 1000 + ms;
+    tod = ((hh * 60 + mm) * 60 + ss) * MS_PER_S + ms;
     return true;
 }
 
@@ -121,7 +142,7 @@ bool parseDate(const char *p, size_t n, int32_t &days, bool &inWindow)
         return false;
     if (mo < 1 || mo > 12 || dd < 1 || dd > DAYS_IN_MONTH[mo - 1])
         return false;
-    const int32_t year = 2000 + (int32_t)yy;
+    const int32_t year = RMC_CENTURY + (int32_t)yy;
     if (mo == 2 && dd == 29 && (year % 4 != 0)) // 2000..2099: every fourth year is a leap year
         return false;
     inWindow = year >= NmeaEpochAssembler::MIN_DATE_YEAR && year <= NmeaEpochAssembler::MAX_DATE_YEAR;
@@ -143,7 +164,7 @@ bool parseCoord(const char *p, size_t n, char hemi, bool isLat, int32_t &out)
     int64_t minScaled = minInt, pow10 = 1;
     if (dot < n) {
         const size_t fracLen = n - dot - 1;
-        if (fracLen == 0 || fracLen > 9)
+        if (fracLen == 0 || fracLen > MAX_COORD_FRAC_DIGITS)
             return false;
         for (size_t i = dot + 1; i < n; i++) {
             if (!isDigit(p[i]))
@@ -152,8 +173,8 @@ bool parseCoord(const char *p, size_t n, char hemi, bool isLat, int32_t &out)
             pow10 *= 10;
         }
     }
-    const int64_t e7 = (int64_t)deg * 10000000 + (minScaled * 10000000 + 30 * pow10) / (60 * pow10);
-    if (e7 > (isLat ? 900000000LL : 1800000000LL))
+    const int64_t e7 = (int64_t)deg * E7 + (minScaled * E7 + 30 * pow10) / (60 * pow10);
+    if (e7 > (isLat ? MAX_LAT_E7 : MAX_LON_E7))
         return false;
     const char pos = isLat ? 'N' : 'E', neg = isLat ? 'S' : 'W';
     if (hemi != pos && hemi != neg)
@@ -188,10 +209,10 @@ bool isMeasuredMode(char mode)
 
 bool selectForPeriod(const GnssEpoch &epoch, uint32_t periodMs)
 {
-    uint32_t periodS = (periodMs + 500) / 1000;
+    uint32_t periodS = (periodMs + MS_PER_S / 2) / MS_PER_S;
     if (periodS == 0)
         periodS = 1;
-    const int64_t secs = epoch.hasDate ? epoch.fixUtcMs / 1000 : (int64_t)(epoch.utcTodMs / 1000);
+    const int64_t secs = epoch.hasDate ? epoch.fixUtcMs / MS_PER_S : (int64_t)(epoch.utcTodMs / MS_PER_S);
     return secs % periodS == 0;
 }
 
@@ -334,7 +355,7 @@ void NmeaEpochAssembler::processSentence(uint32_t nowMs)
 
 bool NmeaEpochAssembler::parseGga(const Field *f, size_t nf, GnssEpoch &s, uint32_t &tod, bool &hasTime)
 {
-    if (nf < 12)
+    if (nf < GGA_MIN_FIELDS)
         return false;
     hasTime = f[1].n != 0;
     if (hasTime && !parseTime(f[1].p, f[1].n, tod))
@@ -350,26 +371,26 @@ bool NmeaEpochAssembler::parseGga(const Field *f, size_t nf, GnssEpoch &s, uint3
         s.ggaQuality = u <= MAX_GGA_QUALITY ? (uint8_t)u : 0; // 9 is outside NMEA 0..8: treated as absent
     }
     if (f[7].n != 0) {
-        if (f[7].n > 3 || !parseDigits(f[7].p, f[7].n, u) || u > 255)
+        if (f[7].n > GGA_MAX_SATS_DIGITS || !parseDigits(f[7].p, f[7].n, u) || u > UINT8_MAX)
             return false;
         s.satsUsed = (uint8_t)u;
         s.hasSats = true;
     }
     int64_t v;
     if (f[8].n != 0) {
-        if (!parseFixed(f[8].p, f[8].n, 2, v) || v < 0)
+        if (!parseFixed(f[8].p, f[8].n, CENTI_DECIMALS, v) || v < 0)
             return false;
-        s.hdopX100 = (uint16_t)(v > 65535 ? 65535 : v);
+        s.hdopX100 = (uint16_t)(v > UINT16_MAX ? UINT16_MAX : v);
         s.hasHdop = true;
     }
     if (f[9].n != 0) {
-        if (!parseFixed(f[9].p, f[9].n, 2, v) || v > INT32_MAX || v < INT32_MIN)
+        if (!parseFixed(f[9].p, f[9].n, CENTI_DECIMALS, v) || v > INT32_MAX || v < INT32_MIN)
             return false;
         s.altMslCm = (int32_t)v;
         s.hasAltitude = true;
     }
     if (f[11].n != 0) {
-        if (!parseFixed(f[11].p, f[11].n, 2, v) || v > INT32_MAX || v < INT32_MIN)
+        if (!parseFixed(f[11].p, f[11].n, CENTI_DECIMALS, v) || v > INT32_MAX || v < INT32_MIN)
             return false;
         s.geoidSepCm = (int32_t)v;
         s.hasGeoidSep = true;
@@ -380,7 +401,7 @@ bool NmeaEpochAssembler::parseGga(const Field *f, size_t nf, GnssEpoch &s, uint3
 bool NmeaEpochAssembler::parseRmc(const Field *f, size_t nf, GnssEpoch &s, uint32_t &tod, bool &hasTime, int32_t &days,
                                   bool &hasDays)
 {
-    if (nf < 10)
+    if (nf < RMC_MIN_FIELDS)
         return false;
     hasTime = f[1].n != 0;
     if (hasTime && !parseTime(f[1].p, f[1].n, tod))
@@ -395,25 +416,24 @@ bool NmeaEpochAssembler::parseRmc(const Field *f, size_t nf, GnssEpoch &s, uint3
     int64_t v;
     if (f[7].n != 0) {
         // Above 999999 kn is garbage, and the bound keeps v * 1852 inside int64.
-        if (!parseFixed(f[7].p, f[7].n, 6, v) || v < 0 || v > 999999999999LL)
+        if (!parseFixed(f[7].p, f[7].n, MICRO_DECIMALS, v) || v < 0 || v > MAX_SPEED_UKNOTS)
             return false;
-        // knots * 1e6 -> mm/s: 1 kn = 1852 m / 3600 s.
-        const int64_t mms = (v * 1852 + 1800000) / 3600000;
+        const int64_t mms = (v * M_PER_NAUTICAL_MILE + UKNOT_M_TO_MM_S / 2) / UKNOT_M_TO_MM_S;
         s.speedMmS = (uint32_t)(mms > UINT32_MAX ? UINT32_MAX : mms);
         s.hasSpeed = true;
     }
     if (f[8].n != 0) {
-        if (!parseFixed(f[8].p, f[8].n, 2, v) || v < 0 || v > 36000)
+        if (!parseFixed(f[8].p, f[8].n, CENTI_DECIMALS, v) || v < 0 || v > CDEG_PER_TURN)
             return false;
-        s.courseCdeg = (uint16_t)(v % 36000);
+        s.courseCdeg = (uint16_t)(v % CDEG_PER_TURN);
         s.hasCourse = true;
     }
     bool inWindow = false;
     if (f[9].n != 0 && !parseDate(f[9].p, f[9].n, days, inWindow))
         return false;
     hasDays = inWindow; // an out-of-window year is a receiver default, not a date: the sentence stays, the date goes
-    if (nf > 12 && f[12].n == 1)
-        s.rmcMode = f[12].p[0];
+    if (nf > RMC_MODE_FIELD && f[RMC_MODE_FIELD].n == 1)
+        s.rmcMode = f[RMC_MODE_FIELD].p[0];
     return true;
 }
 
@@ -501,7 +521,7 @@ void NmeaEpochAssembler::emitPending(GnssEpochClose reason, uint32_t nowMs)
         anchorDays = days;
         anchorTod = tod;
     }
-    e.valid = e.hasGga && e.hasRmc && e.rmcStatus == 'A' && e.ggaQuality >= 1 && e.ggaQuality <= 5 &&
+    e.valid = e.hasGga && e.hasRmc && e.rmcStatus == 'A' && e.ggaQuality >= 1 && e.ggaQuality <= MAX_MEASURED_GGA_QUALITY &&
               (e.rmcMode == 0 || isMeasuredMode(e.rmcMode)) && e.hasPosition;
     e.epochCounter = ++emittedCount;
     e.deviceMsComplete = nowMs;
@@ -519,5 +539,7 @@ void NmeaEpochAssembler::emitPending(GnssEpochClose reason, uint32_t nowMs)
     lastEmittedTod = tod;
     hasPending = false;
 }
+
+} // namespace kynoplan
 
 #endif

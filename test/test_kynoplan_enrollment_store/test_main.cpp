@@ -31,19 +31,23 @@
 // retried on every tick; a filesystem stat error read as a missing file; a CRC that is not checked (or covers too
 // little); a truncated file accepted; a transient read error or a downgrade that regenerates the identity and clears
 // the lockout; a factory reset whose in-RAM copy writes the file back, or a NodeDB::factoryReset() that no longer calls
-// the hook (pinned through the real NodeDB under KYNOPLAN_GNSS_STREAM); the identity silently regenerated while one
+// the hook (pinned through the real NodeDB); the identity silently regenerated while one
 // exists; the file surviving rmDir("/prefs"); the identity file deletable over the admin API.
+//
+// Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
+// case instead: EnrollmentStore must not be linked into an unflagged build. That pins the module's flag-only guards;
+// the regression guarded is the module creeping back into every unflagged env, as it did when its guards also accepted
+// PIO_UNIT_TESTING. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "FSCommon.h"
 #include "TestUtil.h"
-#include "modules/optional/KynoPlanGnss/EnrollmentStore.h"
-#include "xmodem.h"
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
 #include "modules/AdminModule.h"
+#include "modules/optional/KynoPlanGnss/EnrollmentStore.h"
 #include "support/AdminModuleTestShim.h"
-#endif
+#include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <cstring>
 #include <stdint.h>
@@ -154,13 +158,13 @@ void setUp(void)
     mem = MemStorage();
 }
 
-#if defined(KYNOPLAN_GNSS_STREAM) && defined(FSCom)
+#ifdef FSCom
 static void factoryResetFixtureDown();
 #endif
 
 void tearDown(void)
 {
-#if defined(KYNOPLAN_GNSS_STREAM) && defined(FSCom)
+#ifdef FSCom
     factoryResetFixtureDown(); // also after a failed assertion
 #endif
     // The factory-reset latch is process-wide (it lasts until reboot on a device); later cases need a fresh one.
@@ -988,7 +992,6 @@ void test_protected_path_covers_file_and_tmp(void)
 
 #ifdef FSCom
 
-#if defined(KYNOPLAN_GNSS_STREAM)
 // XModem file transfer is open to every connected client; with KYNOPLAN_GNSS_STREAM it must refuse the identity
 // key file under every spelling (SPEC 6.1), while ordinary files stay transferable.
 void test_xmodem_refuses_identity_file(void)
@@ -1093,7 +1096,6 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
 }
-#endif // KYNOPLAN_GNSS_STREAM
 
 // Real filesystem path: SafeFile on the portduino FS, the same code the device runs.
 void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
@@ -1198,11 +1200,9 @@ void setup()
     RUN_TEST(test_wipe_removes_everything_and_failed_wipe_keeps_state);
     RUN_TEST(test_protected_path_covers_file_and_tmp);
 #ifdef FSCom
-#if defined(KYNOPLAN_GNSS_STREAM)
     RUN_TEST(test_xmodem_refuses_identity_file);
     RUN_TEST(test_admin_delete_file_refuses_identity_file);
     RUN_TEST(test_nodedb_factory_reset_wipes_and_latches_enrollment_store);
-#endif
     RUN_TEST(test_real_fs_roundtrip_size_and_factory_reset_removal);
     RUN_TEST(test_real_fs_stale_tmp_and_truncated_file);
 #endif
@@ -1210,3 +1210,34 @@ void setup()
 }
 
 void loop() {}
+
+#else // !KYNOPLAN_GNSS_STREAM
+
+// Weak references: they resolve to null unless the module objects are linked into this binary.
+#include <unity.h>
+namespace kynoplan
+{
+class EnrollmentStorage;
+EnrollmentStorage &defaultEnrollmentStorage() __attribute__((weak));
+} // namespace kynoplan
+
+void setUp(void) {}
+void tearDown(void) {}
+
+// The store holds the identity private key; an unflagged build must carry none of its code.
+static void test_enrollment_store_not_linked_without_flag(void)
+{
+    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::defaultEnrollmentStorage == nullptr, "EnrollmentStore linked into an unflagged build");
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_enrollment_store_not_linked_without_flag);
+    exit(UNITY_END());
+}
+
+void loop() {}
+
+#endif // KYNOPLAN_GNSS_STREAM

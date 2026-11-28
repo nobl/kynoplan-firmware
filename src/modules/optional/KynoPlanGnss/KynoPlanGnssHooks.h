@@ -4,16 +4,14 @@
 
 #include <stdint.h>
 
-// The GPS thread's side of the KynoPlan GNSS stream: GPS.cpp calls the sink, a module registers it.
-// Thread context: every sink callback runs on the GPS OSThread, i.e. the cooperative main loop, never from an ISR or
-// the BLE task. onByte runs once per received byte and onDrainEnd once per GPS runOnce(); both must stay short.
-// wantsAwake is sampled once per runOnce() and must be a cheap, lock-free read of state the module already holds.
-using KynoPlanGnssByteFn = void (*)(char c, uint32_t monotonicMs);
-using KynoPlanGnssAwakeFn = bool (*)();
-using KynoPlanGnssDrainEndFn = void (*)(uint32_t monotonicMs);
+// GPS.cpp calls the sink a module registers; every callback runs on the GPS OSThread (main loop, never ISR/BLE task).
+// onByte (per byte) and onDrainEnd (per runOnce()) stay short; wantsAwake, sampled once per runOnce(), is a cheap lock-free read.
+using KynoplanGnssByteFn = void (*)(char c, uint32_t monotonicMs);
+using KynoplanGnssAwakeFn = bool (*)();
+using KynoplanGnssDrainEndFn = void (*)(uint32_t monotonicMs);
 
 // Register the sink once, before the GPS thread runs; nullptr restores the default (no-op / false).
-void kynoplanGnssSetTap(KynoPlanGnssByteFn onByte, KynoPlanGnssAwakeFn wantsAwake, KynoPlanGnssDrainEndFn onDrainEnd = nullptr);
+void kynoplanGnssSetTap(KynoplanGnssByteFn onByte, KynoplanGnssAwakeFn wantsAwake, KynoplanGnssDrainEndFn onDrainEnd = nullptr);
 
 // Every byte the GPS drain reads from the receiver UART, stamped with Time::getMillisMonotonic() at drain start.
 void kynoplanGnssOnNmeaByte(char c, uint32_t monotonicMs);

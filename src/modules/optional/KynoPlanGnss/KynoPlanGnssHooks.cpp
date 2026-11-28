@@ -6,12 +6,12 @@
 
 namespace
 {
-KynoPlanGnssByteFn tapOnByte = nullptr;
-KynoPlanGnssAwakeFn tapWantsAwake = nullptr;
-KynoPlanGnssDrainEndFn tapOnDrainEnd = nullptr;
+KynoplanGnssByteFn tapOnByte = nullptr;
+KynoplanGnssAwakeFn tapWantsAwake = nullptr;
+KynoplanGnssDrainEndFn tapOnDrainEnd = nullptr;
 } // namespace
 
-void kynoplanGnssSetTap(KynoPlanGnssByteFn onByte, KynoPlanGnssAwakeFn wantsAwake, KynoPlanGnssDrainEndFn onDrainEnd)
+void kynoplanGnssSetTap(KynoplanGnssByteFn onByte, KynoplanGnssAwakeFn wantsAwake, KynoplanGnssDrainEndFn onDrainEnd)
 {
     tapOnByte = onByte;
     tapWantsAwake = wantsAwake;

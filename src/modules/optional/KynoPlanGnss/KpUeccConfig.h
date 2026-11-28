@@ -1,8 +1,7 @@
 #pragma once
 
-// Configuration of the vendored micro-ecc (third_party/micro-ecc, BSD-2-Clause, Kenneth MacKay; see VENDORED.txt): P-256
-// only. Every user includes this instead of uECC.h, so the library (KpUecc.cpp) and its callers see the same settings
-// without env build flags.
+// Vendored micro-ecc (BSD-2-Clause, Kenneth MacKay; VENDORED.txt) configured for P-256 only. Users include this, not
+// uECC.h, so KpUecc.cpp and its callers share the settings without env build flags.
 #define uECC_SUPPORTS_secp160r1 0
 #define uECC_SUPPORTS_secp192r1 0
 #define uECC_SUPPORTS_secp224r1 0

@@ -1,9 +1,8 @@
-// KpCrypto backend for the nRF52840: ARM CryptoCell CC310 through the CRYS API shipped with Adafruit nRFCrypto.
-// Every operation runs under cryptLock (shared with packet crypto and HardwareRNG users) inside nRFCrypto.begin()/end().
+// KpCrypto backend for the nRF52840 CC310 (Adafruit nRFCrypto CRYS API), every call under cryptLock inside begin()/end().
 // Inputs are copied to RAM first: the CC310 DMA cannot read flash.
 #include "KpCryptoBackend.h"
 
-#if (defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)) && defined(KP_CRYPTO_BACKEND_CC310)
+#if defined(KYNOPLAN_GNSS_STREAM) && defined(KP_CRYPTO_BACKEND_CC310)
 
 #include "concurrency/Lock.h"
 #include <Adafruit_nRFCrypto.h>
@@ -20,12 +19,15 @@
 extern concurrency::Lock *cryptLock;
 extern Adafruit_nRFCrypto nRFCrypto;
 
-namespace kpcrypto
+namespace kynoplan::crypto
 {
 namespace backend
 {
 namespace
 {
+// Largest length the CRYS AES-CCM and RNG calls used here accept (16-bit length fields).
+constexpr size_t CRYS_MAX_LEN = UINT16_MAX;
+
 concurrency::Lock *acquire(concurrency::Lock *l)
 {
     if (l)
@@ -129,7 +131,7 @@ bool ccmLocked(SaSiAesEncryptMode_t mode, const uint8_t *key, const uint8_t *non
 bool ccm(SaSiAesEncryptMode_t mode, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aadLen,
          const uint8_t *in, size_t len, uint8_t *out, uint8_t *mac, uint8_t *streamBuf, size_t streamBufLen)
 {
-    if (aadLen > 0xFFFF || len > 0xFFFF)
+    if (aadLen > CRYS_MAX_LEN || len > CRYS_MAX_LEN)
         return false;
     if (streamBuf) {
         if (aadLen + len > streamBufLen)
@@ -192,12 +194,11 @@ bool verifyDigest(const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA25
     return cc.ok() && verifyDigestLocked(pub, digest, sig);
 }
 
-// CRYS_ECDSA_Sign draws k from the CC310 DRBG alone, which SPEC 7.5 forbids. Signing therefore uses the vendored
-// micro-ecc RFC 6979 signer; the CC310 RNG only feeds micro-ecc's side-channel blinding (signature unchanged).
-// Called inside signDigest's Cc310Session.
+// SPEC 7.5 forbids CRYS_ECDSA_Sign's DRBG-only k, so micro-ecc's RFC 6979 signer signs; the CC310 RNG only feeds its
+// blinding (signature unchanged). Called inside signDigest's Cc310Session.
 bool blindingRandom(uint8_t *dest, unsigned size)
 {
-    return size <= 0xFFFF && nRFCrypto.Random.generate(dest, (uint16_t)size);
+    return size <= CRYS_MAX_LEN && nRFCrypto.Random.generate(dest, (uint16_t)size);
 }
 
 bool signDigest(const uint8_t priv[P256_SCALAR_LEN], const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN],
@@ -242,6 +243,6 @@ bool ccmDecrypt(const uint8_t key[AES128_KEY_LEN], const uint8_t nonce[CCM_NONCE
 }
 
 } // namespace backend
-} // namespace kpcrypto
+} // namespace kynoplan::crypto
 
 #endif

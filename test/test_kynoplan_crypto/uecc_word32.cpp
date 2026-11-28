@@ -3,9 +3,11 @@
 // KpUecc.cpp build uses 64-bit words, so without this copy the uECC_WORD_SIZE == 4 paths of the patch (bits2int,
 // int2octets, the T_octets conversion) would only ever run on the device.
 //
-// The copy lives in namespace kpuecc32 (its curve and word types differ from the 64-bit build) and every external
-// function is renamed: uECC.h declares them extern "C", so a namespace alone would not keep the link names apart.
-// Blinding uses micro-ecc's default /dev/urandom RNG; the signature does not depend on it.
+// The copy lives in namespace kynoplan::crypto::uecc32 (its curve and word types differ from the 64-bit build) and
+// every external function is renamed: uECC.h declares them extern "C", so a namespace alone would not keep the link
+// names apart. Blinding uses micro-ecc's default /dev/urandom RNG; the signature does not depend on it. Built only
+// with KYNOPLAN_GNSS_STREAM, like the module itself.
+#if defined(KYNOPLAN_GNSS_STREAM)
 #include <SHA256.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -36,7 +38,7 @@
 #define uECC_PLATFORM uECC_arch_other // portable C only: no asm_*.inc
 #define uECC_WORD_SIZE 4
 
-namespace kpuecc32
+namespace kynoplan::crypto::uecc32
 {
 #include "modules/optional/KynoPlanGnss/KpUeccConfig.h" // same curve and optimisation settings as the device build
 #include "modules/optional/KynoPlanGnss/third_party/micro-ecc/uECC.c.inc"
@@ -85,4 +87,6 @@ bool publicKey(const uint8_t *priv, uint8_t *pub)
     pub[0] = 0x04;
     return uECC_compute_public_key(priv, pub + 1, uECC_secp256r1()) == 1;
 }
-} // namespace kpuecc32
+} // namespace kynoplan::crypto::uecc32
+
+#endif // KYNOPLAN_GNSS_STREAM

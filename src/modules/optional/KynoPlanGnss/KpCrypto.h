@@ -1,20 +1,19 @@
 #pragma once
 
-#if defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)
+#if defined(KYNOPLAN_GNSS_STREAM)
 
 #include <stddef.h>
 #include <stdint.h>
 
-// Cryptographic primitives for the KynoPlan GNSS protocol (contract SPEC 2, 6.4, 7.2-7.5, 8).
-// SHA-256/HMAC/HKDF and all input validation are portable (rweather Crypto); P-256 and AES-CCM use the nRF52840 CC310
-// or, on portduino, OpenSSL. Every function fails closed: false means "do not use the outputs" (they are wiped).
-// On nRF52 the P-256 and CCM calls take cryptLock themselves, so callers must NOT already hold it.
-namespace kpcrypto
+// KynoPlan GNSS crypto (SPEC 2, 6.4, 7.2-7.5, 8): portable SHA-256/HKDF and validation, P-256/CCM on CC310 or OpenSSL.
+// Fails closed (false: outputs wiped, do not use). nRF52 P-256/CCM calls take cryptLock: callers must NOT hold it.
+namespace kynoplan::crypto
 {
 
 constexpr size_t SHA256_LEN = 32;
 constexpr size_t P256_SCALAR_LEN = 32;
-constexpr size_t P256_PUBKEY_LEN = 65; // 0x04 || X || Y
+constexpr size_t P256_PUBKEY_LEN = 65; // P256_UNCOMPRESSED_PREFIX || X || Y
+constexpr uint8_t P256_UNCOMPRESSED_PREFIX = 0x04;
 constexpr size_t P256_SIG_LEN = 64;    // r || s, big-endian
 constexpr size_t ECDH_SECRET_LEN = 32; // x-coordinate
 constexpr size_t AES128_KEY_LEN = 16;
@@ -87,9 +86,8 @@ bool aes128CcmDecrypt(const uint8_t key[AES128_KEY_LEN], const uint8_t nonce[CCM
 constexpr size_t CCM_STREAM_MAX_AAD = 33;   // SPEC 8.1 AAD
 constexpr size_t CCM_STREAM_MAX_TEXT = 160; // SPEC 8.6 padded plaintext
 
-// AES-128-CCM for one session direction across a burst of frames (the 1 Hz stream): the key and a fixed RAM buffer live
-// here, so a frame does no heap allocation and never end()s/restarts the CC310 library; cryptLock is taken per frame only.
-// nRFCrypto begin() is idempotent and end() not ref-counted; Bluefruit LESC only calls begin(), so a stream cannot stop it.
+// One direction of the 1 Hz stream: key and RAM buffer live here, so frames never allocate or end() the CC310 library
+// (begin() idempotent, end() not ref-counted, LESC only begin()s); cryptLock is taken per frame only.
 class CcmStream
 {
   public:
@@ -108,6 +106,6 @@ class CcmStream
     uint8_t buf_[CCM_STREAM_MAX_AAD + CCM_STREAM_MAX_TEXT];
 };
 
-} // namespace kpcrypto
+} // namespace kynoplan::crypto
 
 #endif

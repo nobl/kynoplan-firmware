@@ -43,8 +43,14 @@
 // AAD at 30 bytes); plaintext of a forged envelope left in the caller's buffer; a signature released unverified or after
 // an RNG failure; 64 scalar multiplications under cryptLock on a dead RNG; a word-size-dependent RFC 6979 bug that only
 // the 32-bit device build would show.
+//
+// Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
+// case instead: KpCrypto (kynoplan::crypto) or the vendored micro-ecc must not be linked into an unflagged build. That
+// pins the module's flag-only guards; the regression guarded is the module creeping back into every unflagged env, as
+// it did when its guards also accepted PIO_UNIT_TESTING. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
+#if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/KpCrypto.h"
 #include "modules/optional/KynoPlanGnss/KpCryptoBackend.h" // test seam, micro-ecc helpers
 #include <cstdio>
@@ -65,15 +71,15 @@
 #include <openssl/param_build.h>
 #endif
 
-using namespace kpcrypto;
+using namespace kynoplan::crypto;
 
 // The 32-bit-word micro-ecc build in uecc_word32.cpp.
-namespace kpuecc32
+namespace kynoplan::crypto::uecc32
 {
 unsigned wordSize();
 bool signDigest(const uint8_t *priv, const uint8_t *digest, uint8_t *sig);
 bool publicKey(const uint8_t *priv, uint8_t *pub);
-} // namespace kpuecc32
+} // namespace kynoplan::crypto::uecc32
 
 namespace
 {
@@ -737,8 +743,8 @@ static void test_uecc_signer_rfc6979_appendix_a25_vectors(void)
 
 static void test_uecc_word32_signer_rfc6979_appendix_a25_vectors(void)
 {
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(4, kpuecc32::wordSize(), "second build uses 32-bit words");
-    expectRfc6979A25(&kpuecc32::signDigest, &kpuecc32::publicKey);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(4, uecc32::wordSize(), "second build uses 32-bit words");
+    expectRfc6979A25(&uecc32::signDigest, &uecc32::publicKey);
 }
 
 #if defined(KP_CRYPTO_BACKEND_OPENSSL)
@@ -842,7 +848,7 @@ static void test_uecc_signer_matches_openssl_rfc6979(void)
 
 static void test_uecc_word32_signer_matches_openssl_rfc6979(void)
 {
-    expectMatchesOpensslRfc6979(&kpuecc32::signDigest);
+    expectMatchesOpensslRfc6979(&uecc32::signDigest);
 }
 
 // --- helpers ---
@@ -902,3 +908,35 @@ void setup()
 }
 
 void loop() {}
+
+#else // !KYNOPLAN_GNSS_STREAM
+
+// Weak references: they resolve to null unless the module objects are linked into this binary.
+#include <unity.h>
+extern "C" int uECC_sign_deterministic() __attribute__((weak));
+namespace kynoplan::crypto
+{
+bool selfTest() __attribute__((weak));
+} // namespace kynoplan::crypto
+
+void setUp(void) {}
+void tearDown(void) {}
+
+// Both the portable layer and the micro-ecc build unit (KpUecc.cpp) must stay out.
+static void test_crypto_and_micro_ecc_not_linked_without_flag(void)
+{
+    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::crypto::selfTest == nullptr, "KpCrypto linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&uECC_sign_deterministic == nullptr, "micro-ecc linked into an unflagged build");
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_crypto_and_micro_ecc_not_linked_without_flag);
+    exit(UNITY_END());
+}
+
+void loop() {}
+
+#endif // KYNOPLAN_GNSS_STREAM

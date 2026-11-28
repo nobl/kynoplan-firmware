@@ -30,8 +30,14 @@
 // firing inside feed() on a split drain; a void RMC's default date dating later epochs; Feb 30 or a 1980 receiver
 // default accepted as a date; GGA quality 9 passed through;
 // a stuck parser after an overlong line; decimation choosing the wrong seconds.
+//
+// Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
+// case instead: NmeaEpochAssembler must not be linked into an unflagged build. That pins the module's flag-only guards;
+// the regression guarded is the module creeping back into every unflagged env, as it did when its guards also accepted
+// PIO_UNIT_TESTING. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
+#if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/NmeaEpochAssembler.h"
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +45,8 @@
 #include <string>
 #include <unity.h>
 #include <vector>
+
+using namespace kynoplan;
 
 namespace
 {
@@ -835,3 +843,34 @@ void setup()
 }
 
 void loop() {}
+
+#else // !KYNOPLAN_GNSS_STREAM
+
+// Weak references: they resolve to null unless the module objects are linked into this binary.
+#include <unity.h>
+namespace kynoplan
+{
+struct GnssEpoch;
+bool selectForPeriod(const GnssEpoch &epoch, uint32_t periodMs) __attribute__((weak));
+} // namespace kynoplan
+
+void setUp(void) {}
+void tearDown(void) {}
+
+// selectForPeriod() lives in NmeaEpochAssembler.cpp, so it is linked exactly when the assembler is.
+static void test_nmea_epoch_assembler_not_linked_without_flag(void)
+{
+    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::selectForPeriod == nullptr, "NmeaEpochAssembler linked into an unflagged build");
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_nmea_epoch_assembler_not_linked_without_flag);
+    exit(UNITY_END());
+}
+
+void loop() {}
+
+#endif // KYNOPLAN_GNSS_STREAM

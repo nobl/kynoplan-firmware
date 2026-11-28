@@ -1,6 +1,6 @@
 #include "KpCrypto.h"
 
-#if defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)
+#if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "KpCryptoBackend.h"
 #include "KpUeccConfig.h"
@@ -9,21 +9,23 @@
 #include <new>
 #include <string.h>
 
-namespace kpcrypto
+namespace kynoplan::crypto
 {
 namespace
 {
 // P-256 field prime p and group order n, big-endian.
-const uint8_t P256_P[32] = {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                            0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-const uint8_t P256_N[32] = {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                            0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51};
+const uint8_t P256_P[P256_SCALAR_LEN] = {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
+                                         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+const uint8_t P256_N[P256_SCALAR_LEN] = {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+                                         0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17,
+                                         0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51};
 
-// a < b for 32-byte big-endian values, without data-dependent branches (scalars are secret).
+// a < b for P256_SCALAR_LEN-byte big-endian values, without data-dependent branches (scalars are secret).
 bool lessThan32(const uint8_t *a, const uint8_t *b)
 {
     uint32_t borrow = 0;
-    for (int i = 31; i >= 0; --i) {
+    for (int i = (int)P256_SCALAR_LEN - 1; i >= 0; --i) {
         uint32_t d = (uint32_t)a[i] - (uint32_t)b[i] - borrow;
         borrow = (d >> 8) & 1;
     }
@@ -41,7 +43,7 @@ bool isZero(const uint8_t *a, size_t n)
 // In [1, n-1].
 bool inScalarRange(const uint8_t *v)
 {
-    return !isZero(v, 32) && lessThan32(v, P256_N);
+    return !isZero(v, P256_SCALAR_LEN) && lessThan32(v, P256_N);
 }
 
 SHA256 &sha(uint8_t *state)
@@ -142,14 +144,14 @@ bool hkdfExpand(const uint8_t prk[SHA256_LEN], const uint8_t *info, size_t infoL
 
 bool p256PointEncodingValid(const uint8_t *pub, size_t pubLen)
 {
-    if (!pub || pubLen != P256_PUBKEY_LEN || pub[0] != 0x04)
+    if (!pub || pubLen != P256_PUBKEY_LEN || pub[0] != P256_UNCOMPRESSED_PREFIX)
         return false;
-    return lessThan32(pub + 1, P256_P) && lessThan32(pub + 33, P256_P);
+    return lessThan32(pub + 1, P256_P) && lessThan32(pub + 1 + P256_SCALAR_LEN, P256_P);
 }
 
 bool p256SignatureScalarsValid(const uint8_t sig[P256_SIG_LEN])
 {
-    return sig && inScalarRange(sig) && inScalarRange(sig + 32);
+    return sig && inScalarRange(sig) && inScalarRange(sig + P256_SCALAR_LEN);
 }
 
 bool p256PublicKeyValid(const uint8_t *pub, size_t pubLen)
@@ -231,8 +233,9 @@ bool selfTest()
                                              0x0e, 0xa8, 0x4e, 0xaf, 0x37, 0x16, 0xf7, 0xcb, 0x1c, 0x94, 0x2d, 0x65, 0x7c,
                                              0x41, 0xd4, 0x36, 0xc7, 0xa1, 0xb6, 0xe2, 0x9f, 0x65, 0xf3, 0xe9, 0x00, 0xdb,
                                              0xb9, 0xaf, 0xf4, 0x06, 0x4d, 0xc4, 0xab, 0x2f, 0x84, 0x3a, 0xcd, 0xa8};
+    static const char MSG[] = "sample";
     uint8_t sig[P256_SIG_LEN];
-    bool ok = p256KeyPairMatches(X, U) && ecdsaSign(X, U, "sample", 6, sig) && constantTimeEqual(sig, RS, sizeof(RS));
+    bool ok = p256KeyPairMatches(X, U) && ecdsaSign(X, U, MSG, sizeof(MSG) - 1, sig) && constantTimeEqual(sig, RS, sizeof(RS));
     if (!ok)
         LOG_ERROR("KpCrypto self-test (RFC 6979 A.2.5) failed");
     return ok;
@@ -436,53 +439,12 @@ bool uecc::signDigest(const uint8_t priv[P256_SCALAR_LEN], const uint8_t digest[
 
 bool uecc::publicKey(const uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN])
 {
-    pub[0] = 0x04;
+    pub[0] = P256_UNCOMPRESSED_PREFIX;
     bool ok = ueccPublicKey(priv, pub + 1);
     scrubStack(); // the native copy of priv
     return ok;
 }
 
-#if defined(KP_CRYPTO_BACKEND_NONE)
-// No backend on this target (only reachable in unit-test builds for other architectures): everything fails closed.
-namespace backend
-{
-bool publicKeyOnCurve(const uint8_t *)
-{
-    return false;
-}
-bool generateKeyPair(uint8_t *, uint8_t *)
-{
-    return false;
-}
-bool verifyDigest(const uint8_t *, const uint8_t *, const uint8_t *)
-{
-    return false;
-}
-bool blindingRandom(uint8_t *, unsigned)
-{
-    return false;
-}
-bool signDigest(const uint8_t *, const uint8_t *, const uint8_t *, uecc::RngFn, uint8_t *)
-{
-    return false;
-}
-bool ecdh(const uint8_t *, const uint8_t *, uint8_t *)
-{
-    return false;
-}
-bool ccmEncrypt(const uint8_t *, const uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *, uint8_t *,
-                uint8_t *, size_t)
-{
-    return false;
-}
-bool ccmDecrypt(const uint8_t *, const uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, uint8_t *,
-                uint8_t *, size_t)
-{
-    return false;
-}
-} // namespace backend
-#endif
-
-} // namespace kpcrypto
+} // namespace kynoplan::crypto
 
 #endif

@@ -39,10 +39,6 @@
 #include <hardware/watchdog.h>
 #endif
 
-#if defined(KYNOPLAN_GNSS_STREAM)
-#include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
-#endif
-
 // GPS::setup() blocks the main loop for well over the RP2040 hardware watchdog window (8 s, fed only from loop()):
 // the u-blox M10 config alone is ~15 s of ACK waits and delays. Keep the watchdog fed while we wait on the module.
 static inline void feedWatchdogWhileWaiting()
@@ -119,6 +115,8 @@ static GPSUpdateScheduling scheduling;
 static constexpr int32_t GPS_WAKE_CHECK_INTERVAL_MS = 5000;
 
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
+
 static bool tapWanted = false;         // kynoplanGnssWantsReceiverAwake(), sampled once per runOnce()
 static bool tapHeldAwake = false;      // in GPS_IDLE only because a GNSS stream client wants NMEA
 static bool tapResleep = false;        // down() is re-sleeping after a stream ended, not ending a search
@@ -126,6 +124,10 @@ static uint32_t tapWakeCheckDueMs = 0; // next wake check on the 5 s non-active 
 static uint32_t tapSpread = 0;         // own LCG for the drain spread, so random() draws match a build without the tap
 static bool tapHaveColdModel = false;  // tapColdModel holds the lock-time model from before the stream kept it warm
 static GPSUpdateScheduling::LockModel tapColdModel;
+// ANSI C rand() LCG; its top 4 bits give the 0..15 ms drain spread of upstream's random(16)
+static constexpr uint32_t TAP_SPREAD_LCG_MUL = 1103515245u;
+static constexpr uint32_t TAP_SPREAD_LCG_INC = 12345u;
+static constexpr unsigned TAP_SPREAD_SHIFT = 28;
 
 // Warm searches during a stream keep the cadence; the cold model must come back for the searches after it
 static void tapHoldAwake()
@@ -1991,8 +1993,8 @@ int32_t GPS::runOnce()
         if (wakeCheckDue)
             tapWakeCheckDueMs = Time::timerEndsAtMillis(GPS_WAKE_CHECK_INTERVAL_MS);
         const uint32_t untilCheck = tapWakeCheckDueMs - Time::getMillis();
-        tapSpread = tapSpread * 1103515245u + 12345u;
-        const uint32_t cap = tapWanted ? GPS_THREAD_INTERVAL + (tapSpread >> 28) : GPS_WAKE_CHECK_INTERVAL_MS;
+        tapSpread = tapSpread * TAP_SPREAD_LCG_MUL + TAP_SPREAD_LCG_INC;
+        const uint32_t cap = tapWanted ? GPS_THREAD_INTERVAL + (tapSpread >> TAP_SPREAD_SHIFT) : GPS_WAKE_CHECK_INTERVAL_MS;
         return (int32_t)(untilCheck < cap ? untilCheck : cap);
     }
 #endif

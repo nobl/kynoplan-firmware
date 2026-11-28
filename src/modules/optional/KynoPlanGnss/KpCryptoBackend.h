@@ -1,12 +1,12 @@
 #pragma once
 
-#if defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)
+#if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "KpCrypto.h"
 #include "configuration.h" // ARCH_NRF52 / ARCH_PORTDUINO come from the platform's architecture.h
 
 // Backend selection for KpCrypto. Exactly one of the KP_CRYPTO_BACKEND_* macros is 1.
-// The OpenSSL backend uses the 3.x OSSL_PARAM API, so OpenSSL 1.1 hosts fall back to NONE.
+// The OpenSSL backend uses the 3.x OSSL_PARAM API, so OpenSSL 1.1 hosts have no backend.
 #if defined(ARCH_NRF52) && defined(NRF52840_XXAA)
 #define KP_CRYPTO_BACKEND_CC310 1
 #elif defined(ARCH_PORTDUINO) && !defined(ARCH_PORTDUINO_WASM) && defined(__has_include)
@@ -15,13 +15,10 @@
 #endif
 #endif
 #if !defined(KP_CRYPTO_BACKEND_CC310) && !defined(KP_CRYPTO_BACKEND_OPENSSL)
-#if defined(KYNOPLAN_GNSS_STREAM)
 #error "KYNOPLAN_GNSS_STREAM needs a KpCrypto backend (nRF52840 CC310 or portduino OpenSSL 3)"
 #endif
-#define KP_CRYPTO_BACKEND_NONE 1
-#endif
 
-namespace kpcrypto
+namespace kynoplan::crypto
 {
 namespace uecc
 {
@@ -75,6 +72,6 @@ extern uecc::RngFn blindingRngOverride;
 extern unsigned ueccBlindingCalls;
 } // namespace testing
 #endif
-} // namespace kpcrypto
+} // namespace kynoplan::crypto
 
 #endif

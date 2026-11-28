@@ -4,6 +4,8 @@
 #include "mesh/generated/meshtastic/mesh.pb.h"
 #include <cstdint>
 
+// Naming: the shared-file hooks (this header, KynoPlanGnssHooks.h) are global kynoplan*-prefixed; the rest is in kynoplan::.
+
 // Private-application portnum (256-511 range in portnums.proto) for KynoPlan enhanced-GNSS traffic.
 // This traffic is phone <-> this node only: it must never reach LoRa, MQTT or UDP.
 constexpr uint32_t KYNOPLAN_GNSS_PORTNUM = 300;

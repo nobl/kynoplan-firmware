@@ -1,8 +1,8 @@
-// KpCrypto backend for portduino (host builds and native tests): OpenSSL 3 EVP. Kept in its own translation unit because
-// <openssl/sha.h> declares a function SHA256 that collides with the rweather class used by KpCrypto.cpp.
+// KpCrypto backend for portduino: OpenSSL 3 EVP, in its own TU because <openssl/sha.h>'s SHA256() collides with the
+// rweather SHA256 class KpCrypto.cpp uses.
 #include "KpCryptoBackend.h"
 
-#if (defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)) && defined(KP_CRYPTO_BACKEND_OPENSSL)
+#if defined(KYNOPLAN_GNSS_STREAM) && defined(KP_CRYPTO_BACKEND_OPENSSL)
 
 #include <limits.h>
 #include <openssl/bn.h>
@@ -14,7 +14,7 @@
 #include <openssl/params.h>
 #include <openssl/rand.h>
 
-namespace kpcrypto
+namespace kynoplan::crypto
 {
 namespace backend
 {
@@ -98,7 +98,7 @@ bool generateKeyPair(uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN]
     bool ok = EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY, &d) == 1 &&
               BN_bn2binpad(d, priv, P256_SCALAR_LEN) == (int)P256_SCALAR_LEN &&
               EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, pub, P256_PUBKEY_LEN, &pubLen) == 1 &&
-              pubLen == P256_PUBKEY_LEN && pub[0] == 0x04;
+              pubLen == P256_PUBKEY_LEN && pub[0] == P256_UNCOMPRESSED_PREFIX;
     BN_clear_free(d);
     EVP_PKEY_free(pkey);
     return ok;
@@ -110,8 +110,8 @@ bool verifyDigest(const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA25
     if (!pkey)
         return false;
     ECDSA_SIG *es = ECDSA_SIG_new();
-    BIGNUM *r = BN_bin2bn(sig, 32, nullptr);
-    BIGNUM *s = BN_bin2bn(sig + 32, 32, nullptr);
+    BIGNUM *r = BN_bin2bn(sig, P256_SCALAR_LEN, nullptr);
+    BIGNUM *s = BN_bin2bn(sig + P256_SCALAR_LEN, P256_SCALAR_LEN, nullptr);
     unsigned char *der = nullptr;
     int derLen = -1;
     if (es && r && s && ECDSA_SIG_set0(es, r, s) == 1) {
@@ -203,6 +203,6 @@ bool ccmDecrypt(const uint8_t key[AES128_KEY_LEN], const uint8_t nonce[CCM_NONCE
 }
 
 } // namespace backend
-} // namespace kpcrypto
+} // namespace kynoplan::crypto
 
 #endif

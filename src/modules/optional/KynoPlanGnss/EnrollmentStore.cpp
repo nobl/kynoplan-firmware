@@ -1,4 +1,4 @@
-#if defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)
+#if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "EnrollmentStore.h"
 #include "configuration.h"
@@ -38,6 +38,13 @@ using meshtastic_security::secure_zero;
 
 // magic + version: enough to tell a newer format from damage, whatever the file length.
 constexpr size_t HEADER_LEN = offsetof(DiskImage, version) + 1;
+
+// ENROLL_LOCKOUT_BASE_S << this already exceeds ENROLL_LOCKOUT_MAX_S; bounding the shift keeps it from overflowing.
+constexpr uint32_t LOCKOUT_MAX_DOUBLINGS = 8;
+static_assert((ENROLL_LOCKOUT_BASE_S << LOCKOUT_MAX_DOUBLINGS) > ENROLL_LOCKOUT_MAX_S, "doubling bound below the cap");
+
+// Normalised-path buffer for isProtectedPath(); a longer path is refused as protected.
+constexpr size_t PROTECTED_PATH_NORM_MAX = 96;
 
 uint32_t fileMagic(const uint8_t *raw)
 {
@@ -126,8 +133,7 @@ uint32_t EnrollmentStore::lockoutForFailures(uint32_t failures)
     if (failures < ENROLL_FAILURES_BEFORE_LOCKOUT)
         return 0;
     const uint32_t doublings = failures - ENROLL_FAILURES_BEFORE_LOCKOUT;
-    // 600 << 8 already exceeds the cap; bound the shift so it cannot overflow.
-    if (doublings >= 8)
+    if (doublings >= LOCKOUT_MAX_DOUBLINGS)
         return ENROLL_LOCKOUT_MAX_S;
     const uint32_t s = ENROLL_LOCKOUT_BASE_S << doublings;
     return s > ENROLL_LOCKOUT_MAX_S ? ENROLL_LOCKOUT_MAX_S : s;
@@ -296,7 +302,7 @@ EnrollResult EnrollmentStore::setIdentity(const uint8_t priv[ENROLL_PRIVKEY_LEN]
 {
     if (!available())
         return EnrollResult::ERROR_STORAGE;
-    if (st_.hasIdentity || pub[0] != 0x04)
+    if (st_.hasIdentity || pub[0] != ENROLL_PUBKEY_PREFIX)
         return EnrollResult::ERROR_INVALID;
     State previous = st_;
     memcpy(st_.identityPriv, priv, ENROLL_PRIVKEY_LEN);
@@ -309,7 +315,7 @@ EnrollResult EnrollmentStore::addSlot(const EnrollmentSlot &slot, bool replaceAl
 {
     if (!available())
         return EnrollResult::ERROR_STORAGE;
-    if (slot.clientPublicKey[0] != 0x04 || slot.labelLen > ENROLL_LABEL_MAX)
+    if (slot.clientPublicKey[0] != ENROLL_PUBKEY_PREFIX || slot.labelLen > ENROLL_LABEL_MAX)
         return EnrollResult::ERROR_INVALID;
     if (slotIndex(slot.keyId) >= 0)
         return EnrollResult::ERROR_KEY_ID_COLLISION;
@@ -370,7 +376,7 @@ EnrollResult EnrollmentStore::rotate(const uint8_t callerKeyId[ENROLL_KEY_ID_LEN
     const int i = slotIndex(callerKeyId);
     if (i < 0)
         return EnrollResult::ERROR_NOT_FOUND;
-    if (newPub[0] != 0x04)
+    if (newPub[0] != ENROLL_PUBKEY_PREFIX)
         return EnrollResult::ERROR_INVALID;
     if (slotIndex(newKeyId) >= 0)
         return EnrollResult::ERROR_KEY_ID_COLLISION;
@@ -385,7 +391,7 @@ EnrollResult EnrollmentStore::recordFailure(uint32_t nowS)
     lastNowS_ = nowS;
     if (!available())
         return EnrollResult::ERROR_STORAGE; // the lockout already reads as capped
-    if (st_.failureCount < 255)
+    if (st_.failureCount < UINT8_MAX)
         st_.failureCount++;
     // Rebase so the remaining time is exact from now on.
     st_.lockoutRemainingS = lockoutForFailures(st_.failureCount);
@@ -458,7 +464,7 @@ bool EnrollmentStore::isProtectedPath(const char *path)
         return false;
     // Normalise before comparing: separators of either kind collapse, "." segments drop, case folds, so
     // "/prefs//./KYNOPLAN_gnss.bin" cannot slip past. Overlong paths and any ".." segment count as protected.
-    char norm[96];
+    char norm[PROTECTED_PATH_NORM_MAX];
     size_t n = 0;
     for (const char *seg = path; *seg;) {
         while (*seg == '/' || *seg == '\\')

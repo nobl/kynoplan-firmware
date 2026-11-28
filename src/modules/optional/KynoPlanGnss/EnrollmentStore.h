@@ -1,19 +1,19 @@
 #pragma once
 
-#if defined(KYNOPLAN_GNSS_STREAM) || defined(PIO_UNIT_TESTING)
+#if defined(KYNOPLAN_GNSS_STREAM)
 
 #include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
-// Persistent KynoPlan enrollment state: device identity key pair, 4 client slots and the enrollment failure counter,
-// in one versioned, CRC-protected file in /prefs. The identity private key lives only here; /prefs is deleted by
-// NodeDB::factoryReset(), which also calls EnrollmentStore::onFactoryReset() for the in-RAM copy (SPEC 6.1, 6.5).
+// Identity key pair, client slots and failure counter in one versioned, CRC-protected /prefs file, the private key's only
+// home. NodeDB::factoryReset() deletes /prefs and calls EnrollmentStore::onFactoryReset() for the RAM copy (SPEC 6.1, 6.5).
 namespace kynoplan
 {
 
 constexpr size_t ENROLL_SLOT_COUNT = 4;
 constexpr size_t ENROLL_PUBKEY_LEN = 65;
+constexpr uint8_t ENROLL_PUBKEY_PREFIX = 0x04; // uncompressed P-256 point
 constexpr size_t ENROLL_PRIVKEY_LEN = 32;
 constexpr size_t ENROLL_KEY_ID_LEN = 8;
 constexpr size_t ENROLL_LABEL_MAX = 16;
@@ -41,10 +41,8 @@ enum class EnrollResult : uint8_t {
     ERROR_INVALID,          // malformed argument (key prefix, label length) or identity already present
 };
 
-// Every status other than OK and MISSING leaves the store failed closed: empty, all writes refused with ERROR_STORAGE,
-// lockout reported as ENROLL_LOCKOUT_MAX_S, available() false. Only a later OK/MISSING load() or wipe() lifts it, so a
-// bad read never regenerates the identity or clears a lockout. CORRUPT is not retried into a new identity either:
-// recovery is factory reset or an explicit wipe().
+// Any status but OK/MISSING fails closed (empty, writes ERROR_STORAGE, lockout ENROLL_LOCKOUT_MAX_S, !available()) until an
+// OK/MISSING load() or wipe(): a bad read, CORRUPT included, never mints a new identity or clears a lockout.
 enum class LoadStatus : uint8_t {
     OK = 0,
     MISSING,             // no file: first start or after a factory reset

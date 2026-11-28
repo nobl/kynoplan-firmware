@@ -31,9 +31,11 @@
 #endif
 
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "Default.h"
 #include "Throttle.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssPort.h"
 const uint32_t kynoplanLocalOnlyGuardInstalled = 1;
+static constexpr uint32_t KYNOPLAN_GNSS_DROP_WARN_INTERVAL_MS = ONE_MINUTE_MS;
 static uint32_t kynoplanGnssDropWarnMs = 0;
 static void warnKynoplanGnssDropped()
 {
@@ -310,7 +312,7 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
 #if defined(KYNOPLAN_GNSS_STREAM)
     // Fail closed before any field is rewritten: KynoPlan GNSS traffic must never be routed off this node.
     if (kynoplanGnssPortPacket(p) && !kynoplanGnssClientPacketAllowed(p, nodeDB->getNodeNum(), transport)) {
-        Throttle::execute(&kynoplanGnssDropWarnMs, 60 * 1000, warnKynoplanGnssDropped);
+        Throttle::execute(&kynoplanGnssDropWarnMs, KYNOPLAN_GNSS_DROP_WARN_INTERVAL_MS, warnKynoplanGnssDropped);
         (void)sendQueueStatusToPhone(router->getQueueStatus(), meshtastic_Routing_Error_NOT_AUTHORIZED, p.id);
         return;
     }
