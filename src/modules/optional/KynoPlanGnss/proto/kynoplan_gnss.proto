@@ -1,0 +1,375 @@
+// KynoPlan Enhanced GNSS protocol - contract v0.1 (DRAFT 4, release candidate, not frozen).
+// SPDX-License-Identifier: Apache-2.0
+// Canonical schema. Normative semantics are in SPEC.md; where this file and SPEC.md disagree, SPEC.md wins
+// and the discrepancy is a contract bug.
+//
+// Transport: one Frame per Meshtastic MeshPacket, decoded.portnum = 300 (private range 256-511),
+// decoded.payload = serialized Frame, exchanged ONLY between the phone and its directly connected node over the
+// node's BLE PhoneAPI (to = from = the local node number). See SPEC.md section 3.
+syntax = "proto3";
+
+package kynoplan.gnss.v0;
+
+// ---------------------------------------------------------------------------------------------------------
+// Outer frame (plaintext protobuf; payload of portnum 300)
+// ---------------------------------------------------------------------------------------------------------
+message Frame {
+  // (major << 16) | minor. v0.1 = 0x00000001.
+  uint32 protocol_version = 1;
+  // Pre-session frames: client-chosen non-zero for requests, echoed in responses; 0 = unsolicited.
+  // MUST be 0 on `secure` frames (the request id of encrypted traffic lives inside SecureMessage).
+  uint32 request_id = 2;
+
+  oneof body {
+    // Pre-session (plaintext). None of these can start streaming or reveal positions.
+    GetCapabilities get_capabilities = 10;
+    Capabilities capabilities = 11;
+    GetAuthorizationStatus get_authorization_status = 12;
+    AuthorizationStatus authorization_status = 13;
+    BeginEnrollment begin_enrollment = 14;
+    EnrollmentPending enrollment_pending = 15;
+    CompleteEnrollment complete_enrollment = 16;
+    EnrollmentResult enrollment_result = 17;
+    ClientHello client_hello = 18;
+    DeviceChallenge device_challenge = 19;
+    ClientAuth client_auth = 20;
+    Error error = 21;
+    RevealEnrollment reveal_enrollment = 22;
+
+    // Everything after authentication: AES-128-CCM protected SecureMessage.
+    SecureEnvelope secure = 30;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Capability discovery (logical ops GetCapabilities + GetEnhancedProtocolVersion)
+// ---------------------------------------------------------------------------------------------------------
+message GetCapabilities {}
+
+message Capabilities {
+  uint32 protocol_version_min = 1;
+  uint32 protocol_version_max = 2;
+  string device_model = 3;                   // max 32 bytes
+  string firmware_version = 4;               // max 40 bytes
+  repeated uint32 supported_period_ms = 5;   // max 8 entries
+  RateEffect rate_effect = 6;
+  uint32 available_fields = 7;               // bitmask of SampleField actually provided by this receiver
+  CryptoSuite crypto_suite = 8;
+  uint32 max_frame_bytes = 9;                // <= 233
+  uint32 enrollment_slots_total = 10;
+  Availability availability = 11;
+  uint32 receiver_native_period_ms = 12;
+}
+
+enum RateEffect {
+  RATE_EFFECT_UNSPECIFIED = 0;
+  RATE_EFFECT_DELIVERY_ONLY = 1;             // receiver keeps its native rate; device selects epochs to send
+  RATE_EFFECT_RECEIVER = 2;                  // receiver fix rate is reconfigured
+}
+
+enum SampleField {
+  SAMPLE_FIELD_NONE = 0;
+  SAMPLE_FIELD_FIX_UTC = 1;
+  SAMPLE_FIELD_LAT_LON = 2;
+  SAMPLE_FIELD_ALT_MSL = 4;
+  SAMPLE_FIELD_GEOID_SEP = 8;
+  SAMPLE_FIELD_SPEED = 16;
+  SAMPLE_FIELD_COURSE = 32;
+  SAMPLE_FIELD_HDOP = 64;
+  SAMPLE_FIELD_SATS_USED = 128;
+  SAMPLE_FIELD_GGA_QUALITY = 256;
+  // Reserved for receivers that expose them (NOT provided by the X1 in v0.1):
+  SAMPLE_FIELD_H_ACCURACY = 512;
+  SAMPLE_FIELD_V_ACCURACY = 1024;
+  SAMPLE_FIELD_PDOP = 2048;
+  SAMPLE_FIELD_FIX_TYPE = 4096;
+}
+
+enum CryptoSuite {
+  CRYPTO_SUITE_UNSPECIFIED = 0;
+  // ECDSA P-256/SHA-256 (raw r||s), ephemeral ECDH P-256, HKDF-SHA256, AES-128-CCM (13-byte nonce, 16-byte tag).
+  CRYPTO_SUITE_P256_HKDF_SHA256_AES128CCM = 1;
+}
+
+enum Availability {
+  AVAILABILITY_UNSPECIFIED = 0;
+  AVAILABILITY_AVAILABLE = 1;
+  AVAILABILITY_NO_GNSS = 2;
+  AVAILABILITY_REBROADCAST_MODE = 3;
+  AVAILABILITY_FIXED_POSITION = 4;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Authorization status and enrollment (comparison code + physical confirmation)
+// ---------------------------------------------------------------------------------------------------------
+message GetAuthorizationStatus {
+  reserved 1;                                // was key_id (removed: enrollment oracle)
+}
+
+message AuthorizationStatus {
+  EnrollmentState enrollment_state = 1;
+  uint32 enrollment_id = 2;                  // pending enrollment id (0 = none)
+  reserved 3;                                // was key_enrolled (removed: enrollment oracle)
+  uint32 slots_used = 4;
+  uint32 slots_total = 5;
+  bytes device_id = 6;                       // 8 bytes = SHA-256(device_identity_key)[0..8]
+  uint32 lockout_remaining_ms = 7;           // enrollment arming refused for this long (persistent counter)
+  SessionState session_state = 8;
+  bool armed_for_replace_all = 9;            // meaningful while enrollment_state == ARMED
+}
+
+enum EnrollmentState {
+  ENROLLMENT_STATE_NONE = 0;
+  ENROLLMENT_STATE_ARMED = 1;                     // owner armed the device (SPEC 6.2 step 0); Begin accepted
+  ENROLLMENT_STATE_WAITING_FOR_REVEAL = 2;        // EnrollmentPending sent, waiting for RevealEnrollment
+  ENROLLMENT_STATE_WAITING_FOR_CONFIRMATION = 3;  // device shows the comparison code; owner must confirm
+  ENROLLMENT_STATE_CONFIRMED = 4;                 // confirmation seen; client may send CompleteEnrollment
+  ENROLLMENT_STATE_EXPIRED = 5;
+  ENROLLMENT_STATE_ABORTED = 6;                   // failure signal shown, arming consumed
+}
+
+enum SessionState {
+  SESSION_STATE_NONE = 0;
+  SESSION_STATE_HANDSHAKE = 1;
+  SESSION_STATE_ESTABLISHED = 2;
+  SESSION_STATE_STREAMING = 3;
+}
+
+// Step 1 (client commits; the public key is revealed only after the device nonce is known).
+message BeginEnrollment {
+  bytes client_commitment = 1;               // 32 bytes, SPEC 6.3 (binds key, nonce, label, replace_all)
+  string label = 2;                          // UTF-8, max 16 bytes
+  bool replace_all = 3;                      // recovery: on success revoke ALL other enrollments
+}
+
+// Step 2.
+message EnrollmentPending {
+  uint32 enrollment_id = 1;                  // random, non-zero
+  bytes device_identity_key = 2;             // 65 bytes
+  bytes device_nonce = 3;                    // 16 bytes
+  uint32 confirm_timeout_ms = 4;             // window from RevealEnrollment / code display start (45000)
+  ConfirmGesture gesture = 5;
+}
+
+// Step 3 (reveal). Device checks the commitment, then displays the comparison code.
+message RevealEnrollment {
+  uint32 enrollment_id = 1;
+  bytes client_public_key = 2;               // 65 bytes
+  bytes client_sas_nonce = 3;                // 16 bytes
+}
+
+enum ConfirmGesture {
+  CONFIRM_GESTURE_UNSPECIFIED = 0;
+  CONFIRM_GESTURE_HOLD = 1;                  // press ~1 s until the haptic tick, release before 2 s
+  CONFIRM_GESTURE_HOLD_TWICE = 2;            // two HOLDs within 5 s (arming for replace_all)
+}
+
+message CompleteEnrollment {
+  uint32 enrollment_id = 1;
+  bytes client_signature = 2;                // 64 bytes raw r||s (SPEC 6.4)
+}
+
+message EnrollmentResult {
+  bool ok = 1;
+  bytes key_id = 2;                          // 8 bytes
+  bytes device_signature = 3;                // 64 bytes raw r||s (SPEC 6.4)
+  bytes device_id = 4;                       // 8 bytes
+  uint32 slots_used = 5;
+  uint32 slots_total = 6;
+  ErrorCode error = 7;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Session handshake (SPEC 7)
+// ---------------------------------------------------------------------------------------------------------
+message ClientHello {
+  bytes key_id = 1;                          // 8 bytes
+  bytes client_ephemeral_key = 2;            // 65 bytes
+  bytes client_nonce = 3;                    // 16 bytes
+  uint32 client_version_max = 4;             // highest protocol_version the client supports
+}
+
+message DeviceChallenge {
+  fixed32 session_id = 1;                    // random, non-zero
+  bytes device_ephemeral_key = 2;            // 65 bytes
+  bytes device_nonce = 3;                    // 16 bytes
+  bytes device_signature = 4;                // 64 bytes raw r||s
+  uint32 expires_ms = 5;                     // 10000
+}
+
+message ClientAuth {
+  fixed32 session_id = 1;
+  bytes client_signature = 2;                // 64 bytes raw r||s
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Encrypted channel (SPEC 8)
+// ---------------------------------------------------------------------------------------------------------
+message SecureEnvelope {
+  fixed32 session_id = 1;
+  fixed64 counter = 2;                       // per direction, starts at 1, strictly increasing (never 0)
+  bytes ciphertext = 3;                      // AES-128-CCM(SecureMessage) || 16-byte tag
+}
+
+message SecureMessage {
+  uint32 request_id = 1;                     // client-chosen for requests, echoed in responses, 0 = unsolicited
+  reserved 2;                                // padding is applied to the plaintext bytes instead (SPEC 8.6)
+  oneof body {
+    // client -> device
+    StartStream start_stream = 10;
+    SetStreamRate set_stream_rate = 11;
+    GetStreamStatus get_stream_status = 12;
+    StopStream stop_stream = 13;
+    KeepAlive keep_alive = 14;
+    ListEnrollments list_enrollments = 15;
+    RevokeEnrollment revoke_enrollment = 16;
+    RotateClientKey rotate_client_key = 17;
+    EndSession end_session = 18;
+    // device -> client
+    SessionEstablished session_established = 30;
+    StreamStatus stream_status = 31;
+    StreamSample sample = 32;
+    Enrollments enrollments = 33;
+    Ack ack = 34;
+    Error error = 35;
+  }
+}
+
+message SessionEstablished {
+  fixed32 session_timeout_ms = 1;            // 30000
+  fixed32 keepalive_interval_ms = 2;         // 10000
+  fixed64 max_counter = 3;                   // 2^31 - 1
+}
+
+message StartStream {
+  uint32 requested_period_ms = 1;
+}
+
+message SetStreamRate {
+  uint32 requested_period_ms = 1;
+}
+
+message GetStreamStatus {}
+message StopStream {}
+message KeepAlive {}                         // answered with Ack only while no stream runs (SPEC 3.6b)
+message EndSession {}
+message ListEnrollments {}
+
+message RevokeEnrollment {
+  bytes key_id = 1;                          // 8 bytes; may be the caller's own key (session then ends)
+  bool revoke_all_others = 2;
+}
+
+message RotateClientKey {
+  bytes new_client_public_key = 1;           // 65 bytes
+  bytes new_key_signature = 2;               // 64 bytes raw r||s (SPEC 6.5)
+}
+
+message Ack {}
+
+message Enrollments {
+  repeated EnrollmentInfo enrollments = 1;   // max 4
+}
+
+message EnrollmentInfo {
+  bytes key_id = 1;
+  string label = 2;
+  fixed32 enrolled_unix_s = 3;               // 0 if device time was unknown
+  bool is_caller = 4;
+}
+
+// All numeric fields fixed width (SPEC 8.6: no length side channel).
+message StreamStatus {
+  StreamState state = 1;
+  fixed32 stream_id = 2;
+  fixed32 requested_period_ms = 3;
+  fixed32 accepted_period_ms = 4;
+  RateEffect rate_effect = 5;
+  fixed32 last_seq = 6;
+  fixed32 produced_total = 7;
+  fixed32 dropped_total = 8;
+  fixed32 epochs_total = 9;
+  fixed32 invalid_epochs_total = 10;
+  fixed32 measured_epoch_interval_ms = 11;   // median receiver epoch interval from fix UTC deltas, 0 = unknown
+  ReceiverState receiver_state = 12;
+  Availability availability = 13;
+}
+
+enum StreamState {
+  STREAM_STATE_STOPPED = 0;
+  STREAM_STATE_STARTING = 1;
+  STREAM_STATE_STREAMING = 2;
+}
+
+enum ReceiverState {
+  RECEIVER_STATE_UNKNOWN = 0;
+  RECEIVER_STATE_OFF = 1;
+  RECEIVER_STATE_ACQUIRING = 2;
+  RECEIVER_STATE_FIX = 3;
+  RECEIVER_STATE_SILENT = 4;
+}
+
+// One sample per SELECTED receiver epoch. The device never re-sends a sample.
+message StreamSample {
+  fixed32 stream_id = 1;
+  fixed32 seq = 2;                           // 1,2,3... per stream, assigned when the sample is PRODUCED
+  fixed32 epoch_counter = 3;                 // receiver epochs seen since stream start (first epoch = 1)
+  SampleKind kind = 4;
+  fixed32 device_ms = 5;                     // device monotonic ms at epoch completion (wraps at 2^32)
+  fixed32 age_ms = 6;                        // epoch completion -> encryption
+  fixed32 dropped_total = 7;
+  ReceiverState receiver_state = 8;
+
+  // Explicit presence (SPEC 9.3 defines which may appear per kind).
+  optional sfixed64 fix_utc_ms = 9;
+  optional sfixed32 lat_e7 = 10;
+  optional sfixed32 lon_e7 = 11;
+  optional sfixed32 alt_msl_cm = 12;
+  optional sfixed32 geoid_sep_cm = 13;
+  optional fixed32 speed_mm_s = 14;
+  optional fixed32 course_cdeg = 15;         // 0..35999
+  optional fixed32 hdop_x100 = 16;
+  optional fixed32 sats_used = 17;
+  optional fixed32 gga_quality = 18;         // NMEA GGA fix quality 0..8
+}
+
+enum SampleKind {
+  SAMPLE_KIND_UNSPECIFIED = 0;
+  SAMPLE_KIND_NEW_FIX = 1;
+  SAMPLE_KIND_NO_FIX = 2;
+  SAMPLE_KIND_RECEIVER_SILENT = 3;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------------------
+message Error {
+  ErrorCode code = 1;
+  uint32 retry_after_ms = 2;
+  uint32 supported_version_min = 3;
+  uint32 supported_version_max = 4;
+}
+
+enum ErrorCode {
+  ERROR_NONE = 0;
+  ERROR_VERSION_UNSUPPORTED = 1;
+  ERROR_MALFORMED = 2;
+  ERROR_UNSUPPORTED_MESSAGE = 3;
+  ERROR_NOT_AUTHORIZED = 4;
+  ERROR_AUTH_FAILED = 5;
+  ERROR_RATE_LIMITED = 6;
+  ERROR_ENROLLMENT_BUSY = 7;
+  ERROR_ENROLLMENT_NOT_CONFIRMED = 8;
+  ERROR_ENROLLMENT_EXPIRED = 9;
+  ERROR_SLOTS_FULL = 10;
+  ERROR_UNKNOWN_KEY = 11;                    // used only inside an established session (revoke/rotate)
+  ERROR_SESSION_EXPIRED = 12;
+  ERROR_COUNTER_EXHAUSTED = 13;
+  ERROR_RATE_UNSUPPORTED = 14;
+  ERROR_UNAVAILABLE = 15;
+  ERROR_STORAGE = 16;
+  ERROR_INTERNAL = 17;
+  ERROR_COMMITMENT_MISMATCH = 18;
+  ERROR_KEY_ID_COLLISION = 19;
+  ERROR_NOT_ARMED = 20;                      // BeginEnrollment without (matching) physical arming
+}

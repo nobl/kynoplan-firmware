@@ -1,0 +1,7 @@
+KynoPlan Enhanced GNSS Protocol contract
+Copyright The KynoPlan contributors.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This contract is independent of Meshtastic's GPL-3.0 sources; references to Meshtastic PhoneAPI behaviour in
+SPEC.md are descriptive only.

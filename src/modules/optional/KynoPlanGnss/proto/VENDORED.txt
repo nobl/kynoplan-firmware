@@ -1,0 +1,21 @@
+KynoPlan Enhanced GNSS protocol schema, vendored for the KynoPlan GNSS module (nanopb codec).
+
+Upstream:  kynoplan-protocol (the KynoPlan protocol contract repository)
+Tag:       contract-v0.1
+Commit:    902190599be484774248a3944fced2b2e93efd63
+License:   Apache-2.0. LICENSE verbatim from contract-v0.1; NOTICE verbatim from contract-v0.1.1
+           (commit a1322459b9239d890202ef6795194e938046797c, an editorial revision that first added NOTICE).
+
+Files (byte-identical to contract-v0.1:proto/kynoplan/gnss/v0/<file>):
+  kynoplan_gnss.proto    sha256 b91868e1dd4efe9a464f589eacac50cc336b22f37010c6fa1b80fb8ad6030254
+  kynoplan_gnss.options  sha256 a86a234ef5b819a2f15bd33058ead48915920d32cf1bd41768e454b9a28b69d8
+
+Generated: ../generated/kynoplan_gnss.pb.h, ../generated/kynoplan_gnss.pb.c.inc (compiled only through
+           ../KpProtoPb.cpp). Do not edit; regenerate.
+Generator: nanopb-0.4.9.3 (.pio/libdeps/*/Nanopb/generator/nanopb_generator.py, the platformio.ini lib_deps pin
+           nanopb/archive/0.4.93.zip), grpcio-tools 1.85.4 (protobuf 7.36.2) from the PlatformIO penv.
+Command:   ~/.platformio/penv/bin/python src/modules/optional/KynoPlanGnss/proto/regen.py [--check]
+           which verifies the tag commit and the byte equality above, then runs, in src/modules/optional/KynoPlanGnss:
+           python nanopb_generator.py --protoc-opt=--experimental_allow_proto3_optional --error-on-unmatched -q
+                  -I proto -S .c.inc -D <outdir> kynoplan_gnss.proto
+           and rejects output with callback or pointer fields. --check exits 1 if generated/ is stale.

@@ -1,0 +1,53 @@
+#pragma once
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+
+#include "generated/kynoplan_gnss.pb.h"
+#include <stddef.h>
+#include <stdint.h>
+
+namespace kynoplan
+{
+// Where a received frame was refused; rejectStageName() gives the negative.json `stage` value.
+enum class RejectStage : uint8_t {
+    NONE = 0,
+    FRAME_SIZE,   // 3.5
+    DECODE,       // protobuf or nanopb buffer maxima
+    FIELD_LENGTH, // 3.6
+    REQUEST_ID,   // 8.4 order from here to DIRECTION
+    VERSION,
+    SESSION_CHECK,
+    COUNTER_CHECK,
+    CIPHERTEXT_LENGTH,
+    DECRYPT,
+    PADDING,
+    DIRECTION,
+    VALIDATE_POINT, // 7.5
+    COMMITMENT,     // 6.3
+    UNKNOWN_KEY,    // 7.1
+    ARMED_CHECK,    // 6.2
+    STREAM_STATE,   // 9.1
+    COUNT,
+};
+
+const char *rejectStageName(RejectStage stage);
+
+// Received Frame: 3.5 size, nanopb decode, then 3.6 lengths. SecureEnvelope.ciphertext is left to the 8.4 order.
+bool decodeFrame(const uint8_t *data, size_t len, kynoplan_gnss_v0_Frame &out, RejectStage &why);
+// Decrypted, unpadded SecureMessage: nanopb decode, then 3.6 lengths.
+bool decodeSecureMessage(const uint8_t *data, size_t len, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why);
+
+// Canonical encoding (3.6a); false if it does not fit `cap` or exceeds 233 (3.5) resp. 159 (8.6) bytes.
+bool encodeFrame(const kynoplan_gnss_v0_Frame &frame, uint8_t *out, size_t cap, size_t &len);
+bool encodeSecureMessage(const kynoplan_gnss_v0_SecureMessage &msg, uint8_t *out, size_t cap, size_t &len);
+
+// 3.6: every present (non-empty) field has its exact length; strings and repeated fields within their maxima.
+bool frameFieldLengthsValid(const kynoplan_gnss_v0_Frame &frame);
+bool secureMessageFieldLengthsValid(const kynoplan_gnss_v0_SecureMessage &msg);
+
+// 3.6b sender rule: an Error carries only code, plus retry_after_ms for RATE_LIMITED and the version range for
+// VERSION_UNSUPPORTED. Receivers ignore extra fields, so decode does not apply it.
+bool errorFieldsValid(const kynoplan_gnss_v0_Error &error);
+} // namespace kynoplan
+
+#endif // KYNOPLAN_GNSS_STREAM
