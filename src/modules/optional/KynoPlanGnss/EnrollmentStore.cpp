@@ -9,6 +9,10 @@
 #include "FSCommon.h"
 #include "SPILock.h"
 #include "security/SecureZero.h"
+#ifdef ARCH_NRF52
+#include <nrf_sdm.h>
+#include <nrf_soc.h>
+#endif
 
 namespace kynoplan
 {
@@ -112,6 +116,58 @@ class NoStorage : public EnrollmentStorage
 NoStorage fsStorage;
 #endif
 
+#ifdef ARCH_NRF52
+// GPREGRET2, cleared only by a power-on reset or brownout. Meshtastic and the bootloader use GPREGRET; in this tree only
+// the ThinkNode M6 variant writes GPREGRET2, and the KynoPlan module is built for the X1 alone.
+constexpr uint8_t RESET_PENDING_MAGIC = 0x4B;
+class Gpregret2Flag : public RetainedFlag
+{
+  public:
+    bool isSet() override
+    {
+        uint32_t v = 0;
+        if (softDeviceOn())
+            sd_power_gpregret_get(1, &v);
+        else
+            v = NRF_POWER->GPREGRET2;
+        return (v & 0xFF) == RESET_PENDING_MAGIC;
+    }
+    void set() override { write(RESET_PENDING_MAGIC); }
+    void clear() override { write(0); }
+
+  private:
+    // POWER is restricted while the SoftDevice runs (onFactoryReset() comes from the BLE task): only its calls then.
+    static bool softDeviceOn()
+    {
+        uint8_t on = 0;
+        return sd_softdevice_is_enabled(&on) == NRF_SUCCESS && on;
+    }
+    static void write(uint8_t v)
+    {
+        if (!softDeviceOn()) {
+            NRF_POWER->GPREGRET2 = v;
+            return;
+        }
+        sd_power_gpregret_clr(1, 0xFF);
+        if (v)
+            sd_power_gpregret_set(1, v);
+    }
+};
+Gpregret2Flag resetPending;
+#else
+class RamFlag : public RetainedFlag
+{
+  public:
+    bool isSet() override { return set_.load(); }
+    void set() override { set_ = true; }
+    void clear() override { set_ = false; }
+
+  private:
+    std::atomic<bool> set_{false};
+};
+RamFlag resetPending;
+#endif
+
 // RAII for FileOps::lock().
 class OpsLock
 {
@@ -132,6 +188,11 @@ const char *const ENROLLMENT_DIR = "/prefs";
 EnrollmentStorage &defaultEnrollmentStorage()
 {
     return fsStorage; // namespace scope: built before any task runs, so onFactoryReset() may use it from any task
+}
+
+RetainedFlag &resetPendingFlag()
+{
+    return resetPending;
 }
 
 bool AtomicFileStorage::removeIfPresent(const char *path)
@@ -229,6 +290,16 @@ LoadStatus EnrollmentStore::load(uint32_t nowS)
     lastNowS_ = nowS;
     lastPersistS_ = nowS;
     clearState();
+    if (resetPendingFlag().isSet()) {
+        // A reset rebooted before its delete held: finish it first, and load nothing until it holds (fail closed).
+        failedClosed_ = !storage_.remove();
+        if (failedClosed_) {
+            loadStatus_ = LoadStatus::READ_ERROR;
+            LOG_ERROR("KynoPlan enrollment store: factory reset delete still failing, feature unavailable");
+            return loadStatus_;
+        }
+        resetPendingFlag().clear();
+    }
     storage_.recover(); // a tmp an interrupted write or reset left holds an old key: gone before anything else
 
     DiskImage img;
@@ -520,6 +591,7 @@ bool EnrollmentStore::onFactoryReset()
 {
     // May run on the BLE task: the latch first (seq_cst), then one locked delete; RAM is left to the main loop.
     factoryResetLatched_.store(true);
+    resetPendingFlag().set(); // before the delete: a reboot before it holds makes the next load() finish it
     EnrollmentStore *t = factoryResetTarget_.load();
     const bool gone = (t ? t->storage_ : defaultEnrollmentStorage()).remove();
     if (!gone)
@@ -570,7 +642,7 @@ bool EnrollmentStore::isProtectedPath(const char *path)
         seg = end;
     }
     norm[n] = '\0';
-    // Prefix match so the SafeFile ".tmp" sibling is covered too.
+    // Prefix match so the ".tmp" write copy is covered too.
     const char *protectedPath = ENROLLMENT_FILE_PATH + 1;
     return strncmp(norm, protectedPath, strlen(protectedPath)) == 0;
 }

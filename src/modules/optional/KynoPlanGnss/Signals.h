@@ -5,8 +5,8 @@
 #include "Platform.h"
 #include <stdint.h>
 
-// SPEC 6.2/6.3 owner signals as LED segments anchored to their start time, so a late update() never drifts a cycle;
-// a stall that would skip a whole segment of a repeating signal restarts it from its first segment.
+// SPEC 6.2/6.3 owner signals as LED segments anchored to their start time, so a late update() never drifts a cycle; a
+// stall that would skip a segment of a repeating signal, or cut a code blink by over 50 ms, restarts it from the top.
 namespace kynoplan
 {
 
@@ -45,6 +45,7 @@ class SignalPlayer
     struct Segment {
         uint32_t ms;
         bool on;
+        bool blink; // a CODE group's on or off: it must not be cut short
     };
     size_t segmentCount() const;
     Segment segment(size_t i) const;

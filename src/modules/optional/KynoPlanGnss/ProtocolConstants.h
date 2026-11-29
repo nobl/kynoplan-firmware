@@ -72,6 +72,7 @@ constexpr uint32_t CODE_BLINK_ON_MS = 300;
 constexpr uint32_t CODE_BLINK_OFF_MS = 300;
 constexpr uint32_t CODE_GROUP_PAUSE_MS = 1000;
 constexpr uint32_t CODE_CYCLE_PAUSE_MS = 2500;
+constexpr uint32_t CODE_BLINK_LATE_MAX_MS = 50;   // a blink entered later restarts the code: each stays >= 250 ms, unmistakable
 constexpr uint32_t COMPLETE_TIMEOUT_MS = 15000;   // default: CONFIRMED -> CompleteEnrollment
 constexpr uint32_t ENDED_STATUS_SHOWN_MS = 60000; // default: EXPIRED/ABORTED reported this long
 

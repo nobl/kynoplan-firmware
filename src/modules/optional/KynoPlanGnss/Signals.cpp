@@ -104,27 +104,27 @@ SignalPlayer::Segment SignalPlayer::segment(size_t i) const
     switch (signal_) {
     case Signal::ARMED:
     case Signal::ARMED_REPLACE_ALL:
-        return i == 0 ? Segment{ARMED_PULSE_ON_MS, true} : Segment{ARMED_PULSE_OFF_MS, false};
+        return i == 0 ? Segment{ARMED_PULSE_ON_MS, true, false} : Segment{ARMED_PULSE_OFF_MS, false, false};
     case Signal::FAILURE:
-        return Segment{FAILURE_BLINK_MS, i % 2 == 0};
+        return Segment{FAILURE_BLINK_MS, i % 2 == 0, false};
     case Signal::SUCCESS:
-        return Segment{SUCCESS_STEADY_MS, true};
+        return Segment{SUCCESS_STEADY_MS, true, false};
     default:
         break;
     }
     // CODE: marker, gap, first x (on, off), group pause, second x (on, off), cycle pause.
     const size_t secondStart = 3 + 2 * (size_t)first_;
     if (i == 0)
-        return Segment{CODE_MARKER_MS, true};
+        return Segment{CODE_MARKER_MS, true, false};
     if (i == 1)
-        return Segment{CODE_MARKER_GAP_MS, false};
+        return Segment{CODE_MARKER_GAP_MS, false, false};
     if (i < secondStart - 1)
-        return (i - 2) % 2 == 0 ? Segment{CODE_BLINK_ON_MS, true} : Segment{CODE_BLINK_OFF_MS, false};
+        return (i - 2) % 2 == 0 ? Segment{CODE_BLINK_ON_MS, true, true} : Segment{CODE_BLINK_OFF_MS, false, true};
     if (i == secondStart - 1)
-        return Segment{CODE_GROUP_PAUSE_MS, false};
+        return Segment{CODE_GROUP_PAUSE_MS, false, false};
     if (i < secondStart + 2 * (size_t)second_)
-        return (i - secondStart) % 2 == 0 ? Segment{CODE_BLINK_ON_MS, true} : Segment{CODE_BLINK_OFF_MS, false};
-    return Segment{CODE_CYCLE_PAUSE_MS, false};
+        return (i - secondStart) % 2 == 0 ? Segment{CODE_BLINK_ON_MS, true, true} : Segment{CODE_BLINK_OFF_MS, false, true};
+    return Segment{CODE_CYCLE_PAUSE_MS, false, false};
 }
 
 uint32_t SignalPlayer::update(uint32_t nowMs)
@@ -161,8 +161,11 @@ uint32_t SignalPlayer::update(uint32_t nowMs)
             }
             next = 0;
         }
-        if (repeats() && into - ms >= segment(next).ms) {
-            segIndex_ = 0; // a stall would skip a segment: restart from the marker, that cycle does not count
+        const Segment upcoming = segment(next);
+        const uint32_t late = into - ms;
+        if (repeats() && (late >= upcoming.ms || (upcoming.blink && late > CODE_BLINK_LATE_MAX_MS))) {
+            // A stall would skip a segment or cut a blink short: restart from the marker, that cycle does not count.
+            segIndex_ = 0;
             segStartMs_ = nowMs;
             break;
         }

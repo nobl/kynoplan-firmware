@@ -1084,7 +1084,7 @@ bool NodeDB::factoryReset(bool eraseBleBonds)
 {
     LOG_INFO("Factory reset");
 #if defined(KYNOPLAN_GNSS_STREAM)
-    // Wipe the in-RAM identity and latch the store read-only, so nothing re-persists it before the reboot.
+    // Latch the store read-only and delete its file (takes spiLock itself); the main loop wipes the in-RAM identity.
     kynoplan::EnrollmentStore::onFactoryReset();
 #endif
     // first, remove the "/prefs" (this removes most prefs)

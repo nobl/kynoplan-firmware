@@ -32,7 +32,7 @@ class ProtocolEngine
     ProtocolEngine &operator=(const ProtocolEngine &) = delete;
 
     // selfTest, store load, identity (generated through Entropy when MISSING, then checked). False = unhealthy: the
-    // engine fails closed (availability UNSPECIFIED, handshake and enrollment refused).
+    // engine fails closed (availability UNSPECIFIED, handshake and enrollment refused); poll() retries a READ_ERROR.
     bool begin();
     // One received frame of the BLE connection connGen; a new connGen is a new connection (throttles reset).
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen);
@@ -95,6 +95,8 @@ class ProtocolEngine
     bool acceptsAuthRequests();
     // First main-loop entry after a factory reset latched: store RAM, session, stream, handshake and enrollment end.
     void applyFactoryReset();
+    // begin() again once due while unhealthy after a READ_ERROR load; ms until the next retry, SignalPlayer::IDLE if none.
+    uint32_t retryLoad(uint32_t now);
     void newConnection(uint32_t connGen);
     void expireTimers(uint32_t now);
     void discardPending();
@@ -134,6 +136,11 @@ class ProtocolEngine
 
     bool healthy_ = false;
     bool factoryResetSeen_ = false;
+    // A READ_ERROR load is retried from poll(): first 1 s after it, each wait doubling up to 10 min.
+    static constexpr uint32_t LOAD_RETRY_MIN_MS = 1000;
+    static constexpr uint32_t LOAD_RETRY_MAX_MS = 600000;
+    uint32_t loadRetryAtMs_ = 0;
+    uint32_t loadRetryDelayMs_ = LOAD_RETRY_MIN_MS;
     uint32_t deviceVersionMax_ = PROTOCOL_VERSION_MAX;
 
     // Per-connection Hello throttles (7.4)

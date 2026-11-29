@@ -16,7 +16,7 @@ class Gesture
         NONE,
         PRESS,      // press edge
         TICK,       // held for 1000 ms: the haptic tick
-        ESCAPE,     // held for 3900 ms (design Q3)
+        ESCAPE,     // held for 3900 ms: aborts an owned attempt
         HOLD,       // release edge of a HOLD
         HOLD_TWICE, // release edge of a HOLD that completes a HOLD_TWICE
         RELEASE,    // any other release edge

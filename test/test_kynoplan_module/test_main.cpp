@@ -33,6 +33,8 @@
 //   - The BLE link state is the BLE PhoneAPI's own: a serial client finishing its config (api_state = STATE_SERIAL) does
 //     not stop the BLE stream.
 //   - SPEC 6.1/6.5: the module's store is NodeDB::factoryReset()'s target, so a reset leaves the module fail-closed.
+//   - SPEC 6.2 step 4 / review DEF-001: through the button tap, a HOLD pressed before the code was shown in full is
+//     ignored (no push, not counted) even when released after it; a HOLD pressed afterwards confirms.
 //
 // Regressions guarded: a decode or reply on the BLE task; a serial, mesh or loopback packet reaching the engine; the
 // want_config or close hook removed, swapped or applied to non-BLE transports; a config restart that resets the Hello
@@ -41,7 +43,7 @@
 // dropped_total off by one; a frame "sent" into a full queue (lost uncounted, counter spent); the link tied to the global
 // api_state; the store not registered as the factory-reset target; any mesh-side effect of a stream; the
 // wantsAwake mirror not cleared on teardown; the kick lost; the ButtonThread hook not returning while owned; the Q1
-// exemption missing.
+// exemption missing; an early press confirming (or counted) on the module path.
 //
 // Known limitation, pinned so a change is noticed: the phone queue is shared and close() does not flush it, so a
 // response still unread at a close reaches whichever client reads the queue next.
@@ -561,7 +563,8 @@ static void runUntilCodeShown()
 
 /// 6.2 steps 0-3 through the button tap and BLE: armed, Begin, Reveal; the code is showing. A normal arming takes
 /// Begin only HOLD_TWICE_WINDOW_MS after its HOLD (DEF-001), so the client waits that long first, as the app retries.
-static void enrollUntilWaitingForConfirmation(KpClient &cl)
+/// Returns the ms from the Reveal (now) until the code has been shown in full once when nothing stalls.
+static uint32_t enrollUntilWaitingForConfirmation(KpClient &cl)
 {
     hold();
     TEST_ASSERT_EQUAL(Enrollment::State::ARMED, kpModule->engineForTest().enrollment().state());
@@ -587,6 +590,9 @@ static void enrollUntilWaitingForConfirmation(KpClient &cl)
     kptest::Frame waiting = cl.request(r);
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, waiting.which_body);
     TEST_ASSERT_EQUAL(Enrollment::State::WAIT_CONFIRM, kpModule->engineForTest().enrollment().state());
+    const ComparisonCode code = comparisonCode(cl.key.pub, kpModule->storeForTest().identityPublic(), sasNonce,
+                                               pending.body.enrollment_pending.device_nonce.bytes, false);
+    return SignalPlayer::codeCycleMs(code.first, code.second) - CODE_CYCLE_PAUSE_MS;
 }
 
 // SPEC 5 / design 1.2: every send checks that no link event has happened since the engine was last told. The CONFIRMED
@@ -611,6 +617,39 @@ void test_confirmed_push_after_an_unseen_config_restart_is_dropped(void)
     hold();
     kptest::Frame push = decode(deviceRecv());
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_authorization_status_tag, push.which_body, "control: pushed");
+    TEST_ASSERT_EQUAL_UINT32(0, push.request_id);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_CONFIRMED,
+                      push.body.authorization_status.enrollment_state);
+}
+
+// Review DEF-001 at module level, through the button tap ButtonThread calls (kynoplanGnssOnButton) and the module's own
+// clock: a HOLD pressed 500 ms before the code has been shown in full and released 1000 ms after it is a valid HOLD
+// gesture, but its press came too early, so it confirms nothing, pushes nothing and is not counted as a failure (the
+// owner rule: an early press is ignored, never penalised); the attempt goes on. A HOLD pressed after codeShown() then
+// confirms and pushes CONFIRMED. Guards the module path feeding the engine a press time other than its press edge.
+void test_early_press_through_the_button_tap_confirms_nothing_a_later_one_confirms(void)
+{
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    const uint32_t shownIn = enrollUntilWaitingForConfirmation(*client);
+    const uint32_t revealAt = Time::getMillis();
+    runModuleUntil([revealAt, shownIn] { return Time::getMillis() - revealAt >= shownIn - 500; }, shownIn);
+    TEST_ASSERT_FALSE(kpModule->engineForTest().enrollment().codeShown());
+    const uint32_t pressedAt = Time::getMillis();
+    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssOnButton(true, pressedAt), "the attempt owns the button");
+    runModuleUntil([pressedAt] { return Time::getMillis() - pressedAt >= 1500; }, 1500);
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().enrollment().codeShown(), "test premise: released after the code");
+    kynoplanGnssOnButton(false, Time::getMillis());
+    runModule();
+    TEST_ASSERT_EQUAL(Enrollment::State::WAIT_CONFIRM, kpModule->engineForTest().enrollment().state());
+    expectNoKynoFrame("an early press pushes nothing");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->storeForTest().failureCount(), "an early press is not a failure");
+
+    Time::advanceTestMillis(1000);
+    runModule();
+    hold();
+    TEST_ASSERT_EQUAL(Enrollment::State::CONFIRMED, kpModule->engineForTest().enrollment().state());
+    const kptest::Frame push = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, push.which_body);
     TEST_ASSERT_EQUAL_UINT32(0, push.request_id);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_CONFIRMED,
                       push.body.authorization_status.enrollment_state);
@@ -1010,6 +1049,7 @@ void setup()
     RUN_TEST(test_close_ends_the_session_and_resets_the_throttle);
     RUN_TEST(test_frame_from_an_old_link_generation_is_dropped);
     RUN_TEST(test_confirmed_push_after_an_unseen_config_restart_is_dropped);
+    RUN_TEST(test_early_press_through_the_button_tap_confirms_nothing_a_later_one_confirms);
     RUN_TEST(test_stock_ble_client_never_receives_a_port300_frame);
     RUN_TEST(test_unread_answer_outlives_a_close_known_limitation);
     RUN_TEST(test_backpressure_with_mesh_packets_in_the_phone_queue);

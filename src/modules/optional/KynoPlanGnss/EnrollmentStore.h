@@ -19,7 +19,7 @@ constexpr size_t ENROLL_KEY_ID_LEN = 8;
 constexpr size_t ENROLL_LABEL_MAX = 16;
 
 constexpr const char *ENROLLMENT_FILE_PATH = "/prefs/kynoplan_gnss.bin";
-constexpr const char *ENROLLMENT_FILE_TMP_PATH = "/prefs/kynoplan_gnss.bin.tmp"; // SafeFile's sibling
+constexpr const char *ENROLLMENT_FILE_TMP_PATH = "/prefs/kynoplan_gnss.bin.tmp"; // AtomicFileStorage's write copy
 
 // Failure counter policy (SPEC 7.4): from the 3rd failure the lockout is 10 min, doubling per further failure, 24 h cap.
 constexpr uint32_t ENROLL_FAILURES_BEFORE_LOCKOUT = 3;
@@ -47,8 +47,8 @@ enum class EnrollResult : uint8_t {
 enum class LoadStatus : uint8_t {
     OK = 0,
     MISSING,             // no file: first start or after a factory reset
-    CORRUPT,             // wrong length, bad magic, version 0 or CRC mismatch
-    READ_ERROR,          // the filesystem failed to open or read an existing file; load() may be retried
+    CORRUPT,             // wrong length, bad magic, version 0 or CRC mismatch; final, never retried
+    READ_ERROR,          // the filesystem failed to open or read an existing file; the engine retries load() with backoff
     UNSUPPORTED_VERSION, // valid magic, newer format (written by newer firmware before a downgrade)
 };
 
@@ -103,7 +103,7 @@ class FileOps
 };
 
 // ENROLLMENT_FILE_PATH through ops: each operation is one critical section of ops' lock, and write() checks the
-// factory-reset latch inside its section, so a reset's remove() is ordered wholly before or after it (design: DEF-002).
+// factory-reset latch inside its section, so a reset's remove() is ordered wholly before or after it.
 class AtomicFileStorage : public EnrollmentStorage
 {
   public:
@@ -139,6 +139,19 @@ EnrollmentStorage::ReadStatus readEnrollmentFile(Fs &fs, FileStat stat, Mode rea
 // AtomicFileStorage on FSCom under spiLock (write tmp, full readback, rename); read-only failure everywhere without FSCom.
 EnrollmentStorage &defaultEnrollmentStorage();
 
+// One flag that survives a soft reboot (crash, watchdog, the reset's own reboot) but not a power cycle.
+class RetainedFlag
+{
+  public:
+    virtual ~RetainedFlag() {}
+    virtual bool isSet() = 0;
+    virtual void set() = 0;
+    virtual void clear() = 0;
+};
+
+// "A factory reset has not yet deleted the file": GPREGRET2 on nRF52, RAM elsewhere (a restart there is a power cycle).
+RetainedFlag &resetPendingFlag();
+
 // Not thread-safe: every call but onFactoryReset() and factoryResetLatched() must run on the main loop thread.
 class EnrollmentStore
 {
@@ -149,6 +162,7 @@ class EnrollmentStore
     explicit EnrollmentStore(EnrollmentStorage &storage = defaultEnrollmentStorage()) : storage_(storage) {}
 
     // nowS is monotonic uptime seconds. Safe to call again to retry after READ_ERROR; see LoadStatus for failure handling.
+    // With resetPendingFlag() set it first deletes the file; READ_ERROR (nothing loaded) until that delete holds.
     LoadStatus load(uint32_t nowS);
     LoadStatus lastLoadStatus() const { return loadStatus_; }
     // False while failed closed after a bad load, or after a factory reset until reboot: the feature is unavailable.
@@ -189,14 +203,21 @@ class EnrollmentStore
 
     // The module's instance, whose storage onFactoryReset() deletes from (default storage if none); nullptr detaches.
     static void setFactoryResetTarget(EnrollmentStore *store);
-    // NodeDB::factoryReset(), any task, before its rmDir("/prefs"): latches every store read-only until reboot, then
-    // deletes the file and its temporary copy (no RAM touched). True once both are durably gone.
+    // NodeDB::factoryReset(), any task, before its rmDir("/prefs"): latches every store read-only until reboot, sets
+    // resetPendingFlag(), then deletes the file and its temporary copy (no RAM touched). True once both are durably gone.
     static bool onFactoryReset();
     static bool factoryResetLatched() { return factoryResetLatched_.load(); }
     // Main loop: once latched, empties RAM (first call, which returns true) and retries the delete until it holds.
     bool applyFactoryReset();
 #if defined(PIO_UNIT_TESTING)
-    static void clearFactoryResetLatchForTest() { factoryResetLatched_ = false; }
+    // A power cycle: the latch and the reset-pending flag are both gone.
+    static void clearFactoryResetLatchForTest()
+    {
+        factoryResetLatched_ = false;
+        resetPendingFlag().clear();
+    }
+    // A soft reboot: the latch (RAM) is gone, the reset-pending flag survives.
+    static void softRebootForTest() { factoryResetLatched_ = false; }
     // The first half of onFactoryReset() alone: another task's latch store, before it gets the lock.
     static void latchFactoryResetForTest() { factoryResetLatched_ = true; }
     // Runs inside persist() between its availability check and the write: another task's reset landing there.

@@ -89,6 +89,7 @@ ProtocolEngine::~ProtocolEngine()
 bool ProtocolEngine::begin()
 {
     healthy_ = false;
+    loadRetryAtMs_ = clock_.nowMs() + loadRetryDelayMs_; // when poll() retries a READ_ERROR below
     if (!crypto::selfTest())
         return false;
     LoadStatus st = store_.load(clock_.uptimeS());
@@ -103,6 +104,19 @@ bool ProtocolEngine::begin()
     crypto::secureWipe(priv, sizeof(priv));
     healthy_ = ok && store_.available();
     return healthy_;
+}
+
+uint32_t ProtocolEngine::retryLoad(uint32_t now)
+{
+    // A failed read may be transient; CORRUPT and a newer format stay failed closed (no retry) until a factory reset.
+    if (healthy_ || store_.lastLoadStatus() != LoadStatus::READ_ERROR || EnrollmentStore::factoryResetLatched())
+        return SignalPlayer::IDLE;
+    if (Throttle::deadlinePassedAt(now, loadRetryAtMs_)) {
+        loadRetryDelayMs_ = loadRetryDelayMs_ >= LOAD_RETRY_MAX_MS / 2 ? LOAD_RETRY_MAX_MS : loadRetryDelayMs_ * 2;
+        if (begin())
+            LOG_INFO("KynoPlan GNSS: enrollment store readable again, module enabled");
+    }
+    return healthy_ ? SignalPlayer::IDLE : remainingUntil(now, loadRetryAtMs_);
 }
 
 Availability ProtocolEngine::availability()
@@ -203,10 +217,12 @@ uint32_t ProtocolEngine::poll()
 {
     applyFactoryReset();
     uint32_t now = clock_.nowMs();
+    const uint32_t retryIn = retryLoad(now);
     expireTimers(now);
     store_.tick(clock_.uptimeS());
     uint32_t next = enrollment_.poll(now);
     next = next < POLL_IDLE_MS ? next : POLL_IDLE_MS;
+    next = retryIn < next ? retryIn : next;
     if (pending_.active) {
         uint32_t r = remainingUntil(now, pending_.expiresAtMs);
         next = r < next ? r : next;
@@ -366,6 +382,8 @@ void ProtocolEngine::handleEnrollment()
     else
         sendError(rid, code);
     crypto::secureWipe(&tx_, sizeof(tx_));
+    if (live_ && !store_.find(callerKeyId_))
+        teardownSession(); // a replace_all revoked the session's own key: ends like a self-revoke, after the answer
 }
 
 void ProtocolEngine::handleHello(uint32_t now)

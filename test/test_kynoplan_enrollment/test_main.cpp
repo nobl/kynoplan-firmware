@@ -33,8 +33,9 @@
 //    (Q11: arming is not bound to a connection); Reveal or Complete without an attempt. No unauthenticated frame
 //    can move the counter without a physical arming;
 //  - SPEC 7.4 / 13 lockout: after 3 failures a HOLD does not arm, the button is not taken, and the refusal (the
-//    failure signal) is shown at most once per 10 s (9 999 ms later nothing, 10 000 ms later again); once the lockout
-//    has run out a HOLD arms;
+//    failure signal) is shown at most once per 10 s (9 999 ms later nothing, 10 000 ms later again, and again
+//    2^31 + 10 001 ms later: elapsed time, not a stored deadline, review DEF-005); once the lockout has run out a HOLD
+//    arms;
 //  - SPEC 6.3 display: the code cycle is marker 1500 on, gap 1000, `first` x (300 on, 300 off), pause 1000,
 //    `second` x (300 on, 300 off), pause 2500 - 6000 + 600 * (first + second) ms, 7200 for "1 then 1" and 10 800 for
 //    "4 then 4" - repeated; the code the engine shows after Reveal is the one the client computes from its own nonce
@@ -56,15 +57,20 @@
 //    attempt whose code that was. Earlier presses - before the Reveal, in the marker, in the first group, held across
 //    the moment, or the owner's late hold an attacker waited 5 s for - are ignored silently (no push, no failure, no
 //    signal) and the attempt goes on; a HOLD_TWICE counts as a HOLD. A main-loop stall that would skip a whole segment
-//    restarts the code from its marker and that cycle does not count (RISK-002); a late poll that only shortens a
-//    segment costs nothing. A press of an attempt a second Begin ended confirms nothing in it or the next attempt;
+//    restarts the code from its marker and that cycle does not count (RISK-002), and so does an update that enters a
+//    blink (its on, or the off between two blinks) more than 50 ms late, which would leave it under 250 ms (review
+//    RISK-NEW-1); a poll at most 50 ms late only shortens that segment and costs nothing. A press of an attempt a
+//    second Begin ended confirms nothing in it or the next attempt;
 //  - review DEF-002: a factory reset latched from any task ends an arming or a pending attempt at the next main-loop
-//    entry, and a HOLD after it confirms nothing.
+//    entry, and a HOLD after it confirms nothing;
+//  - review IMP-004 / SPEC 6.5: a replace_all enrollment that revokes the live session's own key ends that session
+//    right after the EnrollmentResult, as a self-revoke does; a normal enrollment leaves it live.
 //
 // Regressions guarded: an attacker's Begin(false) and Reveal slipped into the HOLD_TWICE gap so the owner's upgrade
 // hold confirms an unseen code (DEF-001), the Begin wait off by one at 5000 ms or kept after the upgrade, a hold pressed
 // before the code was shown in full confirming (also when released after it, or when the eligibility moment is off by
-// one, taken at the release, computed from the clock, or reached across a stall that skipped a blink), an early press
+// one, taken at the release, computed from the clock, or reached across a stall that skipped a blink or cut one to a
+// flash), an early press
 // aborting and counting a failure instead of being ignored, a HOLD_TWICE ignored while a code is shown; a confirmation
 // still possible after a factory reset; a HOLD window off by one at either end, or ticking late;
 // HOLD_TWICE measured inclusively or from the press, or restarting the arming window; the button left to other actions while
@@ -73,7 +79,8 @@
 // that way), the failure signal (aborts invisible to the owner) or the disarm; frames without an arming that count failures
 // (remote lockout); a window enforced only from poll(), so a late Begin or HOLD slips in; a mismatching mode, a full store or a
 // malformed Begin consuming the arming; a link event killing a bare arming, or a new connection not killing an attempt; the
-// lockout not refusing arming, or refusing silently or on every press; a code cycle without its trailing off or pauses (wrong
+// lockout not refusing arming, or refusing silently or on every press, or silently for 24.8 days after a wrap; a session
+// left live on a key a replace_all revoked; a code cycle without its trailing off or pauses (wrong
 // blink count or a cycle off the 7.2-10.8 s range the app animates), or the code built from swapped inputs; a result signed over
 // the wrong bytes; a replace_all that keeps old slots; the CONFIRMED push sent with a request_id or from a timer.
 //
@@ -91,6 +98,7 @@ extern "C" void kpProbeSignalUpdate() __asm__("_ZN8kynoplan12SignalPlayer6update
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
+#include "support/KynoPlanTestClient.h"
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1348,11 +1356,15 @@ static void test_confirm_needs_press_at_or_after_full_code_shown_earlier_ignored
 // Eligibility comes from what the player showed, not from the clock. A main-loop stall that would skip a whole segment
 // of the code (here no poll from 2400 to 3150 ms after the Reveal: the first blink's on and off) restarts the cycle from
 // the marker (RISK-002: no blink is lost), that cycle does not count, and a press at Reveal + the display time - which
-// clock arithmetic would accept - is ignored; the code shown in full after the restart then counts. A late poll that
-// only shortens a segment (2650 ms) costs nothing.
+// clock arithmetic would accept - is ignored; the code shown in full after the restart then counts. So does a shorter
+// stall that would leave the first 300 ms blink on for less than 250 ms: the poll 51 ms or 299 ms late into it (2551,
+// 2799 ms) restarts too (review RISK-NEW-1: a 1 ms flash would otherwise count as a blink). A poll at most 50 ms late
+// into it (2550 ms) only shortens that blink and costs nothing.
 static void test_main_loop_stall_restarts_code_from_marker_and_that_cycle_does_not_count(void)
 {
-    for (int stall = 0; stall < 2; stall++) {
+    const uint32_t stalls[] = {150, 151, 399, 750}; // after 2400 ms: 50, 51 and 299 ms into the first blink, past it
+    for (uint32_t extra : stalls) {
+        const bool stall = extra > 150;
         freshRig();
         Phone cl;
         arm();
@@ -1360,13 +1372,13 @@ static void test_main_loop_stall_restarts_code_from_marker_and_that_cycle_does_n
         revealOk(cl);
         const uint32_t shown = displayMs(cl);
         runFor(2400); // marker shown, in the gap before the first group
-        rig->clock.ms += stall ? 750 : 250;
+        rig->clock.ms += extra;
         rig->engine.poll();
         const uint32_t resumed = now();
         TEST_ASSERT_TRUE_MESSAGE(ledAt(resumed), stall ? "restarted at the marker" : "first blink, shortened");
         runFor(revealAtMs + shown - now());
-        TEST_ASSERT_EQUAL_MESSAGE(stall != 0, ledAt(resumed + 300), "a marker (1500 ms on), not a blink (off at 2800)");
-        TEST_ASSERT_EQUAL(stall == 0, rig->engine.enrollment().codeShown());
+        TEST_ASSERT_EQUAL_MESSAGE(stall, ledAt(resumed + 300), "a marker (1500 ms on), not a blink (off at 2800)");
+        TEST_ASSERT_EQUAL(!stall, rig->engine.enrollment().codeShown());
         TEST_ASSERT_TRUE(button(true));
         TEST_ASSERT_TRUE(finishHold(now()));
         if (!stall) {
@@ -1516,6 +1528,25 @@ static void test_lockout_refusal_interval_9999_10000(void)
     }
 }
 
+// Review DEF-005: the refusal interval is elapsed time, not a stored deadline. A refusal 2^31 + 10 001 ms after the last
+// shown one (about 24.9 days of an unbroken lockout) is shown again; a deadline compare would read that far side of the
+// wrap as 10 s still to come and hide every refusal for another 24.8 days.
+static void test_lockout_refusal_shown_again_2pow31_plus_interval_plus_1ms_later(void)
+{
+    for (int i = 0; i < 3; i++)
+        rig->store.recordFailure(rig->clock.uptime); // the lockout runs on uptime, which stays put here
+    TEST_ASSERT_FALSE(hold(1500));
+    const uint32_t t0 = now();
+    expectFailureSignalFrom(t0);
+    rig->clock.ms = t0 + 0x80000000u + REFUSED_SIGNAL_MIN_INTERVAL_MS + 1 - 1500;
+    TEST_ASSERT_FALSE(hold(1500));
+    const uint32_t t1 = now();
+    TEST_ASSERT_EQUAL_UINT32(t0 + 0x80000000u + REFUSED_SIGNAL_MIN_INTERVAL_MS + 1, t1);
+    runFor(1000);
+    TEST_ASSERT_TRUE_MESSAGE(ledAt(t1), "refusal LED");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, ledEdgeCount(t1, 1000, 'L'), "refusal pulses");
+}
+
 // ---- signals (6.2, 6.3)
 
 static void test_code_cycle_6000_plus_600_per_blink_7200_to_10800(void)
@@ -1558,6 +1589,52 @@ static void test_code_cycle_6000_plus_600_per_blink_7200_to_10800(void)
                 TEST_ASSERT_EQUAL_CHAR(k % 2 ? '0' : '1', out.log[i].kind);
             }
         }
+    }
+}
+
+// Review RISK-NEW-1, on the player alone for "2 then 1" (display 5300 ms): an update that enters a blink's on (due at
+// 2500) or the off between the first group's two blinks (due at 2800) more than 50 ms late would leave it under 250 ms,
+// so the code restarts from the marker at that update and the cut pass is not reported shown; 50 ms late only shortens
+// it, the next edge stays anchored and the pass counts at 5300. The off case guards two blinks merging into one, which
+// miscounts the code as surely as a blink too short to see.
+static void test_code_blink_entered_over_50ms_late_restarts_from_marker(void)
+{
+    struct Case {
+        uint32_t dueMs;
+        uint32_t lateMs;
+        bool on;
+    } cases[] = {{2500, 50, true}, {2500, 51, true}, {2500, 299, true}, {2800, 50, false}, {2800, 51, false}};
+    for (const Case &c : cases) {
+        RecordingSignals out;
+        uint32_t t = T0;
+        out.clock = &t;
+        SignalPlayer p(out);
+        p.play(Signal::CODE, t, 2, 1, 7);
+        while (t != T0 + c.dueMs) { // exactly along the reported edges, stopping without the update at the due edge
+            uint32_t n = p.update(t);
+            uint32_t left = T0 + c.dueMs - t;
+            t += n < left ? n : left;
+        }
+        t += c.lateMs;
+        const uint32_t late = t;
+        const uint32_t next = p.update(t);
+        const bool restart = c.lateMs > CODE_BLINK_LATE_MAX_MS;
+        bool ledOn = false;
+        for (const auto &e : out.log)
+            ledOn = e.kind == '1' ? true : e.kind == '0' ? false : ledOn;
+        TEST_ASSERT_EQUAL_MESSAGE(restart || c.on, ledOn, restart ? "restart shows the marker" : "the blink segment, shortened");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(restart ? CODE_MARKER_MS : 300 - c.lateMs, next, "next edge anchored");
+        const uint32_t end = (restart ? late : T0) + 5300;
+        uint32_t at = 0;
+        while (t != end) {
+            TEST_ASSERT_FALSE_MESSAGE(p.codeShown(7, at), "shown before its pass ended");
+            uint32_t n = p.update(t);
+            uint32_t left = end - t;
+            t += n < left ? n : left;
+        }
+        p.update(t);
+        TEST_ASSERT_TRUE(p.codeShown(7, at));
+        TEST_ASSERT_EQUAL_UINT32(end, at);
     }
 }
 
@@ -1688,6 +1765,50 @@ static void test_enroll_replace_all_with_full_store_leaves_only_new_key(void)
         TEST_ASSERT_NULL(rig->store.find(k.keyId));
 }
 
+// Review IMP-004 (SPEC 6.5): a live session whose own key a replace_all enrollment revokes ends as a self-revoke does,
+// right after the EnrollmentResult went out: nothing else is sent, and its next envelope is dropped silently.
+// Control: a normal enrollment revokes nothing, so the session stays live and its KeepAlive is acked.
+static void test_replace_all_revoking_the_session_key_ends_the_session_after_the_result(void)
+{
+    for (int replaceAll = 0; replaceAll < 2; replaceAll++) {
+        freshRig();
+        kptest::Client session([](const Bytes &b) { feed(b); },
+                               [] {
+                                   TEST_ASSERT_FALSE_MESSAGE(rig->transport.sent.empty(), "no frame sent");
+                                   Bytes b = rig->transport.sent.front();
+                                   rig->transport.sent.pop_front();
+                                   return b;
+                               });
+        EnrollmentSlot s = {};
+        memcpy(s.clientPublicKey, session.key.pub, 65);
+        memcpy(s.keyId, session.key.keyId, 8);
+        TEST_ASSERT_EQUAL(EnrollResult::OK, rig->store.addSlot(s, false));
+        session.connect(rig->device.pub);
+        TEST_ASSERT_TRUE(rig->engine.sessionLive());
+
+        Phone cl;
+        cl.replaceAll = replaceAll != 0;
+        if (cl.replaceAll)
+            armReplaceAll();
+        else
+            arm();
+        beginOk(cl);
+        revealOk(cl);
+        confirm(cl);
+        feed(completeFrame(cl));
+        TEST_ASSERT_TRUE(result().ok); // the result is the only frame sent
+        TEST_ASSERT_EQUAL_MESSAGE(!cl.replaceAll, rig->store.find(session.key.keyId) != nullptr, "session key revoked");
+        TEST_ASSERT_EQUAL_MESSAGE(!cl.replaceAll, rig->engine.sessionLive(), "session live after the result");
+        const kynoplan_gnss_v0_SecureMessage ka = session.msgOf(kynoplan_gnss_v0_SecureMessage_keep_alive_tag);
+        if (cl.replaceAll) {
+            session.sendSecure(ka);
+            expectNothingSent();
+        } else {
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag, session.secureRequest(ka).which_body);
+        }
+    }
+}
+
 // The ABORTED/EXPIRED status is shown for 60 s after the end (59 999 still, 60 000 NONE), or until the next arming.
 static void test_ended_status_60s_or_until_next_arming(void)
 {
@@ -1782,10 +1903,13 @@ void setup()
     RUN_TEST(test_factory_reset_ends_arming_or_attempt_and_confirms_nothing);
     RUN_TEST(test_lockout_refuses_arming_refusal_signal_once_per_10s);
     RUN_TEST(test_lockout_refusal_interval_9999_10000);
+    RUN_TEST(test_lockout_refusal_shown_again_2pow31_plus_interval_plus_1ms_later);
     RUN_TEST(test_code_cycle_6000_plus_600_per_blink_7200_to_10800);
+    RUN_TEST(test_code_blink_entered_over_50ms_late_restarts_from_marker);
     RUN_TEST(test_success_signal_3s_on_with_short_pulse);
     RUN_TEST(test_enroll_normal_end_to_end);
     RUN_TEST(test_enroll_replace_all_with_full_store_leaves_only_new_key);
+    RUN_TEST(test_replace_all_revoking_the_session_key_ends_the_session_after_the_result);
     RUN_TEST(test_ended_status_60s_or_until_next_arming);
     RUN_TEST(test_only_the_confirmed_push_is_unprompted);
     RUN_TEST(test_unflagged_probe_symbols_resolve_here);

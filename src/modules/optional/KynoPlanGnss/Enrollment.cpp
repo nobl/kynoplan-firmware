@@ -94,8 +94,8 @@ Enrollment::ButtonResult Enrollment::onButton(bool pressed, uint32_t gestureMs, 
             if (!canArm || pressOwned_)
                 break; // a press that began during the ended attempt never arms the next one
             if (store_.lockoutRemainingS(clock_.uptimeS()) > 0) {
-                // 13: one owner-visible refusal per 10 s
-                if (!refusedShown_ || Throttle::deadlinePassedAt(now, refusedAtMs_ + REFUSED_SIGNAL_MIN_INTERVAL_MS)) {
+                // SPEC 13: one owner-visible refusal per 10 s; elapsed form, so a refusal 24.8+ days later is still shown
+                if (!refusedShown_ || now - refusedAtMs_ >= REFUSED_SIGNAL_MIN_INTERVAL_MS) {
                     refusedShown_ = true;
                     refusedAtMs_ = now;
                     player_.play(Signal::FAILURE, now);
@@ -143,17 +143,17 @@ kynoplan_gnss_v0_ErrorCode Enrollment::begin(uint32_t protocolVersion, const kyn
         return kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED;
     }
     if (attemptPending()) {
-        why = RejectStage::ENROLLMENT_STATE; // Q5
+        why = RejectStage::ENROLLMENT_STATE; // a second Begin ends the pending attempt
         endAttempt(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, now);
         return kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_BUSY;
     }
     if (state_ != State::ARMED || req.replace_all != replaceAll_ ||
         (!replaceAll_ && !Throttle::deadlinePassedAt(now, beginAllowedAtMs_))) {
-        why = RejectStage::ARMED_CHECK; // Q4: arming kept; a normal arming takes Begin 5 s after its HOLD
+        why = RejectStage::ARMED_CHECK; // arming kept; a normal arming takes Begin 5 s after its HOLD
         return kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED;
     }
     if (!req.replace_all && store_.slotsUsed() >= ENROLLMENT_SLOTS) {
-        why = RejectStage::SLOTS_FULL; // Q4: arming kept
+        why = RejectStage::SLOTS_FULL; // arming kept
         return kynoplan_gnss_v0_ErrorCode_ERROR_SLOTS_FULL;
     }
 
@@ -201,7 +201,7 @@ kynoplan_gnss_v0_ErrorCode Enrollment::reveal(const kynoplan_gnss_v0_RevealEnrol
         return kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_EXPIRED;
     }
     if (state_ != State::WAIT_REVEAL || !idMatches(req.enrollment_id)) {
-        why = RejectStage::ENROLLMENT_STATE; // Q6; also a second Reveal
+        why = RejectStage::ENROLLMENT_STATE; // another enrollment_id, or a second Reveal
         endAttempt(aborted, now);
         return kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_EXPIRED;
     }
@@ -260,7 +260,7 @@ void Enrollment::complete(const kynoplan_gnss_v0_CompleteEnrollment &req, kynopl
         why = RejectStage::ENROLLMENT_STATE;
         err = kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_EXPIRED;
     } else if (state_ != State::CONFIRMED) {
-        why = RejectStage::ENROLLMENT_STATE; // Q7: premature
+        why = RejectStage::ENROLLMENT_STATE; // premature: the owner has not confirmed
         err = kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_NOT_CONFIRMED;
     } else if (req.client_signature.size != SIGNATURE_BYTES) {
         why = RejectStage::FIELD_LENGTH;

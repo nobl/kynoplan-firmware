@@ -49,7 +49,9 @@
 //    ended and is dropped silently;
 //  - review DEF-002: a factory reset latch, set from any task, is acted on at the engine's next main-loop entry: store
 //    RAM and file wiped, the live session and its stream and a pending handshake ended, nothing sent; until then the
-//    calling task has touched nothing.
+//    calling task has touched nothing;
+//  - review IMP-006: begin() failing on a READ_ERROR load is retried from poll() 1 s later, each wait doubling up to
+//    10 min, until a read works (healthy, same identity); a CORRUPT load is never retried.
 //
 // Regressions guarded: discovery refused for an unknown version (a newer client could never learn the range);
 // VERSION_UNSUPPORTED without its range; the request_id of a garbled frame echoed; an Error answered (ping-pong); a
@@ -63,7 +65,8 @@
 // oversize secure frame answered with a plaintext MALFORMED inside a session (an oracle) or not counted; an oversize,
 // version-refused or availability-refused Reveal/Complete leaving the attempt open for another try; the Hello spacing
 // stored as a deadline (refusing Hellos for ~24.8 days after a long idle); point validation run before the throttles;
-// the 1 Hz idle wake.
+// the 1 Hz idle wake; a transient read error disabling the module until reboot, or its retry unbounded or extended to
+// a corrupt file.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: ProtocolEngine and Handshake must not be linked into an unflagged build (probed through mangled
@@ -105,10 +108,15 @@ class MemStorage : public EnrollmentStorage
     Bytes data;
     bool exists = false;
     bool failWrite = false;
+    bool failRead = false;
     int writes = 0;
+    int reads = 0;
     ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
     {
         n = 0;
+        reads++;
+        if (failRead)
+            return ReadStatus::ERROR;
         if (!exists)
             return ReadStatus::MISSING;
         n = data.size() < cap ? data.size() : cap;
@@ -873,6 +881,68 @@ static void test_beginEnrollment_not_armed(void)
     feed(encode(f));
     expectError(kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED, 11);
     TEST_ASSERT_EQUAL_STRING("armed_check", stage());
+}
+
+static Availability capabilitiesAvailability()
+{
+    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 1)));
+    return take().body.capabilities.availability;
+}
+
+// Steps the clock along what poll() reports until untilMs after t0; the offsets from t0 at which the store was read.
+static std::vector<uint32_t> pollReads(uint32_t t0, uint32_t untilMs)
+{
+    std::vector<uint32_t> at;
+    int reads = rig->storage.reads;
+    while (rig->clock.ms - t0 < untilMs) {
+        const uint32_t n = rig->engine.poll();
+        if (rig->storage.reads != reads)
+            at.push_back(rig->clock.ms - t0);
+        reads = rig->storage.reads;
+        const uint32_t left = untilMs - (rig->clock.ms - t0);
+        advance(n == 0 ? 1 : n < left ? n : left);
+    }
+    return at;
+}
+
+// Review IMP-006: a READ_ERROR from begin() (the filesystem failed to read an existing file) may be transient, so poll()
+// runs begin() again 1 s later, each wait doubling (2, 4, ... 512 s) up to 10 min, the engine failing closed (UNSPECIFIED,
+// nothing sent) meanwhile; the first retry that reads the file makes it healthy again with the identity it had. A CORRUPT
+// file is final: never read again, the engine stays UNSPECIFIED. Regressions: a one-off read error disabling the module
+// until a reboot, a retry on every poll (flash and CPU), or a retried CORRUPT load.
+static void test_read_error_load_retried_from_poll_with_backoff_corrupt_never(void)
+{
+    rig->storage.failRead = true;
+    const uint32_t t0 = rig->clock.ms;
+    TEST_ASSERT_FALSE(rig->engine.begin());
+    TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, rig->store.lastLoadStatus());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
+    const std::vector<uint32_t> at = pollReads(t0, 1623000 + 1);
+    const uint32_t want[] = {1000, 3000, 7000, 15000, 31000, 63000, 127000, 255000, 511000, 1023000, 1623000};
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(sizeof(want) / sizeof(want[0]), at.size(), "retries");
+    for (size_t i = 0; i < at.size(); i++)
+        TEST_ASSERT_EQUAL_UINT32(want[i], at[i]);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
+    expectNothingSent();
+
+    rig->storage.failRead = false; // the next retry, 600 s after the last, reads the file
+    pollReads(t0, 2223000 - 1);
+    TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, rig->store.lastLoadStatus());
+    pollReads(t0, 2223000 + 1);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, rig->store.lastLoadStatus());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, capabilitiesAvailability());
+    TEST_ASSERT_EQUAL_MEMORY(rig->device.pub, rig->store.identityPublic(), 65);
+    PeerClient cl;
+    enroll(cl.key);
+    connect(cl);
+
+    freshRig();
+    rig->storage.data[10] ^= 0x01;
+    const uint32_t t1 = rig->clock.ms;
+    TEST_ASSERT_FALSE(rig->engine.begin());
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, rig->store.lastLoadStatus());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pollReads(t1, 30 * 60 * 1000).size(), "a CORRUPT load was retried");
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
 }
 
 // Review DEF-002: a factory reset latched from another task (NodeDB::factoryReset() on the BLE task) touches nothing
@@ -1671,6 +1741,7 @@ void setup()
     RUN_TEST(test_nothing_sent_unprompted_by_timers);
     RUN_TEST(test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gnss_allows);
     RUN_TEST(test_beginEnrollment_not_armed);
+    RUN_TEST(test_read_error_load_retried_from_poll_with_backoff_corrupt_never);
     RUN_TEST(test_factory_reset_tears_down_session_stream_and_handshake_on_next_poll);
     RUN_TEST(test_hello_missing_field_or_invalid_point_malformed_without_state_change);
     RUN_TEST(test_hello_rate_limit_one_per_2s_with_exact_retry_after_pending_untouched);

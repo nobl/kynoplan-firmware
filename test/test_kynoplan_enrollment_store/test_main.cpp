@@ -1,6 +1,6 @@
 // Unit tests for kynoplan::EnrollmentStore in src/modules/optional/KynoPlanGnss/EnrollmentStore.cpp - the persistent
 // KynoPlan enrollment state: device identity key pair, four client slots and the enrollment failure counter, kept in
-// one CRC-protected file (/prefs/kynoplan_gnss.bin) written through SafeFile.
+// one CRC-protected file (/prefs/kynoplan_gnss.bin) written through AtomicFileStorage.
 //
 // Contract pinned here (SPEC sections 6.1, 6.2, 6.5, 7.4):
 //  - every mutation is persisted before success is returned, and on a failed write the in-memory state is exactly what
@@ -15,7 +15,7 @@
 //    with uptime only, are written at most every 10 min (the first write after boot after 1 min, so frequent reboots
 //    still count down) and at expiry, and a success (or completed enrollment) resets them; state a failed write left
 //    unsaved (even a sub-threshold failure count) is retried from tick() with backoff, never on every tick;
-//  - FsStorage reads the file as MISSING only on positive evidence (readEnrollmentFile): a stat error that LittleFS
+//  - the device storage reads the file as MISSING only on positive evidence (readEnrollmentFile): a stat error that LittleFS
 //    exists() reports as "absent", or a file that opens although exists() said no, is never a fresh store;
 //  - the identity is set once and only a wipe (or factory reset) removes it;
 //  - review DEF-002: EnrollmentStore::onFactoryReset() (NodeDB::factoryReset(), possibly on the BLE task, before its
@@ -28,6 +28,10 @@
 //    failed operation or a bad readback keeps the old file; power lost during a reset brings the old identity back only
 //    if its file had not yet been removed; the boot deletes any temporary copy before reading; persist() checks the
 //    latch again right before the write;
+//  - review DEF-002 residual (REV-03 c, d): onFactoryReset() sets a reset-pending flag that survives a soft reboot
+//    (GPREGRET2 on the device) before its first filesystem operation; a load() that finds it deletes the file first and,
+//    while that delete fails, loads nothing and fails closed (READ_ERROR), keeping the flag; the first delete that holds
+//    clears it. A power cycle clears it too (the residual: with a persistent fault the old identity loads again);
 //  - the file is not reachable by name through XModem or admin delete_file_request (isProtectedPath), including any
 //    spelling with a ".." segment.
 //
@@ -42,7 +46,9 @@
 // checked outside the write's lock section or a write split over several sections, a reset that leaves the temporary
 // copy or removes it before the file, a failed reset delete never retried, a boot that keeps an old temporary copy, a
 // readback skipped, a latch checked only once at the top of persist(); a NodeDB::factoryReset() that no longer calls
-// the hook (pinned through the real NodeDB); the identity silently regenerated while one
+// the hook (pinned through the real NodeDB); the old identity loading again after a soft reboot that cut a reset or
+// followed a failed one, or a new identity minted while the old file is still there; the identity silently regenerated
+// while one
 // exists; the file surviving rmDir("/prefs"); the identity file deletable over the admin API.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
@@ -100,7 +106,7 @@ class MemStorage : public EnrollmentStorage
     {
         attempts++;
         if (failWrite)
-            return false; // like SafeFile: the previous file is untouched
+            return false; // like AtomicFileStorage: the previous file is untouched
         data.assign(buf, buf + len);
         exists = true;
         writes++;
@@ -131,6 +137,7 @@ class FaultFs : public FileOps
     int powerLossAt = -1;
     bool dead = false;
     bool corruptCreate = false; // the flash stores one bit flipped
+    bool failRemove = false;    // a persistent fault: every remove fails, reads still work (survives reboot())
     int lockDepth = 0;
     int unlockedOps = 0;
     int sections = 0;
@@ -167,7 +174,7 @@ class FaultFs : public FileOps
         return has(p) ? FileStat::FOUND : FileStat::NOT_FOUND;
     }
     bool mkdir(const char *) override { return step(); }
-    bool remove(const char *p) override { return step() && files.erase(p) > 0; }
+    bool remove(const char *p) override { return step() && !failRemove && files.erase(p) > 0; }
     bool create(const char *p, const uint8_t *buf, size_t len) override
     {
         if (!step())
@@ -769,6 +776,119 @@ void test_factory_reset_deletes_file_and_tmp_at_once_main_loop_retries_failed_de
     st2.tick(1);
     TEST_ASSERT_FALSE_MESSAGE(flash.has(MAIN_FILE), "the main loop did not retry the delete");
     TEST_ASSERT_FALSE(st2.hasIdentity());
+}
+
+static bool flagAtFirstOp = false;
+
+// The persistent fault of a failed reset: every remove fails, reads still work. A store on flash with the old identity,
+// reset by onFactoryReset() (which fails), its main-loop retry failing too.
+static void failedReset(AtomicFileStorage &storage, const std::map<std::string, std::vector<uint8_t>> &seeded)
+{
+    flash.files = seeded;
+    flash.reboot();
+    EnrollmentStore st(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    EnrollmentStore::setFactoryResetTarget(&st);
+    flash.failRemove = true;
+    flash.ops = 0;
+    flagAtFirstOp = false;
+    flash.onOp = [](int k) {
+        if (k == 0)
+            flagAtFirstOp = resetPendingFlag().isSet();
+    };
+    TEST_ASSERT_FALSE(EnrollmentStore::onFactoryReset());
+    flash.onOp = nullptr;
+    TEST_ASSERT_TRUE_MESSAGE(flagAtFirstOp, "reset-pending flag not set before the delete");
+    st.tick(1);
+    TEST_ASSERT_TRUE(flash.files == seeded);
+    EnrollmentStore::setFactoryResetTarget(nullptr);
+}
+
+// Review DEF-002 residual (REV-03 c, d): the reset-pending flag (GPREGRET2 on the device) is set before the reset's
+// first filesystem operation and survives the soft reboot that follows a reset. With the delete still failing at boot,
+// load() loads nothing and fails closed (READ_ERROR: no identity, writes refused, lockout capped), boot after boot,
+// keeping the flag; the first load whose delete holds - a retry or a later boot - clears the flag and finds a fresh
+// store, and the identity minted then is not deleted again. A soft reboot at any operation of a working reset (a crash,
+// not a power loss) never brings the old identity back either. Known limit, pinned: a power cycle clears the register,
+// so with the fault persisting the old identity loads again (documented residual, needs a power loss mid-recovery).
+void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_closed(void)
+{
+    AtomicFileStorage storage(flash);
+    seedFs(storage);
+    const auto seeded = flash.files;
+
+    failedReset(storage, seeded);
+    for (int boot = 0; boot < 2; boot++) {
+        EnrollmentStore::softRebootForTest();
+        flash.reboot();
+        EnrollmentStore b(storage);
+        TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, b.load(0));
+        TEST_ASSERT_FALSE(b.available());
+        TEST_ASSERT_FALSE(b.hasIdentity());
+        TEST_ASSERT_EQUAL(0, b.slotsUsed());
+        TEST_ASSERT_EQUAL(ENROLL_LOCKOUT_MAX_S, b.lockoutRemainingS(0));
+        uint8_t priv[ENROLL_PRIVKEY_LEN] = {1}, pub[ENROLL_PUBKEY_LEN];
+        fillKey(pub, sizeof(pub), 0x73);
+        TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, b.setIdentity(priv, pub));
+        TEST_ASSERT_TRUE_MESSAGE(resetPendingFlag().isSet(), "flag cleared although the delete failed");
+        TEST_ASSERT_TRUE(flash.files == seeded);
+    }
+    flash.failRemove = false; // the retried load finishes the reset
+    EnrollmentStore c(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, c.load(1));
+    TEST_ASSERT_TRUE(c.available());
+    TEST_ASSERT_FALSE(c.hasIdentity());
+    TEST_ASSERT_TRUE(flash.files.empty());
+    TEST_ASSERT_FALSE(resetPendingFlag().isSet());
+    setIdentityOn(c, 0x55);
+    EnrollmentStore::softRebootForTest();
+    EnrollmentStore d(storage);
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, d.load(0), "the new identity was deleted at the next boot");
+
+    failedReset(storage, seeded); // the fault clears across the reboot: the first boot finishes the reset
+    EnrollmentStore::softRebootForTest();
+    flash.reboot();
+    flash.failRemove = false;
+    EnrollmentStore e(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, e.load(0));
+    TEST_ASSERT_TRUE(flash.files.empty());
+    TEST_ASSERT_FALSE(resetPendingFlag().isSet());
+
+    int n;
+    {
+        flash.files = seeded;
+        flash.reboot();
+        EnrollmentStore st(storage);
+        EnrollmentStore::setFactoryResetTarget(&st);
+        flash.ops = 0;
+        TEST_ASSERT_TRUE(EnrollmentStore::onFactoryReset());
+        n = flash.ops;
+        EnrollmentStore::setFactoryResetTarget(nullptr);
+    }
+    for (int k = 0; k <= n; k++) {
+        EnrollmentStore::clearFactoryResetLatchForTest();
+        flash.files = seeded;
+        flash.reboot();
+        {
+            EnrollmentStore st(storage);
+            EnrollmentStore::setFactoryResetTarget(&st);
+            flash.powerLossAt = k; // the crash: nothing after operation k reaches flash
+            EnrollmentStore::onFactoryReset();
+            EnrollmentStore::setFactoryResetTarget(nullptr);
+        }
+        EnrollmentStore::softRebootForTest();
+        flash.reboot();
+        EnrollmentStore b(storage);
+        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::MISSING, b.load(0), "a soft reboot mid-reset restored the old identity");
+        TEST_ASSERT_TRUE(flash.files.empty());
+    }
+
+    failedReset(storage, seeded);
+    EnrollmentStore::clearFactoryResetLatchForTest(); // power cycle: latch and flag gone, the fault persists
+    flash.reboot();
+    EnrollmentStore f(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, f.load(0));
+    TEST_ASSERT_TRUE(f.hasIdentity());
 }
 
 static int latchAtOp = -1;
@@ -1465,7 +1585,7 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
 }
 
-// Real filesystem path: SafeFile on the portduino FS, the same code the device runs.
+// Real filesystem path: AtomicFileStorage over FSCom and spiLock on the portduino FS, the same code the device runs.
 void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
 {
     rmDir("/prefs");
@@ -1486,7 +1606,8 @@ void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
     EnrollmentSlot one = idSlot(1);
     TEST_ASSERT_NOT_NULL(b.find(one.keyId));
 
-    // NodeDB::factoryReset() starts with rmDir("/prefs"); the identity and every enrollment must go with it.
+    // NodeDB::factoryReset()'s rmDir("/prefs") after the hook removes the file too, so the identity and every
+    // enrollment go with it even where the hook's own delete did not run.
     rmDir("/prefs");
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
     EnrollmentStore c;
@@ -1588,6 +1709,7 @@ void setup()
     RUN_TEST(test_atomic_storage_failure_at_every_write_operation_keeps_old_file);
     RUN_TEST(test_factory_reset_power_loss_at_every_operation_never_restores_old_identity);
     RUN_TEST(test_factory_reset_deletes_file_and_tmp_at_once_main_loop_retries_failed_delete);
+    RUN_TEST(test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_closed);
     RUN_TEST(test_factory_reset_racing_a_write_at_every_boundary_leaves_nothing);
     RUN_TEST(test_load_deletes_stale_tmp_first);
     RUN_TEST(test_four_slots_then_full);

@@ -42,7 +42,7 @@ class Enrollment
     void complete(const kynoplan_gnss_v0_CompleteEnrollment &req, kynoplan_gnss_v0_EnrollmentResult &out, RejectStage &why);
     // A Reveal or Complete the codec refused (3.6): a failed step, so it ends a pending attempt.
     void onMalformedStep();
-    // BLE config restart, disconnect or another connection (Q11): ends a pending attempt; an arming survives.
+    // BLE config restart, disconnect or another connection: ends a pending attempt (bound to its link); an arming survives.
     void onLinkChange();
     // Factory reset seen on the main loop: ends an arming or attempt (the latched store counts nothing).
     void onFactoryReset();
@@ -94,7 +94,7 @@ class Enrollment
     kynoplan_gnss_v0_EnrollmentState ended_ = kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_NONE;
     uint32_t endedUntilMs_ = 0;
     bool refusedShown_ = false;
-    uint32_t refusedAtMs_ = 0;
+    uint32_t refusedAtMs_ = 0; // when the last refusal was shown: compared as elapsed time, never as a deadline
 
     // The attempt, from BeginEnrollment on.
     uint32_t protocolVersion_ = 0;
