@@ -35,7 +35,23 @@
 //  - SPEC 3.6b / 9.7: KeepAlive gets no response while STARTING or STREAMING, an Ack while STOPPED;
 //  - design 2.4: the median epoch interval over the last 15 epochs of the stream (0 with fewer than 2), receiver_state
 //    UNKNOWN before any epoch, FIX / ACQUIRING per the last epoch, SILENT after 3000 ms without one; poll() returns 20
-//    while a sample is pending and at most 250 while streaming; epochs without a session send nothing.
+//    while a sample is pending and at most 250 while streaming; epochs without a session send nothing;
+//  - the four stream rules of kynoplan-protocol #24 (v0.1.3 clarification), each stated and tested explicitly:
+//    (1) a RECEIVER_SILENT heartbeat is never a fix: none of lat_e7, lon_e7, alt_msl_cm, geoid_sep_cm, speed_mm_s,
+//        course_cdeg, fix_utc_ms, sats_used, hdop_x100, gga_quality, even right after a full NEW_FIX; it repeats the
+//        last epoch_counter without advancing it and leaves epochs_total, invalid_epochs_total, the median interval,
+//        dropped_total and receiver_state SILENT unchanged (only seq / produced_total count it, 9.4);
+//    (2) heartbeats are event-driven and minimal: only when more than 3000 ms have passed since the latest of
+//        StartStream, the stream's last epoch and the last heartbeat; none while epochs arrive, also when decimation
+//        suppresses the samples (1 Hz epochs for 20 s at period 5000: 4 samples, no heartbeat); at most one per 3 s
+//        of silence however often poll() runs;
+//    (3) measured_epoch_interval_ms with an even number of deltas is the mean of the two middle values rounded down
+//        (1000 and 1001 -> 1000); fewer than 2 epochs -> 0;
+//    (4) StartStream while streaming is a rate update only inside the authenticated session (same stream_id); a
+//        StartStream sealed under the keys of an ended session (EndSession, link event, timeout) is dropped silently,
+//        sends nothing and neither restarts nor alters a stream, also when it arrives inside the next session (not
+//        an envelope failure there); Frame has no plaintext StartStream, and a secure frame without a session -
+//        including one sealed under the right keys before ClientAuth - starts nothing.
 //
 // Regressions guarded: rounding an unsupported period, or starting while unavailable; a StartStream retry that starts
 // a new stream (new stream_id, counters reset); SetStreamRate starting a stream; pre-stream epochs counted (the first
@@ -46,7 +62,11 @@
 // pending sample, or a sample sent into an occupied queue; an expired-and-replaced sample counted twice; StopStream
 // losing the pending sample, sending it after STOPPED, or sending an expired one; a frozen status re-measured on retry;
 // a KeepAlive Ack superseding a sample; a stream or its frozen status surviving the session; timers that break across
-// the 32-bit wrap (the engine clock starts 4 s before it, the monotonic clock 6 s before it).
+// the 32-bit wrap (the engine clock starts 4 s before it, the monotonic clock 6 s before it). From #24: a heartbeat
+// that copies the last fix's position, time or satellites, advances epoch_counter, counts as an epoch or refreshes the
+// receiver's last-epoch time; a silence timer reset only by selected (not decimated) epochs, or not by epochs at all;
+// a heartbeat on every poll; an even median rounded up or taken as one middle value; an EndSession or a timeout that
+// leaves the session keys usable, so a later StartStream under them starts or changes a stream.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: Stream must not be linked into an unflagged build (probed through a mangled symbol, which the flagged
@@ -283,8 +303,9 @@ SecureMessage openNext()
     return m;
 }
 
-// The handshake from the client side (a fresh ephemeral key each time); afterwards a live session.
-void connectClient()
+// The client side of the handshake up to, not including, sending ClientAuth: hello, challenge, signature, and the
+// session keys derived and installed in the client channel. Returns the ClientAuth frame.
+Frame clientHelloAndKeys()
 {
     Client &cl = rig->client;
     cl.ch.end();
@@ -317,16 +338,28 @@ void connectClient()
     a.body.client_auth.session_id = cl.sessionId;
     a.body.client_auth.client_signature.size = 64;
     TEST_ASSERT_TRUE(crypto::ecdsaSign(cl.key.priv, cl.key.pub, msg, sizeof(msg), a.body.client_auth.client_signature.bytes));
-    feed(encode(a));
     uint8_t z[32], th[32], kC2d[16], kD2c[16];
     TEST_ASSERT_TRUE(crypto::ecdh(cl.eph.priv, cl.devEph, z));
     transcriptHash(rig->device.pub, cl.key.pub, cl.h, cl.c, cl.devSig, a.body.client_auth.client_signature.bytes, th);
     TEST_ASSERT_TRUE(deriveSessionKeys(z, cl.nonce, cl.devNonce, th, kC2d, kD2c));
     TEST_ASSERT_TRUE(cl.ch.begin(cl.sessionId, PROTOCOL_VERSION, kC2d, kD2c, SecureChannel::Role::CLIENT));
+    return a;
+}
+
+// Sends ClientAuth and takes SessionEstablished; afterwards a live session.
+void finishHandshake(const Frame &a)
+{
+    feed(encode(a));
     SecureMessage m = openNext();
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_session_established_tag, m.which_body);
     expectNothingSent();
     TEST_ASSERT_TRUE(rig->engine.sessionLive());
+}
+
+// The handshake from the client side (a fresh ephemeral key each time); afterwards a live session.
+void connectClient()
+{
+    finishHandshake(clientHelloAndKeys());
 }
 
 // A device with an identity, the client enrolled and (connect) a live session.
@@ -355,11 +388,17 @@ SecureMessage msgOf(pb_size_t tag)
     return m;
 }
 
-void send(const SecureMessage &m)
+// m sealed by the client channel as it is now (its keys, its next counter).
+Bytes seal(const SecureMessage &m)
 {
     uint8_t frame[SECURE_FRAME_BYTES];
     TEST_ASSERT_TRUE(rig->client.ch.seal(m, frame));
-    feed(Bytes(frame, frame + sizeof(frame)));
+    return Bytes(frame, frame + sizeof(frame));
+}
+
+void send(const SecureMessage &m)
+{
+    feed(seal(m));
 }
 
 // Sends m and returns its single response (asserting nothing else was sent).
@@ -951,6 +990,129 @@ static void test_silence_measured_from_last_epoch_and_off_without_gnss(void)
     TEST_ASSERT_TRUE(rig->engine.wantsReceiverAwake());
 }
 
+// #24 rule 1: a heartbeat after a full NEW_FIX is never a fix. It carries none of the optional fields (each presence
+// flag checked by name), repeats the last epoch_counter on every heartbeat without advancing it, and leaves the epoch
+// bookkeeping of StreamStatus alone: epochs_total, invalid_epochs_total, the median interval, dropped_total and a
+// SILENT receiver_state; only seq / produced_total count it (9.4: every produced sample). The next epoch continues
+// at last + 1 and its interval ignores the heartbeats.
+static void test_heartbeat_after_fix_is_no_fix_and_keeps_epoch_bookkeeping(void)
+{
+    startStream(1000);
+    advance(1000);
+    feedEpoch(noFixEpoch(NOON_MS + 1000));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX, pollSample().kind);
+    advance(1000);
+    feedEpoch(fixEpoch(NOON_MS + 2000));
+    Sample fix = pollSample();
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, fix.kind);
+    TEST_ASSERT_TRUE(fix.has_lat_e7 && fix.has_fix_utc_ms && fix.has_sats_used); // the last fix had everything
+    const Status before = getStatus();
+    TEST_ASSERT_EQUAL_UINT32(2, before.epochs_total);
+    TEST_ASSERT_EQUAL_UINT32(1, before.invalid_epochs_total);
+    TEST_ASSERT_EQUAL_UINT32(1000, before.measured_epoch_interval_ms);
+
+    for (uint32_t i = 1; i <= 2; i++) {
+        advance(RECEIVER_SILENT_MS + 1);
+        Sample s = pollSample();
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
+        TEST_ASSERT_FALSE(s.has_lat_e7);
+        TEST_ASSERT_FALSE(s.has_lon_e7);
+        TEST_ASSERT_FALSE(s.has_alt_msl_cm);
+        TEST_ASSERT_FALSE(s.has_geoid_sep_cm);
+        TEST_ASSERT_FALSE(s.has_speed_mm_s);
+        TEST_ASSERT_FALSE(s.has_course_cdeg);
+        TEST_ASSERT_FALSE(s.has_fix_utc_ms);
+        TEST_ASSERT_FALSE(s.has_sats_used);
+        TEST_ASSERT_FALSE(s.has_hdop_x100);
+        TEST_ASSERT_FALSE(s.has_gga_quality);
+        TEST_ASSERT_EQUAL_INT32(0, s.lat_e7);
+        TEST_ASSERT_EQUAL_INT32(0, s.lon_e7);
+        TEST_ASSERT_EQUAL_INT64(0, s.fix_utc_ms);
+        TEST_ASSERT_EQUAL_UINT32(0, s.sats_used);
+        TEST_ASSERT_EQUAL_UINT32(2, s.epoch_counter); // the last epoch's, on every heartbeat
+        TEST_ASSERT_EQUAL_UINT32(2 + i, s.seq);
+        Status st = getStatus();
+        TEST_ASSERT_EQUAL_UINT32(before.epochs_total, st.epochs_total);
+        TEST_ASSERT_EQUAL_UINT32(before.invalid_epochs_total, st.invalid_epochs_total);
+        TEST_ASSERT_EQUAL_UINT32(before.measured_epoch_interval_ms, st.measured_epoch_interval_ms);
+        TEST_ASSERT_EQUAL_UINT32(before.dropped_total, st.dropped_total);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_SILENT, st.receiver_state);
+        TEST_ASSERT_EQUAL_UINT32(2 + i, st.last_seq);
+        TEST_ASSERT_EQUAL_UINT32(2 + i, st.produced_total);
+    }
+
+    advance(1000);
+    feedEpoch(fixEpoch(NOON_MS + 3000));
+    Sample next = pollSample();
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, next.kind);
+    TEST_ASSERT_EQUAL_UINT32(3, next.epoch_counter);
+    TEST_ASSERT_EQUAL_UINT32(5, next.seq);
+    Status st = getStatus();
+    TEST_ASSERT_EQUAL_UINT32(3, st.epochs_total);
+    TEST_ASSERT_EQUAL_UINT32(1000, st.measured_epoch_interval_ms);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, st.receiver_state);
+}
+
+// #24 rule 2: heartbeats are event-driven - none while epochs arrive, also when decimation suppresses the samples:
+// epochs every 1000 ms for 20 s at period 5000 give exactly the 4 selected NEW_FIX samples (seconds 5, 10, 15, 20,
+// seq 1..4) and no heartbeat, although 4 s pass between samples.
+static void test_no_heartbeat_while_epochs_arrive_even_when_decimated(void)
+{
+    startStream(5000);
+    std::vector<Sample> v = runSeconds(NOON_MS + 1000, 20);
+    TEST_ASSERT_EQUAL_UINT32(4, v.size());
+    for (uint32_t i = 0; i < 4; i++) {
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, v[i].kind);
+        TEST_ASSERT_EQUAL_UINT32(i + 1, v[i].seq);
+        TEST_ASSERT_EQUAL_UINT32(5 * (i + 1), v[i].epoch_counter);
+    }
+    Status st = getStatus();
+    TEST_ASSERT_EQUAL_UINT32(4, st.produced_total);
+    TEST_ASSERT_EQUAL_UINT32(20, st.epochs_total);
+    TEST_ASSERT_EQUAL_UINT32(0, st.dropped_total);
+}
+
+// #24 rule 2: polled every millisecond, the silence yields exactly one heartbeat per 3001 ms, measured from the latest
+// of the last epoch and the last heartbeat (3001, 6002, 9003 ms after the epoch), and an epoch arriving between
+// heartbeats restarts the 3 s: the next one comes 3001 ms after that epoch, not after the heartbeat.
+static void test_heartbeat_at_most_one_per_3s_of_silence_under_dense_polling(void)
+{
+    startStream(1000);
+    advance(2000);
+    feedEpoch(fixEpoch(NOON_MS + 1000));
+    TEST_ASSERT_EQUAL_UINT32(1, pollSample().seq);
+    const uint32_t epochAt = mono();
+    std::vector<Sample> beats;
+    for (int ms = 0; ms < 10000; ms++) {
+        advance(1);
+        rig->engine.poll();
+        while (sentCount() > 0)
+            beats.push_back(takeSample());
+    }
+    TEST_ASSERT_EQUAL_UINT32(3, beats.size());
+    for (uint32_t i = 0; i < 3; i++) {
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, beats[i].kind);
+        TEST_ASSERT_EQUAL_UINT32(epochAt + 3001 * (i + 1), beats[i].device_ms);
+        TEST_ASSERT_EQUAL_UINT32(2 + i, beats[i].seq);
+    }
+
+    keepSessionAlive();
+    advance(1500); // 2497 ms after the last heartbeat
+    feedEpoch(fixEpoch(NOON_MS + 2000));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, pollSample().kind);
+    const uint32_t epoch2At = mono();
+    beats.clear();
+    for (int ms = 0; ms < 3001; ms++) {
+        advance(1);
+        rig->engine.poll();
+        while (sentCount() > 0)
+            beats.push_back(takeSample());
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, beats.size());
+    TEST_ASSERT_EQUAL_UINT32(epoch2At + 3001, beats[0].device_ms);
+    TEST_ASSERT_EQUAL_UINT32(6, beats[0].seq);
+}
+
 // ---- 9.3 expiry, 9.6 backpressure
 
 // A sample 1500 ms old at encryption is sent with age_ms 1500; at 1501 it is dropped, counted in the next sample, and
@@ -1189,6 +1351,116 @@ static void test_session_end_interrupts_stream_without_stopped(void)
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
 }
 
+// A StartStream that reached the engine without a live session: dropped silently at the session check (8.4).
+void expectDroppedWithoutSession()
+{
+    expectNothingSent();
+    TEST_ASSERT_EQUAL_STRING(rejectStageName(RejectStage::SESSION_CHECK), rejectStageName(rig->engine.lastRejectStage()));
+    TEST_ASSERT_FALSE(rig->engine.sessionLive());
+    TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, rig->engine.stream().state());
+}
+
+// #24 rule 4: a StartStream sealed under the keys of a session that has ended - by EndSession, a link event (closed or
+// config restart) or the 30 s timeout - is dropped silently: nothing is sent, no stream_id is drawn, the stream stays
+// STOPPED and the receiver is released. It is sealed after the end, with the client channel's next counter, so only
+// the missing session can reject it (not a stale counter).
+static void test_start_under_ended_session_keys_dropped_silently(void)
+{
+    enum End { END_SESSION, LINK_CLOSED, CONFIG_RESTART, TIMEOUT };
+    const End ends[] = {END_SESSION, LINK_CLOSED, CONFIG_RESTART, TIMEOUT};
+    for (End end : ends) {
+        freshRig();
+        startStream(1000);
+        TEST_ASSERT_EQUAL_UINT32(1, runSeconds(NOON_MS + 1000, 1).size());
+        switch (end) {
+        case END_SESSION:
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag,
+                                     request(msgOf(kynoplan_gnss_v0_SecureMessage_end_session_tag)).which_body);
+            break;
+        case LINK_CLOSED:
+            rig->engine.onLinkEvent(true);
+            break;
+        case CONFIG_RESTART:
+            rig->engine.onLinkEvent(false);
+            break;
+        case TIMEOUT:
+            advance(SESSION_TIMEOUT_MS + 1);
+            rig->engine.poll(); // the timeout ends the session before any heartbeat
+            break;
+        }
+        expectNothingSent();
+        TEST_ASSERT_FALSE(rig->engine.sessionLive());
+        const int draws = rig->entropy.idDraws;
+        rig->entropy.ids.push_back(0x77777777);
+        send(startMsg(2000));
+        expectDroppedWithoutSession();
+        TEST_ASSERT_EQUAL_INT(draws, rig->entropy.idDraws);
+        advance(1000);
+        feedEpoch(fixEpoch(NOON_MS + 2000));
+        advance(RECEIVER_SILENT_MS + 1);
+        rig->engine.poll();
+        expectNothingSent(); // no sample, no heartbeat: nothing was started
+    }
+}
+
+// #24 rule 4: a StartStream sealed under an ended session's keys and delivered inside the next session neither
+// restarts nor alters that session's stream (same stream_id, period, counters, no draw), sends nothing, and does not
+// count as an envelope failure: the session stays live.
+static void test_start_under_old_session_keys_ignored_in_new_session(void)
+{
+    startStream(1000);
+    runSeconds(NOON_MS + 1000, 2);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag,
+                             request(msgOf(kynoplan_gnss_v0_SecureMessage_end_session_tag)).which_body);
+    const Bytes stale = seal(startMsg(2000));
+    connectClient();
+    startStream(1000, STREAM_ID + 1);
+    TEST_ASSERT_EQUAL_UINT32(2, runSeconds(NOON_MS + 3000, 2).size());
+    const int draws = rig->entropy.idDraws;
+    rig->entropy.ids.push_back(0x77777777);
+    feed(stale);
+    expectNothingSent();
+    TEST_ASSERT_EQUAL_STRING(rejectStageName(RejectStage::SESSION_CHECK), rejectStageName(rig->engine.lastRejectStage()));
+    TEST_ASSERT_TRUE(rig->engine.sessionLive());
+    TEST_ASSERT_EQUAL_INT(draws, rig->entropy.idDraws);
+    rig->entropy.ids.clear();
+    Status st = getStatus();
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STREAMING, st.state);
+    TEST_ASSERT_EQUAL_UINT32(STREAM_ID + 1, st.stream_id);
+    TEST_ASSERT_EQUAL_UINT32(1000, st.requested_period_ms);
+    TEST_ASSERT_EQUAL_UINT32(2, st.last_seq);
+    TEST_ASSERT_EQUAL_UINT32(2, st.epochs_total);
+    std::vector<Sample> v = runSeconds(NOON_MS + 5000, 2); // still every epoch, the same stream
+    TEST_ASSERT_EQUAL_UINT32(2, v.size());
+    TEST_ASSERT_EQUAL_UINT32(STREAM_ID + 1, v[1].stream_id);
+    TEST_ASSERT_EQUAL_UINT32(4, v[1].seq);
+    TEST_ASSERT_EQUAL_UINT32(4, v[1].epoch_counter);
+}
+
+// #24 rule 4, pre-session: Frame has no StartStream case (it exists only inside SecureMessage), so a plaintext start is
+// not expressible. The closest real attempts are dropped silently and start nothing: a secure frame with no session
+// at all (an arbitrary client channel), and a StartStream sealed under the correct session keys but sent before
+// ClientAuth. The session then established has no stream.
+static void test_start_before_session_established_dropped_silently(void)
+{
+    freshRig(false);
+    uint8_t k[16];
+    memset(k, 0x5A, sizeof(k));
+    TEST_ASSERT_TRUE(rig->client.ch.begin(0x1234, PROTOCOL_VERSION, k, k, SecureChannel::Role::CLIENT));
+    send(startMsg(1000));
+    expectDroppedWithoutSession();
+
+    Frame auth = clientHelloAndKeys(); // DeviceChallenge received, ClientAuth not yet sent
+    send(startMsg(1000));
+    expectDroppedWithoutSession();
+    finishHandshake(auth);
+    Status st = getStatus();
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.state);
+    TEST_ASSERT_EQUAL_UINT32(0, st.stream_id);
+    TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
+}
+
 // design 2.4: the median of the utcTodMs deltas over the last 15 epochs of the stream; 0 with fewer than 2.
 static void test_median_interval_last_15_epochs(void)
 {
@@ -1215,6 +1487,39 @@ static void test_median_interval_last_15_epochs(void)
     t += 900;
     feedEpoch(fixEpoch(t)); // 8 x 900, 6 x 1200: median 900
     TEST_ASSERT_EQUAL_UINT32(900, getStatus().measured_epoch_interval_ms);
+}
+
+// #24 rule 3: with an even number of deltas the median is the mean of the two middle values rounded DOWN - deltas
+// 1000 and 1001 give 1000, not 1001 (nor the upper middle); 999, 1000, 1001, 1002 give 1000 as well. Fewer than 2
+// epochs (none, one) give 0; a single delta is itself.
+static void test_median_even_count_odd_sum_rounds_down(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(0, startStream(5000).measured_epoch_interval_ms);
+    int64_t t = NOON_MS + 1000;
+    advance(1000);
+    feedEpoch(fixEpoch(t));
+    TEST_ASSERT_EQUAL_UINT32(0, getStatus().measured_epoch_interval_ms);
+    const uint32_t deltas[] = {1000, 1001, 999, 1002};
+    const uint32_t expected[] = {1000, 1000, 1000, 1000}; // 1 delta; 2 (odd sum); 3 (middle); 4 (odd sum)
+    for (int i = 0; i < 4; i++) {
+        advance(1000);
+        t += deltas[i];
+        feedEpoch(fixEpoch(t));
+        TEST_ASSERT_EQUAL_UINT32(expected[i], getStatus().measured_epoch_interval_ms);
+    }
+    stopStream(rig->engine.stream().hasPending());
+    startStream(5000, STREAM_ID + 1); // a fresh stream: back to 0, and 1001 / 1004 -> 1002 (odd sum 2005)
+    TEST_ASSERT_EQUAL_UINT32(0, getStatus().measured_epoch_interval_ms);
+    t = NOON_MS + 11000;
+    const uint32_t deltas2[] = {1001, 1004};
+    for (uint32_t d : deltas2) {
+        advance(1000);
+        feedEpoch(fixEpoch(t));
+        t += d;
+    }
+    advance(1000);
+    feedEpoch(fixEpoch(t));
+    TEST_ASSERT_EQUAL_UINT32(1002, getStatus().measured_epoch_interval_ms);
 }
 
 // design 2.4 receiver_state: UNKNOWN before any epoch, FIX / ACQUIRING per the last epoch, SILENT after more than
@@ -1291,6 +1596,9 @@ void setup()
     RUN_TEST(test_estimated_manual_simulated_fixes_are_no_fix);
     RUN_TEST(test_silence_heartbeat_after_3000_then_every_3001);
     RUN_TEST(test_silence_measured_from_last_epoch_and_off_without_gnss);
+    RUN_TEST(test_heartbeat_after_fix_is_no_fix_and_keeps_epoch_bookkeeping);
+    RUN_TEST(test_no_heartbeat_while_epochs_arrive_even_when_decimated);
+    RUN_TEST(test_heartbeat_at_most_one_per_3s_of_silence_under_dense_polling);
     RUN_TEST(test_expiry_1500_sent_1501_dropped_without_counter);
     RUN_TEST(test_at_most_one_pending_newest_kept_drops_counted);
     RUN_TEST(test_expired_then_replaced_counted_once);
@@ -1300,7 +1608,11 @@ void setup()
     RUN_TEST(test_no_stream_status_stopped_id_0);
     RUN_TEST(test_keepalive_no_ack_while_streaming);
     RUN_TEST(test_session_end_interrupts_stream_without_stopped);
+    RUN_TEST(test_start_under_ended_session_keys_dropped_silently);
+    RUN_TEST(test_start_under_old_session_keys_ignored_in_new_session);
+    RUN_TEST(test_start_before_session_established_dropped_silently);
     RUN_TEST(test_median_interval_last_15_epochs);
+    RUN_TEST(test_median_even_count_odd_sum_rounds_down);
     RUN_TEST(test_receiver_state_unknown_fix_acquiring_silent_off);
     RUN_TEST(test_poll_cadence_while_streaming);
     RUN_TEST(test_epochs_without_session_send_nothing);
