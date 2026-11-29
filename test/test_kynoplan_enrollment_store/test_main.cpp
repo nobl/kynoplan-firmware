@@ -18,9 +18,16 @@
 //  - FsStorage reads the file as MISSING only on positive evidence (readEnrollmentFile): a stat error that LittleFS
 //    exists() reports as "absent", or a file that opens although exists() said no, is never a fresh store;
 //  - the identity is set once and only a wipe (or factory reset) removes it;
-//  - EnrollmentStore::onFactoryReset() (called from NodeDB::factoryReset()) deletes the file, empties the registered
-//    store's RAM and latches every store read-only until reboot, so nothing re-persists the identity in the window before
-//    the reboot;
+//  - review DEF-002: EnrollmentStore::onFactoryReset() (NodeDB::factoryReset(), possibly on the BLE task, before its
+//    rmDir("/prefs")) latches every store read-only until reboot and deletes the file and its temporary copy in one
+//    lock section, file first, touching no RAM; the main loop's next tick() empties RAM and retries a failed delete.
+//    AtomicFileStorage does each write (tmp, full readback, rename) as one lock section that checks the latch inside it,
+//    so a reset is ordered wholly before (nothing written) or after (everything deleted) any write: at every operation
+//    boundary of the fault-injecting filesystem, and on the real one with NodeDB's rmDir inside the write, nothing is
+//    left. Power lost at any operation of a write leaves the old or the new state (a success always the new one); a
+//    failed operation or a bad readback keeps the old file; power lost during a reset brings the old identity back only
+//    if its file had not yet been removed; the boot deletes any temporary copy before reading; persist() checks the
+//    latch again right before the write;
 //  - the file is not reachable by name through XModem or admin delete_file_request (isProtectedPath), including any
 //    spelling with a ".." segment.
 //
@@ -30,7 +37,11 @@
 // than every 10 min); a failure counter that a failed write or a reboot clears; a failed write never retried, or
 // retried on every tick; a filesystem stat error read as a missing file; a CRC that is not checked (or covers too
 // little); a truncated file accepted; a transient read error or a downgrade that regenerates the identity and clears
-// the lockout; a factory reset whose in-RAM copy writes the file back, or a NodeDB::factoryReset() that no longer calls
+// the lockout; a factory reset whose in-RAM copy writes the file back, a reset wiping RAM on the calling task (a data
+// race with persist()), a persist in flight that recreates /prefs and renames the identity back after the reset, a latch
+// checked outside the write's lock section or a write split over several sections, a reset that leaves the temporary
+// copy or removes it before the file, a failed reset delete never retried, a boot that keeps an old temporary copy, a
+// readback skipped, a latch checked only once at the top of persist(); a NodeDB::factoryReset() that no longer calls
 // the hook (pinned through the real NodeDB); the identity silently regenerated while one
 // exists; the file surviving rmDir("/prefs"); the identity file deletable over the admin API.
 //
@@ -50,7 +61,9 @@
 #include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <cstring>
+#include <map>
 #include <stdint.h>
+#include <string>
 #include <unity.h>
 #include <vector>
 
@@ -105,6 +118,106 @@ class MemStorage : public EnrollmentStorage
 
 MemStorage mem;
 
+// An in-memory filesystem behind AtomicFileStorage. Operations are numbered from 0; one can fail without effect
+// (failAt), or be where the power goes (powerLossAt: it and every later one has no effect, the files are what was
+// durable). onOp runs at the boundary before each operation: another task acting there. Every operation must happen
+// with the lock held; unlockedOps and sections record it.
+class FaultFs : public FileOps
+{
+  public:
+    std::map<std::string, std::vector<uint8_t>> files;
+    int ops = 0;
+    int failAt = -1;
+    int powerLossAt = -1;
+    bool dead = false;
+    bool corruptCreate = false; // the flash stores one bit flipped
+    int lockDepth = 0;
+    int unlockedOps = 0;
+    int sections = 0;
+    void (*onOp)(int) = nullptr;
+    void (*onLock)() = nullptr; // runs just before the lock is taken while it is free (once)
+
+    // Power back on: the files stay, nothing is pending.
+    void reboot()
+    {
+        dead = false;
+        failAt = powerLossAt = -1;
+        onOp = nullptr;
+        onLock = nullptr;
+        corruptCreate = false;
+        ops = 0;
+    }
+    bool has(const char *p) const { return files.count(p) != 0; }
+
+    void lock() override
+    {
+        if (onLock && lockDepth == 0) {
+            void (*hook)() = onLock;
+            onLock = nullptr;
+            hook();
+        }
+        lockDepth++;
+        sections++;
+    }
+    void unlock() override { lockDepth--; }
+    FileStat stat(const char *p) override
+    {
+        if (!step())
+            return FileStat::ERROR;
+        return has(p) ? FileStat::FOUND : FileStat::NOT_FOUND;
+    }
+    bool mkdir(const char *) override { return step(); }
+    bool remove(const char *p) override { return step() && files.erase(p) > 0; }
+    bool create(const char *p, const uint8_t *buf, size_t len) override
+    {
+        if (!step())
+            return false;
+        std::vector<uint8_t> &f = files[p];
+        f.assign(buf, buf + len);
+        if (corruptCreate && len)
+            f[len / 2] ^= 0x01;
+        return true;
+    }
+    EnrollmentStorage::ReadStatus read(const char *p, uint8_t *buf, size_t cap, size_t &n) override
+    {
+        n = 0;
+        if (!step())
+            return EnrollmentStorage::ReadStatus::ERROR;
+        auto it = files.find(p);
+        if (it == files.end())
+            return EnrollmentStorage::ReadStatus::MISSING;
+        n = it->second.size() < cap ? it->second.size() : cap;
+        memcpy(buf, it->second.data(), n);
+        return EnrollmentStorage::ReadStatus::OK;
+    }
+    bool rename(const char *from, const char *to) override
+    {
+        if (!step())
+            return false;
+        auto it = files.find(from);
+        if (it == files.end())
+            return false;
+        files[to] = it->second;
+        files.erase(from);
+        return true;
+    }
+
+  private:
+    bool step()
+    {
+        const int k = ops++;
+        if (onOp)
+            onOp(k);
+        if (lockDepth == 0)
+            unlockedOps++;
+        if (k == powerLossAt)
+            dead = true;
+        return !dead && k != failAt;
+    }
+};
+
+FaultFs flash;
+
 void fillKey(uint8_t *k, size_t len, uint8_t seed)
 {
     k[0] = 0x04;
@@ -156,6 +269,7 @@ void fixCrc(std::vector<uint8_t> &img)
 void setUp(void)
 {
     mem = MemStorage();
+    flash = FaultFs();
 }
 
 #ifdef FSCom
@@ -170,6 +284,7 @@ void tearDown(void)
     // The factory-reset latch is process-wide (it lasts until reboot on a device); later cases need a fresh one.
     EnrollmentStore::setFactoryResetTarget(nullptr);
     EnrollmentStore::clearFactoryResetLatchForTest();
+    EnrollmentStore::beforeWriteForTest_ = nullptr;
 }
 
 void test_missing_file_loads_empty_and_reports_missing(void)
@@ -410,7 +525,7 @@ void test_wipe_lifts_failed_closed_store(void)
     TEST_ASSERT_TRUE(b.hasIdentity());
 }
 
-void test_factory_reset_wipes_target_and_latches_every_store_until_reboot(void)
+void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(void)
 {
     EnrollmentStore st(mem);
     st.load(0);
@@ -421,8 +536,14 @@ void test_factory_reset_wipes_target_and_latches_every_store_until_reboot(void)
     EnrollmentStore::setFactoryResetTarget(&st);
     TEST_ASSERT_TRUE(st.available());
 
-    EnrollmentStore::onFactoryReset();
+    // Any task may call it: it latches and deletes the target's file at once, but touches no RAM.
+    TEST_ASSERT_TRUE(EnrollmentStore::onFactoryReset());
+    TEST_ASSERT_FALSE(st.available());
     TEST_ASSERT_FALSE(mem.exists);
+    TEST_ASSERT_TRUE_MESSAGE(st.hasIdentity(), "RAM wiped on the calling task");
+    TEST_ASSERT_EQUAL(1, st.slotsUsed());
+    // The main loop's next tick wipes RAM.
+    st.tick(1);
     TEST_ASSERT_FALSE(st.hasIdentity());
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
@@ -464,6 +585,251 @@ void test_factory_reset_without_target_still_latches(void)
     fillKey(pub, sizeof(pub), 0x71);
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
     TEST_ASSERT_EQUAL(0, mem.writes);
+}
+
+// Review DEF-002: persist() checks available(), builds the image, then writes. A reset from another task that latches
+// in between must stop the write itself: persist() checks again right before it. The test seam runs in that gap.
+void test_factory_reset_latched_between_available_and_write_reaches_no_storage(void)
+{
+    EnrollmentStore st(mem);
+    st.load(0);
+    setIdentityOn(st);
+    const int attempts = mem.attempts;
+    EnrollmentStore::beforeWriteForTest_ = [] { EnrollmentStore::onFactoryReset(); };
+    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(1), false));
+    TEST_ASSERT_EQUAL_MESSAGE(attempts, mem.attempts, "a write started after the latch");
+    TEST_ASSERT_EQUAL(0, st.slotsUsed());
+    st.tick(1);
+    TEST_ASSERT_FALSE(st.hasIdentity());
+    TEST_ASSERT_FALSE(mem.exists);
+}
+
+// ---- AtomicFileStorage on the fault-injecting filesystem (review DEF-002)
+
+static const char *const MAIN_FILE = ENROLLMENT_FILE_PATH;
+static const char *const TMP_FILE = ENROLLMENT_FILE_TMP_PATH;
+
+// flash holds a store with the identity and slot 1, written through storage.
+static void seedFs(AtomicFileStorage &storage)
+{
+    EnrollmentStore st(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
+    setIdentityOn(st);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1), false));
+    TEST_ASSERT_TRUE(flash.has(MAIN_FILE));
+    TEST_ASSERT_FALSE(flash.has(TMP_FILE));
+}
+
+// Operations of one write adding slot 2 to the seeded store (the load before it not counted).
+static int writeOps(AtomicFileStorage &storage, const std::map<std::string, std::vector<uint8_t>> &seeded)
+{
+    flash.files = seeded;
+    flash.reboot();
+    EnrollmentStore st(storage);
+    st.load(0);
+    flash.ops = 0;
+    TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(2), false));
+    TEST_ASSERT_TRUE(flash.ops >= 5);
+    return flash.ops;
+}
+
+// Power lost at every operation of a write, then a reboot and load: the store is the old state or the new one, never
+// corrupt or missing, the boot leaves no temporary copy, and a reported success always means the new state.
+void test_atomic_storage_power_loss_at_every_write_operation_old_or_new(void)
+{
+    AtomicFileStorage storage(flash);
+    seedFs(storage);
+    const auto seeded = flash.files;
+    const int n = writeOps(storage, seeded);
+    for (int k = 0; k <= n; k++) {
+        flash.files = seeded;
+        flash.reboot();
+        EnrollmentStore st(storage);
+        st.load(0);
+        flash.ops = 0;
+        flash.powerLossAt = k;
+        const EnrollResult r = st.addSlot(makeSlot(2), false);
+        flash.reboot();
+        EnrollmentStore b(storage);
+        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, b.load(0), "a power loss left no loadable store");
+        TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), "temporary copy left after the boot");
+        TEST_ASSERT_TRUE(b.hasIdentity());
+        const size_t used = b.slotsUsed();
+        TEST_ASSERT_TRUE(used == 1 || used == 2);
+        if (r == EnrollResult::OK)
+            TEST_ASSERT_EQUAL(2, used);
+    }
+}
+
+// One failing operation at every step of a write: success is the new state, failure keeps the old file and RAM, and
+// no temporary copy is left either way; a write whose stored bytes read back wrong is refused.
+void test_atomic_storage_failure_at_every_write_operation_keeps_old_file(void)
+{
+    AtomicFileStorage storage(flash);
+    seedFs(storage);
+    const auto seeded = flash.files;
+    const int n = writeOps(storage, seeded);
+    for (int k = 0; k <= n; k++) {
+        flash.files = seeded;
+        flash.reboot();
+        EnrollmentStore st(storage);
+        st.load(0);
+        flash.ops = 0;
+        flash.failAt = k;
+        const EnrollResult r = st.addSlot(makeSlot(2), false);
+        TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), "temporary copy left by a failed write");
+        flash.reboot();
+        EnrollmentStore b(storage);
+        TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0));
+        TEST_ASSERT_EQUAL(r == EnrollResult::OK ? 2 : 1, b.slotsUsed());
+        TEST_ASSERT_EQUAL(r == EnrollResult::OK ? 2 : 1, st.slotsUsed());
+    }
+    flash.files = seeded;
+    flash.reboot();
+    EnrollmentStore st(storage);
+    st.load(0);
+    flash.corruptCreate = true;
+    TEST_ASSERT_EQUAL_MESSAGE(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(2), false), "bad readback accepted");
+    TEST_ASSERT_TRUE(flash.files == seeded);
+}
+
+// Power lost at every operation of a factory reset's delete, with a stale temporary copy of the old identity on flash
+// too. After the reboot (the latch is RAM and gone) the old identity is back only if the power went before the file's
+// own removal took effect, when the reset had changed nothing durable; the file goes first, once it is gone it never
+// returns, and no copy survives the boot.
+void test_factory_reset_power_loss_at_every_operation_never_restores_old_identity(void)
+{
+    AtomicFileStorage storage(flash);
+    seedFs(storage);
+    flash.files[TMP_FILE] = flash.files[MAIN_FILE];
+    const auto seeded = flash.files;
+    int n;
+    {
+        EnrollmentStore st(storage);
+        EnrollmentStore::setFactoryResetTarget(&st);
+        flash.ops = 0;
+        TEST_ASSERT_TRUE(EnrollmentStore::onFactoryReset());
+        n = flash.ops;
+        EnrollmentStore::setFactoryResetTarget(nullptr);
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+    for (int k = 0; k <= n; k++) {
+        flash.files = seeded;
+        flash.reboot();
+        {
+            EnrollmentStore st(storage);
+            EnrollmentStore::setFactoryResetTarget(&st);
+            flash.powerLossAt = k;
+            EnrollmentStore::onFactoryReset();
+            EnrollmentStore::setFactoryResetTarget(nullptr);
+        }
+        const bool fileGone = !flash.has(MAIN_FILE);
+        TEST_ASSERT_TRUE_MESSAGE(fileGone || flash.has(TMP_FILE), "the copy went before the file");
+        if (k == n)
+            TEST_ASSERT_TRUE(fileGone);
+        flash.reboot();
+        EnrollmentStore::clearFactoryResetLatchForTest();
+        EnrollmentStore b(storage);
+        TEST_ASSERT_EQUAL(fileGone ? LoadStatus::MISSING : LoadStatus::OK, b.load(0));
+        TEST_ASSERT_EQUAL(!fileGone, b.hasIdentity());
+        TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), "old key copy survived the boot");
+    }
+}
+
+// The reset from another task deletes the file and a stale temporary copy at once, inside the lock, and touches no
+// RAM; the main loop's next tick empties RAM. A delete that fails there is retried by the main loop until it holds.
+void test_factory_reset_deletes_file_and_tmp_at_once_main_loop_retries_failed_delete(void)
+{
+    AtomicFileStorage storage(flash);
+    seedFs(storage);
+    const auto seeded = flash.files;
+    EnrollmentStore st(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    flash.files[TMP_FILE] = flash.files[MAIN_FILE]; // a write's copy cut by power loss before this boot's recovery
+    EnrollmentStore::setFactoryResetTarget(&st);
+    flash.unlockedOps = 0;
+    TEST_ASSERT_TRUE(EnrollmentStore::onFactoryReset());
+    TEST_ASSERT_TRUE(flash.files.empty());
+    TEST_ASSERT_EQUAL(0, flash.unlockedOps);
+    TEST_ASSERT_TRUE_MESSAGE(st.hasIdentity(), "RAM wiped on the calling task");
+    st.tick(1);
+    TEST_ASSERT_FALSE(st.hasIdentity());
+
+    EnrollmentStore::clearFactoryResetLatchForTest();
+    flash.files = seeded;
+    flash.reboot();
+    EnrollmentStore st2(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st2.load(0));
+    EnrollmentStore::setFactoryResetTarget(&st2);
+    flash.ops = 0;
+    flash.failAt = 1; // stat(file), remove(file) <- fails
+    TEST_ASSERT_FALSE(EnrollmentStore::onFactoryReset());
+    TEST_ASSERT_TRUE(flash.has(MAIN_FILE));
+    TEST_ASSERT_FALSE(st2.available()); // refused in RAM although the file is still there
+    st2.tick(1);
+    TEST_ASSERT_FALSE_MESSAGE(flash.has(MAIN_FILE), "the main loop did not retry the delete");
+    TEST_ASSERT_FALSE(st2.hasIdentity());
+}
+
+static int latchAtOp = -1;
+static void latchAt(int k)
+{
+    if (k == latchAtOp)
+        EnrollmentStore::latchFactoryResetForTest();
+}
+static void resetNow()
+{
+    EnrollmentStore::onFactoryReset();
+}
+
+// A reset racing a write. Its latch store can land at any operation boundary inside the write's lock section (the
+// delete then waits for the lock, as the real spiLock makes it), or the whole reset can complete just before the write
+// takes the lock (after persist() passed its own checks). Either way neither file nor temporary copy is left, every
+// operation runs under the lock, and the write is a single lock section.
+void test_factory_reset_racing_a_write_at_every_boundary_leaves_nothing(void)
+{
+    AtomicFileStorage storage(flash);
+    seedFs(storage);
+    const auto seeded = flash.files;
+    const int n = writeOps(storage, seeded);
+    for (int k = -1; k < n; k++) {
+        flash.files = seeded;
+        flash.reboot();
+        EnrollmentStore st(storage);
+        st.load(0);
+        EnrollmentStore::setFactoryResetTarget(&st);
+        flash.ops = 0;
+        flash.unlockedOps = 0;
+        if (k < 0) {
+            flash.onLock = resetNow;
+        } else {
+            latchAtOp = k;
+            flash.onOp = latchAt;
+        }
+        const int sectionsBefore = flash.sections;
+        st.addSlot(makeSlot(2), false); // either result: what matters is what is on flash afterwards
+        flash.onOp = nullptr;
+        if (k >= 0) {
+            TEST_ASSERT_EQUAL_MESSAGE(1, flash.sections - sectionsBefore, "the write is not one lock section");
+            TEST_ASSERT_TRUE(EnrollmentStore::onFactoryReset()); // the reset task gets the lock after the write
+        }
+        TEST_ASSERT_TRUE_MESSAGE(flash.files.empty(), "a write restored the file or its copy after the reset");
+        TEST_ASSERT_EQUAL(0, flash.unlockedOps);
+        EnrollmentStore::setFactoryResetTarget(nullptr);
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+}
+
+// Boot recovery: a temporary copy left on flash is deleted before the store is read.
+void test_load_deletes_stale_tmp_first(void)
+{
+    AtomicFileStorage storage(flash);
+    seedFs(storage);
+    flash.files[TMP_FILE] = flash.files[MAIN_FILE];
+    EnrollmentStore st(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_FALSE(flash.has(TMP_FILE));
+    TEST_ASSERT_TRUE(flash.has(MAIN_FILE));
 }
 
 void test_four_slots_then_full(void)
@@ -925,25 +1291,26 @@ struct FakeFs {
 // lockout. MISSING needs a NOT_FOUND stat and a failed open; a file that opens is read whatever the stat said.
 void test_read_enrollment_file_needs_positive_evidence_for_missing(void)
 {
-    FakeFs fs;
-    fs.data = {1, 2, 3, 4, 5};
+    FakeFs flash;
+    flash.data = {1, 2, 3, 4, 5};
     uint8_t buf[16];
     size_t n = 99;
 
-    fs.readable = true; // exists() said no, but the file opens: it is there
-    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::OK, readEnrollmentFile(fs, FileStat::NOT_FOUND, 0, buf, sizeof(buf), n));
+    flash.readable = true; // exists() said no, but the file opens: it is there
+    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::OK, readEnrollmentFile(flash, FileStat::NOT_FOUND, 0, buf, sizeof(buf), n));
     TEST_ASSERT_EQUAL(5, n);
     TEST_ASSERT_EQUAL_UINT8(5, buf[4]);
-    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::OK, readEnrollmentFile(fs, FileStat::ERROR, 0, buf, sizeof(buf), n));
-    fs.failRead = true;
-    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::ERROR, readEnrollmentFile(fs, FileStat::NOT_FOUND, 0, buf, sizeof(buf), n));
+    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::OK, readEnrollmentFile(flash, FileStat::ERROR, 0, buf, sizeof(buf), n));
+    flash.failRead = true;
+    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::ERROR,
+                      readEnrollmentFile(flash, FileStat::NOT_FOUND, 0, buf, sizeof(buf), n));
     TEST_ASSERT_EQUAL(0, n);
 
-    fs.readable = false;
-    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::ERROR, readEnrollmentFile(fs, FileStat::ERROR, 0, buf, sizeof(buf), n));
-    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::ERROR, readEnrollmentFile(fs, FileStat::FOUND, 0, buf, sizeof(buf), n));
+    flash.readable = false;
+    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::ERROR, readEnrollmentFile(flash, FileStat::ERROR, 0, buf, sizeof(buf), n));
+    TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::ERROR, readEnrollmentFile(flash, FileStat::FOUND, 0, buf, sizeof(buf), n));
     TEST_ASSERT_EQUAL(EnrollmentStorage::ReadStatus::MISSING,
-                      readEnrollmentFile(fs, FileStat::NOT_FOUND, 0, buf, sizeof(buf), n));
+                      readEnrollmentFile(flash, FileStat::NOT_FOUND, 0, buf, sizeof(buf), n));
 }
 
 void test_wipe_removes_everything_and_failed_wipe_keeps_state(void)
@@ -1083,6 +1450,7 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     TEST_ASSERT_TRUE(nodeDB->factoryReset());
 
     TEST_ASSERT_FALSE_MESSAGE(st.available(), "factory reset must latch the store read-only");
+    st.tick(1); // the main loop's next pass wipes RAM
     TEST_ASSERT_FALSE(st.hasIdentity());
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
@@ -1125,6 +1493,48 @@ void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
     TEST_ASSERT_EQUAL(LoadStatus::MISSING, c.load(0));
     TEST_ASSERT_FALSE(c.hasIdentity());
     TEST_ASSERT_EQUAL(0, c.slotsUsed());
+}
+
+// The default storage with NodeDB's whole factory reset (onFactoryReset(), then rmDir("/prefs")) landing inside write(),
+// after persist() passed its last check: the reviewed race, where the old SafeFile path recreated /prefs and renamed the
+// identity back into place.
+class ResetInsideWrite : public EnrollmentStorage
+{
+  public:
+    bool armed = false;
+    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override { return defaultEnrollmentStorage().read(buf, cap, n); }
+    bool write(const uint8_t *buf, size_t len) override
+    {
+        if (armed) {
+            armed = false;
+            EnrollmentStore::onFactoryReset();
+            rmDir("/prefs");
+        }
+        return defaultEnrollmentStorage().write(buf, len);
+    }
+    bool remove() override { return defaultEnrollmentStorage().remove(); }
+};
+
+// Review DEF-002: the write checks the latch inside its spiLock section, so a write in flight cannot restore the deleted
+// identity and enrollments on the real filesystem either; the RAM copy goes on the next tick.
+void test_real_fs_factory_reset_during_write_leaves_no_file(void)
+{
+    rmDir("/prefs");
+    ResetInsideWrite storage;
+    EnrollmentStore st(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
+    setIdentityOn(st);
+    TEST_ASSERT_TRUE(FSCom.exists(ENROLLMENT_FILE_PATH));
+    storage.armed = true;
+    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(1), false));
+    TEST_ASSERT_FALSE_MESSAGE(FSCom.exists(ENROLLMENT_FILE_PATH), "the write restored the file after the reset");
+    TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_TMP_PATH));
+    st.tick(1);
+    TEST_ASSERT_FALSE(st.hasIdentity());
+    TEST_ASSERT_EQUAL(0, st.slotsUsed());
+    EnrollmentStore fresh;
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, fresh.load(0));
+    rmDir("/prefs");
 }
 
 void test_real_fs_stale_tmp_and_truncated_file(void)
@@ -1171,8 +1581,15 @@ void setup()
     RUN_TEST(test_corrupt_read_error_and_newer_version_fail_closed);
     RUN_TEST(test_read_error_then_successful_reload_restores_identity_and_lockout);
     RUN_TEST(test_wipe_lifts_failed_closed_store);
-    RUN_TEST(test_factory_reset_wipes_target_and_latches_every_store_until_reboot);
+    RUN_TEST(test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched);
     RUN_TEST(test_factory_reset_without_target_still_latches);
+    RUN_TEST(test_factory_reset_latched_between_available_and_write_reaches_no_storage);
+    RUN_TEST(test_atomic_storage_power_loss_at_every_write_operation_old_or_new);
+    RUN_TEST(test_atomic_storage_failure_at_every_write_operation_keeps_old_file);
+    RUN_TEST(test_factory_reset_power_loss_at_every_operation_never_restores_old_identity);
+    RUN_TEST(test_factory_reset_deletes_file_and_tmp_at_once_main_loop_retries_failed_delete);
+    RUN_TEST(test_factory_reset_racing_a_write_at_every_boundary_leaves_nothing);
+    RUN_TEST(test_load_deletes_stale_tmp_first);
     RUN_TEST(test_four_slots_then_full);
     RUN_TEST(test_key_id_collision_rejected_without_change);
     RUN_TEST(test_invalid_slot_arguments_rejected);
@@ -1204,6 +1621,7 @@ void setup()
     RUN_TEST(test_admin_delete_file_refuses_identity_file);
     RUN_TEST(test_nodedb_factory_reset_wipes_and_latches_enrollment_store);
     RUN_TEST(test_real_fs_roundtrip_size_and_factory_reset_removal);
+    RUN_TEST(test_real_fs_factory_reset_during_write_leaves_no_file);
     RUN_TEST(test_real_fs_stale_tmp_and_truncated_file);
 #endif
     exit(UNITY_END());

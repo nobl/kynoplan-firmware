@@ -44,6 +44,8 @@ class Enrollment
     void onMalformedStep();
     // BLE config restart, disconnect or another connection (Q11): ends a pending attempt; an arming survives.
     void onLinkChange();
+    // Factory reset seen on the main loop: ends an arming or attempt (the latched store counts nothing).
+    void onFactoryReset();
     // Ends an attempt whose 60/45/15 s window has run out, and the 60 s ended-status display; also run by onButton()
     // and, through the engine, before every frame.
     void expire(uint32_t nowMs);
@@ -55,12 +57,20 @@ class Enrollment
     State state() const { return state_; }
     bool attemptPending() const { return state_ != State::IDLE && state_ != State::ARMED; }
     bool armedForReplaceAll() const { return replaceAll_; }
+    // The pending attempt's code has been shown in full once: from here a new press can confirm it.
+    bool codeShown() const
+    {
+        uint32_t at;
+        return state_ == State::WAIT_CONFIRM && player_.codeShown(attemptGen_, at);
+    }
 
   private:
     void arm(uint32_t nowMs, bool replaceAll);
     // Every end without success: failure counted, failure signal, disarmed (6.2).
     void endAttempt(kynoplan_gnss_v0_EnrollmentState shown, uint32_t nowMs);
     void wipeAttempt();
+    // The current press began in this attempt, at or after its code was shown in full (SPEC 6.2 step 4).
+    bool pressConfirms() const;
     bool idMatches(uint32_t id) const { return id == enrollmentId_; }
 
     EnrollmentStore &store_;
@@ -72,7 +82,15 @@ class Enrollment
     State state_ = State::IDLE;
     bool replaceAll_ = false;
     bool pressOwned_ = false;
+    // Bumped at every Begin, Reveal and end: a press or a shown code belongs to exactly one attempt.
+    uint32_t attemptGen_ = 1;
+    struct PressStamp {
+        uint32_t atMs; // clock_.nowMs() at the press edge
+        uint32_t gen;  // attemptGen_ at the press edge
+    } press_ = {0, 0};
     uint32_t deadlineMs_ = 0; // of the current state; meaningful while state_ != IDLE
+    // A normal Begin waits until a second HOLD can no longer upgrade the arming, so that HOLD never meets a code.
+    uint32_t beginAllowedAtMs_ = 0;
     kynoplan_gnss_v0_EnrollmentState ended_ = kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_NONE;
     uint32_t endedUntilMs_ = 0;
     bool refusedShown_ = false;

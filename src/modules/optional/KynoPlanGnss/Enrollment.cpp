@@ -47,6 +47,7 @@ void Enrollment::arm(uint32_t nowMs, bool replaceAll)
     state_ = State::ARMED;
     replaceAll_ = replaceAll;
     deadlineMs_ = nowMs + ARMING_TIMEOUT_MS;
+    beginAllowedAtMs_ = nowMs + HOLD_TWICE_WINDOW_MS;
     ended_ = kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_NONE;
     player_.play(replaceAll ? Signal::ARMED_REPLACE_ALL : Signal::ARMED, nowMs);
 }
@@ -56,6 +57,7 @@ void Enrollment::endAttempt(kynoplan_gnss_v0_EnrollmentState shown, uint32_t now
     if (state_ == State::IDLE)
         return; // nothing armed: an unauthenticated frame never moves the counter
     store_.recordFailure(clock_.uptimeS());
+    attemptGen_++;
     state_ = State::IDLE;
     replaceAll_ = false;
     wipeAttempt();
@@ -67,11 +69,14 @@ void Enrollment::endAttempt(kynoplan_gnss_v0_EnrollmentState shown, uint32_t now
 Enrollment::ButtonResult Enrollment::onButton(bool pressed, uint32_t gestureMs, bool canArm)
 {
     const uint32_t now = clock_.nowMs();
-    expire(now); // a window that has run out is over before this sample, poll() or not
+    expire(now);         // a window that has run out is over before this sample, poll() or not
+    player_.update(now); // what the owner has been shown up to this sample
     ButtonResult r = {false, false};
     const Gesture::Event ev = gesture_.sample(pressed, gestureMs);
-    if (ev == Gesture::Event::PRESS)
+    if (ev == Gesture::Event::PRESS) {
         pressOwned_ = state_ != State::IDLE;
+        press_ = {now, attemptGen_};
+    }
     const bool engaged = state_ != State::IDLE || canArm;
 
     switch (ev) {
@@ -103,7 +108,8 @@ Enrollment::ButtonResult Enrollment::onButton(bool pressed, uint32_t gestureMs, 
                 replaceAll_ = true; // the 60 s arming window keeps running
                 player_.play(Signal::ARMED_REPLACE_ALL, now);
             }
-        } else if (state_ == State::WAIT_CONFIRM) {
+        } else if (state_ == State::WAIT_CONFIRM && pressConfirms()) {
+            // An earlier press is ignored silently; HOLD_TWICE counts as a HOLD.
             state_ = State::CONFIRMED;
             deadlineMs_ = now + COMPLETE_TIMEOUT_MS;
             player_.stop();
@@ -121,6 +127,13 @@ Enrollment::ButtonResult Enrollment::onButton(bool pressed, uint32_t gestureMs, 
     return r;
 }
 
+bool Enrollment::pressConfirms() const
+{
+    uint32_t shownAtMs;
+    return press_.gen == attemptGen_ && player_.codeShown(attemptGen_, shownAtMs) &&
+           Throttle::deadlinePassedAt(press_.atMs, shownAtMs);
+}
+
 kynoplan_gnss_v0_ErrorCode Enrollment::begin(uint32_t protocolVersion, const kynoplan_gnss_v0_BeginEnrollment &req,
                                              kynoplan_gnss_v0_EnrollmentPending &out, RejectStage &why)
 {
@@ -134,8 +147,9 @@ kynoplan_gnss_v0_ErrorCode Enrollment::begin(uint32_t protocolVersion, const kyn
         endAttempt(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, now);
         return kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_BUSY;
     }
-    if (state_ != State::ARMED || req.replace_all != replaceAll_) {
-        why = RejectStage::ARMED_CHECK; // Q4: arming kept
+    if (state_ != State::ARMED || req.replace_all != replaceAll_ ||
+        (!replaceAll_ && !Throttle::deadlinePassedAt(now, beginAllowedAtMs_))) {
+        why = RejectStage::ARMED_CHECK; // Q4: arming kept; a normal arming takes Begin 5 s after its HOLD
         return kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED;
     }
     if (!req.replace_all && store_.slotsUsed() >= ENROLLMENT_SLOTS) {
@@ -158,6 +172,7 @@ kynoplan_gnss_v0_ErrorCode Enrollment::begin(uint32_t protocolVersion, const kyn
     }
 
     state_ = State::WAIT_REVEAL; // the arming deadline also bounds the wait for Reveal
+    attemptGen_++;
     protocolVersion_ = protocolVersion;
     enrollmentId_ = id;
     memcpy(commitment_, req.client_commitment.bytes, COMMITMENT_BYTES);
@@ -222,8 +237,9 @@ kynoplan_gnss_v0_ErrorCode Enrollment::reveal(const kynoplan_gnss_v0_RevealEnrol
     memcpy(sasNonce_, req.client_sas_nonce.bytes, NONCE_BYTES);
     const ComparisonCode code = comparisonCode(clientPub_, store_.identityPublic(), sasNonce_, deviceNonce_, replaceAll_);
     state_ = State::WAIT_CONFIRM;
+    attemptGen_++;                          // the code's inputs are fixed from here: it belongs to this generation only
     deadlineMs_ = now + CONFIRM_TIMEOUT_MS; // 6.2: the window starts with the code display
-    player_.play(Signal::CODE, now, code.first, code.second);
+    player_.play(Signal::CODE, now, code.first, code.second, attemptGen_);
     return kynoplan_gnss_v0_ErrorCode_ERROR_NONE;
 }
 
@@ -311,6 +327,7 @@ void Enrollment::complete(const kynoplan_gnss_v0_CompleteEnrollment &req, kynopl
         out.error = err;
         endAttempt(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, now);
     } else {
+        attemptGen_++;
         state_ = State::IDLE;
         replaceAll_ = false;
         wipeAttempt();
@@ -328,6 +345,12 @@ void Enrollment::onMalformedStep()
 void Enrollment::onLinkChange()
 {
     if (attemptPending())
+        endAttempt(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, clock_.nowMs());
+}
+
+void Enrollment::onFactoryReset()
+{
+    if (state_ != State::IDLE)
         endAttempt(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, clock_.nowMs());
 }
 

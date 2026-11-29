@@ -163,8 +163,20 @@ void ProtocolEngine::expireTimers(uint32_t now)
     enrollment_.expire(now); // 6.2: a request after the arming or confirmation window finds it over
 }
 
+void ProtocolEngine::applyFactoryReset()
+{
+    if (factoryResetSeen_ || !EnrollmentStore::factoryResetLatched())
+        return;
+    factoryResetSeen_ = true; // the latch holds until reboot
+    store_.applyFactoryReset();
+    teardownSession();
+    discardPending();
+    enrollment_.onFactoryReset();
+}
+
 bool ProtocolEngine::onButton(bool pressed, uint32_t nowMs)
 {
+    applyFactoryReset();
     Enrollment::ButtonResult r = enrollment_.onButton(pressed, nowMs, acceptsAuthRequests());
     if (r.confirmed) {
         // 6.2 step 5, the one push outside a session: to the attempt's own link (a link change has ended it otherwise).
@@ -177,6 +189,7 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t nowMs)
 
 uint32_t ProtocolEngine::poll()
 {
+    applyFactoryReset();
     uint32_t now = clock_.nowMs();
     expireTimers(now);
     store_.tick(clock_.uptimeS());
@@ -204,6 +217,7 @@ uint32_t ProtocolEngine::poll()
 
 void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen)
 {
+    applyFactoryReset();
     if (!haveConnGen_ || connGen != connGen_)
         newConnection(connGen);
     uint32_t now = clock_.nowMs();

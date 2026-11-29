@@ -5,7 +5,8 @@
 #include "Platform.h"
 #include <stdint.h>
 
-// SPEC 6.2/6.3 owner signals as LED segments anchored to their start time, so a late update() never drifts a cycle.
+// SPEC 6.2/6.3 owner signals as LED segments anchored to their start time, so a late update() never drifts a cycle;
+// a stall that would skip a whole segment of a repeating signal restarts it from its first segment.
 namespace kynoplan
 {
 
@@ -25,8 +26,11 @@ class SignalPlayer
 
     explicit SignalPlayer(SignalOutput &out) : out_(out) {}
 
-    // Replaces whatever plays; first/second (1..4) are the CODE blink groups.
-    void play(Signal s, uint32_t nowMs, uint8_t first = 0, uint8_t second = 0);
+    // Replaces whatever plays; first/second (1..4) are the CODE blink groups, tag names the attempt the CODE belongs to.
+    void play(Signal s, uint32_t nowMs, uint8_t first = 0, uint8_t second = 0, uint32_t tag = 0);
+    // True once the CODE tagged tag has shown its marker and both groups in one pass without a stall; atMs = the
+    // scheduled end of that pass (the last blink's off), independent of when update() noticed it.
+    bool codeShown(uint32_t tag, uint32_t &atMs) const;
     // LED off, nothing playing.
     void stop();
     void cue(HapticCue c) { out_.haptic(c); }
@@ -53,6 +57,11 @@ class SignalPlayer
     uint8_t first_ = 0;
     uint8_t second_ = 0;
     uint8_t cuesDone_ = 0;
+    size_t segIndex_ = 0;
+    uint32_t segStartMs_ = 0;
+    uint32_t tag_ = 0;
+    bool shown_ = false;
+    uint32_t shownAtMs_ = 0;
     bool ledKnown_ = false;
     bool ledOn_ = false;
 };

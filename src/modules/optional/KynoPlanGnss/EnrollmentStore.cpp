@@ -8,7 +8,6 @@
 
 #include "FSCommon.h"
 #include "SPILock.h"
-#include "SafeFile.h"
 #include "security/SecureZero.h"
 
 namespace kynoplan
@@ -59,73 +58,135 @@ bool sameKeyId(const uint8_t *a, const uint8_t *b)
 }
 
 #ifdef FSCom
-// Caller holds spiLock.
-FileStat statEnrollmentFile()
-{
-#if defined(ARCH_NRF52) || defined(ARCH_STM32)
-    // exists() reports false for every lfs_stat error; only LFS_ERR_NOENT is evidence the file is absent.
-    struct lfs_info info;
-    FSCom._lockFS();
-    const int rc = lfs_stat(FSCom._getFS(), ENROLLMENT_FILE_PATH, &info);
-    FSCom._unlockFS();
-    return rc == LFS_ERR_OK ? FileStat::FOUND : rc == LFS_ERR_NOENT ? FileStat::NOT_FOUND : FileStat::ERROR;
-#else
-    return FSCom.exists(ENROLLMENT_FILE_PATH) ? FileStat::FOUND : FileStat::NOT_FOUND;
-#endif
-}
-#endif
-
-class FsStorage : public EnrollmentStorage
+// FSCom under spiLock: the lock NodeDB::factoryReset() holds around rmDir("/prefs"). Not recursive.
+class FsOps : public FileOps
 {
   public:
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
+    void lock() override { spiLock->lock(); }
+    void unlock() override { spiLock->unlock(); }
+    FileStat stat(const char *path) override
+    {
+#if defined(ARCH_NRF52) || defined(ARCH_STM32)
+        // exists() reports false for every lfs_stat error; only LFS_ERR_NOENT is evidence the file is absent.
+        struct lfs_info info;
+        FSCom._lockFS();
+        const int rc = lfs_stat(FSCom._getFS(), path, &info);
+        FSCom._unlockFS();
+        return rc == LFS_ERR_OK ? FileStat::FOUND : rc == LFS_ERR_NOENT ? FileStat::NOT_FOUND : FileStat::ERROR;
+#else
+        return FSCom.exists(path) ? FileStat::FOUND : FileStat::NOT_FOUND;
+#endif
+    }
+    bool mkdir(const char *path) override { return FSCom.mkdir(path); }
+    bool remove(const char *path) override { return FSCom.remove(path); }
+    bool create(const char *path, const uint8_t *buf, size_t len) override
+    {
+        File f = FSCom.open(path, FILE_O_WRITE); // appends on LittleFS nRF52: the caller removed any old file
+        if (!f)
+            return false;
+        const size_t written = f.write(buf, len);
+        f.close();
+        return written == len;
+    }
+    EnrollmentStorage::ReadStatus read(const char *path, uint8_t *buf, size_t cap, size_t &n) override
+    {
+        return readEnrollmentFile(FSCom, stat(path), FILE_O_READ, buf, cap, n, path);
+    }
+    bool rename(const char *from, const char *to) override { return FSCom.rename(from, to); }
+};
+
+FsOps fsOps;
+AtomicFileStorage fsStorage(fsOps);
+#else
+class NoStorage : public EnrollmentStorage
+{
+  public:
+    ReadStatus read(uint8_t *, size_t, size_t &n) override
     {
         n = 0;
-#ifdef FSCom
-        concurrency::LockGuard g(spiLock);
-        return readEnrollmentFile(FSCom, statEnrollmentFile(), FILE_O_READ, buf, cap, n);
-#else
-        (void)buf;
-        (void)cap;
         return ReadStatus::MISSING;
-#endif
     }
-
-    bool write(const uint8_t *buf, size_t len) override
-    {
-#ifdef FSCom
-        {
-            concurrency::LockGuard g(spiLock);
-            FSCom.mkdir("/prefs");
-        }
-        auto sf = SafeFile(ENROLLMENT_FILE_PATH, true);
-        const size_t written = sf.write(buf, len);
-        return sf.close() && written == len;
-#else
-        (void)buf;
-        (void)len;
-        return false;
-#endif
-    }
-
-    bool remove() override
-    {
-#ifdef FSCom
-        concurrency::LockGuard g(spiLock);
-        // Gone only on evidence: a stat error must not let wipe() clear RAM while the identity file stays on flash.
-        return FSCom.remove(ENROLLMENT_FILE_PATH) || statEnrollmentFile() == FileStat::NOT_FOUND;
-#else
-        return true;
-#endif
-    }
+    bool write(const uint8_t *, size_t) override { return false; }
+    bool remove() override { return true; }
 };
+NoStorage fsStorage;
+#endif
+
+// RAII for FileOps::lock().
+class OpsLock
+{
+  public:
+    explicit OpsLock(FileOps &ops) : ops_(ops) { ops_.lock(); }
+    ~OpsLock() { ops_.unlock(); }
+    OpsLock(const OpsLock &) = delete;
+    OpsLock &operator=(const OpsLock &) = delete;
+
+  private:
+    FileOps &ops_;
+};
+
+const char *const ENROLLMENT_DIR = "/prefs";
 
 } // namespace
 
 EnrollmentStorage &defaultEnrollmentStorage()
 {
-    static FsStorage storage;
-    return storage;
+    return fsStorage; // namespace scope: built before any task runs, so onFactoryReset() may use it from any task
+}
+
+bool AtomicFileStorage::removeIfPresent(const char *path)
+{
+    // Gone only on evidence: a stat error must not count as deleted while the key may still be on flash.
+    const FileStat st = ops_.stat(path);
+    if (st == FileStat::NOT_FOUND)
+        return true;
+    return ops_.remove(path) || ops_.stat(path) == FileStat::NOT_FOUND;
+}
+
+EnrollmentStorage::ReadStatus AtomicFileStorage::read(uint8_t *buf, size_t cap, size_t &n)
+{
+    OpsLock g(ops_);
+    return ops_.read(ENROLLMENT_FILE_PATH, buf, cap, n);
+}
+
+bool AtomicFileStorage::write(const uint8_t *buf, size_t len)
+{
+    if (len > ENROLLMENT_FILE_MAX_BYTES)
+        return false;
+    OpsLock g(ops_);
+    // A reset's remove() takes this lock too: it runs wholly before this section (latch seen here) or after it.
+    if (EnrollmentStore::factoryResetLatched())
+        return false;
+    ops_.mkdir(ENROLLMENT_DIR); // fails harmlessly when it exists
+    if (!removeIfPresent(ENROLLMENT_FILE_TMP_PATH))
+        return false;
+    bool ok = ops_.create(ENROLLMENT_FILE_TMP_PATH, buf, len);
+    if (ok) {
+        uint8_t back[ENROLLMENT_FILE_MAX_BYTES + 1];
+        size_t n = 0;
+        ok = ops_.read(ENROLLMENT_FILE_TMP_PATH, back, sizeof(back), n) == ReadStatus::OK && n == len &&
+             memcmp(back, buf, len) == 0;
+        secure_zero(back, sizeof(back));
+    }
+    ok = ok && ops_.rename(ENROLLMENT_FILE_TMP_PATH, ENROLLMENT_FILE_PATH); // atomic on LittleFS
+    if (!ok)
+        removeIfPresent(ENROLLMENT_FILE_TMP_PATH);
+    return ok;
+}
+
+bool AtomicFileStorage::remove()
+{
+    OpsLock g(ops_);
+    const bool file = removeIfPresent(ENROLLMENT_FILE_PATH); // first: the step that ends the old identity on flash
+    const bool tmp = removeIfPresent(ENROLLMENT_FILE_TMP_PATH);
+    return file && tmp;
+}
+
+void AtomicFileStorage::recover()
+{
+    OpsLock g(ops_);
+    if (!removeIfPresent(ENROLLMENT_FILE_TMP_PATH))
+        LOG_ERROR("KynoPlan enrollment store: stale temporary file not removed");
 }
 
 uint32_t EnrollmentStore::lockoutForFailures(uint32_t failures)
@@ -140,7 +201,10 @@ uint32_t EnrollmentStore::lockoutForFailures(uint32_t failures)
 }
 
 std::atomic<bool> EnrollmentStore::factoryResetLatched_{false};
-EnrollmentStore *EnrollmentStore::factoryResetTarget_ = nullptr;
+std::atomic<EnrollmentStore *> EnrollmentStore::factoryResetTarget_{nullptr};
+#if defined(PIO_UNIT_TESTING)
+void (*EnrollmentStore::beforeWriteForTest_)() = nullptr;
+#endif
 
 uint32_t EnrollmentStore::lockoutRemainingS(uint32_t nowS) const
 {
@@ -165,6 +229,7 @@ LoadStatus EnrollmentStore::load(uint32_t nowS)
     lastNowS_ = nowS;
     lastPersistS_ = nowS;
     clearState();
+    storage_.recover(); // a tmp an interrupted write or reset left holds an old key: gone before anything else
 
     DiskImage img;
     size_t n = 0;
@@ -222,7 +287,12 @@ bool EnrollmentStore::persist()
     memcpy(img.identityPub, st_.identityPub, sizeof(img.identityPub));
     memcpy(img.slots, st_.slots, sizeof(img.slots));
     img.crc = crc32Buffer(&img, offsetof(DiskImage, crc));
-    const bool ok = storage_.write(reinterpret_cast<const uint8_t *>(&img), sizeof(img));
+#if defined(PIO_UNIT_TESTING)
+    if (beforeWriteForTest_)
+        beforeWriteForTest_();
+#endif
+    // Again right before the write: a reset from another task may have latched since the check above.
+    const bool ok = available() && storage_.write(reinterpret_cast<const uint8_t *>(&img), sizeof(img));
     secure_zero(&img, sizeof(img));
     lastPersistS_ = lastNowS_;
     if (ok) {
@@ -412,6 +482,7 @@ EnrollResult EnrollmentStore::recordSuccess()
 void EnrollmentStore::tick(uint32_t nowS)
 {
     lastNowS_ = nowS;
+    applyFactoryReset();
     if (!available())
         return;
     const uint32_t sinceS = nowS >= lastPersistS_ ? nowS - lastPersistS_ : 0;
@@ -445,17 +516,29 @@ void EnrollmentStore::setFactoryResetTarget(EnrollmentStore *store)
     factoryResetTarget_ = store;
 }
 
-void EnrollmentStore::onFactoryReset()
+bool EnrollmentStore::onFactoryReset()
 {
-    // Latch first so no persist starts after this point until reboot; NodeDB's rmDir("/prefs") removes the file too.
-    factoryResetLatched_ = true;
-    EnrollmentStore *t = factoryResetTarget_;
-    if (!t)
-        return;
-    if (!t->storage_.remove())
-        LOG_ERROR("KynoPlan enrollment store delete failed on factory reset");
-    t->clearState();
-    t->loadStatus_ = LoadStatus::MISSING;
+    // May run on the BLE task: the latch first (seq_cst), then one locked delete; RAM is left to the main loop.
+    factoryResetLatched_.store(true);
+    EnrollmentStore *t = factoryResetTarget_.load();
+    const bool gone = (t ? t->storage_ : defaultEnrollmentStorage()).remove();
+    if (!gone)
+        LOG_ERROR("KynoPlan enrollment store delete failed on factory reset, retried from the main loop");
+    return gone;
+}
+
+bool EnrollmentStore::applyFactoryReset()
+{
+    if (!factoryResetLatched_.load())
+        return false;
+    if (!resetDurable_)
+        resetDurable_ = storage_.remove(); // normally already done by onFactoryReset(); retried until it holds
+    if (resetApplied_)
+        return false;
+    resetApplied_ = true;
+    clearState();
+    loadStatus_ = LoadStatus::MISSING;
+    return true;
 }
 
 bool EnrollmentStore::isProtectedPath(const char *path)

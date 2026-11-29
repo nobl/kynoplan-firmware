@@ -46,13 +46,31 @@
 //    and a device signature that verifies over "enroll-device" || E || client_signature, the slot holds key, label
 //    and time, and success resets the failure counter; replace_all with all slots used leaves only the new key;
 //    AuthorizationStatus reports ARMED (armed_for_replace_all only then), WAITING_FOR_REVEAL, WAITING_FOR_CONFIRMATION
-//    and CONFIRMED with the pending enrollment_id.
+//    and CONFIRMED with the pending enrollment_id;
+//  - SPEC 6.2 step 4 / 13, review DEF-001 (contract issue #27): the second HOLD of a HOLD_TWICE can never confirm a
+//    code. A normal arming answers BeginEnrollment(replace_all=false) with NOT_ARMED (arming kept, not counted) until
+//    5000 ms after its HOLD release (4999 refused, 5000 accepted); a HOLD_TWICE upgrade ends that wait, so a replace_all
+//    Begin is accepted at once (a supplementary control). The primary rule: a confirming hold counts only if its press
+//    edge comes at or after the moment the player reports the code shown in full once (marker and both groups, one
+//    pass, no stall: Reveal + codeCycleMs - 2500; 1 ms earlier ignored, exactly then confirms), and only within the
+//    attempt whose code that was. Earlier presses - before the Reveal, in the marker, in the first group, held across
+//    the moment, or the owner's late hold an attacker waited 5 s for - are ignored silently (no push, no failure, no
+//    signal) and the attempt goes on; a HOLD_TWICE counts as a HOLD. A main-loop stall that would skip a whole segment
+//    restarts the code from its marker and that cycle does not count (RISK-002); a late poll that only shortens a
+//    segment costs nothing. A press of an attempt a second Begin ended confirms nothing in it or the next attempt;
+//  - review DEF-002: a factory reset latched from any task ends an arming or a pending attempt at the next main-loop
+//    entry, and a HOLD after it confirms nothing.
 //
-// Regressions guarded: a HOLD window off by one at either end, or ticking late; HOLD_TWICE measured inclusively or
-// from the press, or restarting the arming window; the button left to other actions while armed (a position ping or
-// GPS toggle during enrollment), or taken while idle, or handed back mid-press (shutdown or a click from the rest of
-// the press); an abort path that forgets the failure counter (the 7.4 lockout becomes bypassable by aborting in that
-// way), the failure signal (aborts invisible to the owner) or the disarm; frames without an arming that count failures
+// Regressions guarded: an attacker's Begin(false) and Reveal slipped into the HOLD_TWICE gap so the owner's upgrade
+// hold confirms an unseen code (DEF-001), the Begin wait off by one at 5000 ms or kept after the upgrade, a hold pressed
+// before the code was shown in full confirming (also when released after it, or when the eligibility moment is off by
+// one, taken at the release, computed from the clock, or reached across a stall that skipped a blink), an early press
+// aborting and counting a failure instead of being ignored, a HOLD_TWICE ignored while a code is shown; a confirmation
+// still possible after a factory reset; a HOLD window off by one at either end, or ticking late;
+// HOLD_TWICE measured inclusively or from the press, or restarting the arming window; the button left to other actions while
+// armed (a position ping or GPS toggle during enrollment), or taken while idle, or handed back mid-press (shutdown or a click
+// from the rest of the press); an abort path that forgets the failure counter (the 7.4 lockout becomes bypassable by aborting in
+// that way), the failure signal (aborts invisible to the owner) or the disarm; frames without an arming that count failures
 // (remote lockout); a window enforced only from poll(), so a late Begin or HOLD slips in; a mismatching mode, a full store or a
 // malformed Begin consuming the arming; a link event killing a bare arming, or a new connection not killing an attempt; the
 // lockout not refusing arming, or refusing silently or on every press; a code cycle without its trailing off or pauses (wrong
@@ -271,11 +289,24 @@ uint32_t failures()
     return rig->store.failureCount();
 }
 
+uint32_t armedAtMs = 0; // release of the last arming HOLD
+
 void arm()
 {
     TEST_ASSERT_TRUE(hold(1500));
+    armedAtMs = now();
     TEST_ASSERT_EQUAL(Enrollment::State::ARMED, state());
     TEST_ASSERT_FALSE(rig->engine.enrollment().armedForReplaceAll());
+}
+
+// A normal arming takes BeginEnrollment(replace_all=false) only 5000 ms after its HOLD; the app retries until then.
+void waitBeginWindow()
+{
+    if (state() != Enrollment::State::ARMED || rig->engine.enrollment().armedForReplaceAll())
+        return;
+    const uint32_t since = now() - armedAtMs;
+    if (since < HOLD_TWICE_WINDOW_MS)
+        runFor(HOLD_TWICE_WINDOW_MS - since);
 }
 
 void armReplaceAll()
@@ -380,6 +411,7 @@ Bytes beginFrame(Phone &cl, uint32_t rid = 11)
 
 void beginOk(Phone &cl, uint32_t rid = 11)
 {
+    waitBeginWindow();
     feed(beginFrame(cl, rid));
     Frame f = take();
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_enrollment_pending_tag, f.which_body);
@@ -409,8 +441,18 @@ Bytes revealFrame(const Phone &cl, uint32_t rid = 12)
     return encode(f);
 }
 
+uint32_t revealAtMs = 0; // the last accepted Reveal
+
+// Reveal to the end of the code's second group (the cycle pause begins) when nothing stalls: codeCycleMs - 2500.
+uint32_t displayMs(const Phone &cl)
+{
+    ComparisonCode code = comparisonCode(cl.key.pub, rig->device.pub, cl.sasNonce, cl.deviceNonce, cl.replaceAll);
+    return SignalPlayer::codeCycleMs(code.first, code.second) - CODE_CYCLE_PAUSE_MS;
+}
+
 void revealOk(const Phone &cl, uint32_t rid = 12)
 {
+    revealAtMs = now();
     feed(revealFrame(cl, rid));
     Frame f = take();
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, f.which_body);
@@ -422,9 +464,13 @@ void revealOk(const Phone &cl, uint32_t rid = 12)
     expectNothingSent();
 }
 
-// The confirming HOLD and its push.
+// The confirming HOLD and its push: pressed once the code has been shown in full (polling every edge until then).
 void confirm(const Phone &cl)
 {
+    const uint32_t since = now() - revealAtMs;
+    if (since < displayMs(cl))
+        runFor(displayMs(cl) - since);
+    TEST_ASSERT_TRUE(rig->engine.enrollment().codeShown());
     TEST_ASSERT_TRUE(hold(1500));
     Frame f = take();
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, f.which_body);
@@ -584,7 +630,9 @@ void setUp(void)
 }
 void tearDown(void)
 {
+    EnrollmentStore::setFactoryResetTarget(nullptr);
     rig.reset();
+    EnrollmentStore::clearFactoryResetLatchForTest(); // process-wide, like the device's until-reboot latch
 }
 
 // ---- gesture timing and ownership
@@ -860,6 +908,7 @@ static void test_abort_reveal_commitment_over_begin_label_and_mode(void)
         b.body.begin_enrollment.client_commitment.size = 32;
         memcpy(b.body.begin_enrollment.client_commitment.bytes, cl.commitment, 32);
         strcpy(b.body.begin_enrollment.label, what == 0 ? "PixeL" : "Pixel");
+        waitBeginWindow();
         feed(encode(b));
         Frame p = take();
         TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_enrollment_pending_tag, p.which_body);
@@ -1022,7 +1071,7 @@ static void test_deadlines_hold_for_frames_and_button_without_poll(void)
         Phone cl;
         toWaitConfirm(cl);
         const uint32_t release = now() + 44999 + late;
-        rig->clock.ms = release - 1500;
+        runFor(release - 1500 - now()); // the code was shown; the deadline itself is met by button samples only
         TEST_ASSERT_TRUE(button(true));
         while (release - now() > 10) {
             rig->clock.ms += 10;
@@ -1104,6 +1153,7 @@ static void test_begin_slots_full_keeps_arming(void)
     }
     Phone cl;
     arm();
+    waitBeginWindow();
     feed(beginFrame(cl));
     expectError(kynoplan_gnss_v0_ErrorCode_ERROR_SLOTS_FULL, 11);
     TEST_ASSERT_EQUAL_STRING("slots_full", stage());
@@ -1176,6 +1226,240 @@ static void test_hold_ignored_outside_arming_and_confirmation(void)
     TEST_ASSERT_TRUE(hold(1500));
     TEST_ASSERT_EQUAL(Enrollment::State::CONFIRMED, state());
     expectNothingSent();
+}
+
+// ---- the confirming hold (6.2 step 4, review DEF-001)
+
+// The review attack: the owner's first HOLD of a HOLD_TWICE arms in normal mode, a client sends Begin(replace_all=false)
+// inside the 5 s gap to Reveal before the second HOLD, which would then confirm a code the owner never saw. Begin(false)
+// is refused with NOT_ARMED (arming kept, nothing counted) while a second HOLD can still arrive; the second HOLD upgrades
+// to replace_all as usual and ends that wait, so the owner's replace_all Begin is accepted at once.
+static void test_attack_begin_inside_holdTwice_gap_not_armed_second_hold_upgrades(void)
+{
+    Phone attacker, owner;
+    owner.replaceAll = true;
+    arm();
+    feed(beginFrame(attacker, 31));
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED, 31);
+    TEST_ASSERT_EQUAL_STRING("armed_check", stage());
+    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, state());
+    runFor(1000);
+    feed(beginFrame(attacker, 32)); // probing the gap changes nothing
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED, 32);
+    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, state());
+    TEST_ASSERT_TRUE(hold(1500)); // released 2500 ms after the first: HOLD_TWICE
+    TEST_ASSERT_TRUE(rig->engine.enrollment().armedForReplaceAll());
+    expectNothingSent(); // no CONFIRMED push
+    feed(beginFrame(attacker, 33));
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED, 33);
+    const uint32_t t = now();
+    beginOk(owner);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(t, now(), "replace_all Begin accepted without waiting");
+    TEST_ASSERT_EQUAL_UINT32(0, failures());
+}
+
+// The wait for a normal Begin ends exactly 5000 ms after the arming release, where a second HOLD would no longer be a
+// HOLD_TWICE: 4999 ms NOT_ARMED (arming kept, not counted), 5000 ms accepted.
+static void test_normal_begin_refused_4999_accepted_5000_after_arming_release(void)
+{
+    const uint32_t gap[] = {4999, 5000};
+    for (uint32_t g : gap) {
+        freshRig();
+        Phone cl;
+        arm();
+        runFor(g);
+        if (g == 4999) {
+            feed(beginFrame(cl));
+            expectError(kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED, 11);
+            TEST_ASSERT_EQUAL(Enrollment::State::ARMED, state());
+            TEST_ASSERT_EQUAL_UINT32(0, failures());
+            runFor(1);
+        }
+        beginOk(cl);
+        TEST_ASSERT_EQUAL_UINT32(armedAtMs + 5000, now());
+        TEST_ASSERT_EQUAL_UINT32(0, failures());
+    }
+}
+
+// The rest of a press begun at the current time: samples every 10 ms with a poll each, then the release.
+bool finishHold(uint32_t pressedAt, uint32_t ms = 1500)
+{
+    while (now() - pressedAt < ms) {
+        rig->clock.ms += 10;
+        TEST_ASSERT_TRUE(button(true));
+        rig->engine.poll();
+    }
+    return button(false);
+}
+
+void expectIgnoredHold(uint32_t released)
+{
+    expectNothingSent();
+    TEST_ASSERT_EQUAL(Enrollment::State::WAIT_CONFIRM, state());
+    runFor(1000);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, ledEdgeCount(released, 1000, 'L'), "no failure signal");
+    TEST_ASSERT_EQUAL(Enrollment::State::WAIT_CONFIRM, state());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, failures(), "an early press is not a failure");
+}
+
+void expectConfirmedPush()
+{
+    Frame f = take();
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_CONFIRMED, f.body.authorization_status.enrollment_state);
+    TEST_ASSERT_EQUAL(Enrollment::State::CONFIRMED, state());
+}
+
+// A confirming HOLD counts only if its press edge comes at or after the moment the device has shown the whole code once
+// (marker, both groups and the last blink's off: Reveal + codeCycleMs - 2500 when nothing stalls). Earlier presses -
+// before the Reveal, during the marker, during the first group, 1 ms before that moment - are ignored silently (no
+// push, no failure, no signal) although released after it, and the attempt goes on; the next hold confirms. After the
+// 1 ms-early hold that next hold's release completes a HOLD_TWICE, which counts as a HOLD. A press exactly at the
+// moment confirms.
+static void test_confirm_needs_press_at_or_after_full_code_shown_earlier_ignored(void)
+{
+    enum { BEFORE_REVEAL, MARKER, FIRST_GROUP, ONE_EARLY, EXACT };
+    for (int c = BEFORE_REVEAL; c <= EXACT; c++) {
+        freshRig();
+        Phone cl;
+        arm();
+        beginOk(cl);
+        if (c == BEFORE_REVEAL)
+            TEST_ASSERT_TRUE(button(true));
+        revealOk(cl);
+        const uint32_t shown = displayMs(cl);
+        const uint32_t at[] = {0, 100, 2600, shown - 1, shown};
+        if (c != BEFORE_REVEAL) {
+            runFor(at[c]);
+            TEST_ASSERT_TRUE(button(true));
+        }
+        TEST_ASSERT_TRUE(finishHold(now()));
+        if (c == EXACT) {
+            expectConfirmedPush();
+            continue;
+        }
+        expectIgnoredHold(now());
+        confirm(cl);
+        feed(completeFrame(cl));
+        TEST_ASSERT_TRUE(result().ok);
+        TEST_ASSERT_EQUAL_UINT32(0, failures());
+    }
+}
+
+// Eligibility comes from what the player showed, not from the clock. A main-loop stall that would skip a whole segment
+// of the code (here no poll from 2400 to 3150 ms after the Reveal: the first blink's on and off) restarts the cycle from
+// the marker (RISK-002: no blink is lost), that cycle does not count, and a press at Reveal + the display time - which
+// clock arithmetic would accept - is ignored; the code shown in full after the restart then counts. A late poll that
+// only shortens a segment (2650 ms) costs nothing.
+static void test_main_loop_stall_restarts_code_from_marker_and_that_cycle_does_not_count(void)
+{
+    for (int stall = 0; stall < 2; stall++) {
+        freshRig();
+        Phone cl;
+        arm();
+        beginOk(cl);
+        revealOk(cl);
+        const uint32_t shown = displayMs(cl);
+        runFor(2400); // marker shown, in the gap before the first group
+        rig->clock.ms += stall ? 750 : 250;
+        rig->engine.poll();
+        const uint32_t resumed = now();
+        TEST_ASSERT_TRUE_MESSAGE(ledAt(resumed), stall ? "restarted at the marker" : "first blink, shortened");
+        runFor(revealAtMs + shown - now());
+        TEST_ASSERT_EQUAL_MESSAGE(stall != 0, ledAt(resumed + 300), "a marker (1500 ms on), not a blink (off at 2800)");
+        TEST_ASSERT_EQUAL(stall == 0, rig->engine.enrollment().codeShown());
+        TEST_ASSERT_TRUE(button(true));
+        TEST_ASSERT_TRUE(finishHold(now()));
+        if (!stall) {
+            expectConfirmedPush();
+            continue;
+        }
+        TEST_ASSERT_FALSE(ledAt(resumed + 1500)); // the restarted marker lasted its 1500 ms
+        expectIgnoredHold(now());
+        runFor(resumed + shown - now());
+        TEST_ASSERT_TRUE(rig->engine.enrollment().codeShown());
+        TEST_ASSERT_TRUE(hold(1500));
+        expectConfirmedPush();
+    }
+}
+
+// An attacker who waits out the 5 s Begin refusal: the owner's late second hold, pressed 4000 ms after the arming release
+// (too late for a HOLD_TWICE), is still down when Begin and Reveal arrive at 5000 ms. Its release confirms nothing, nor
+// does a hold pressed while the code is still being shown; nothing is counted.
+static void test_attacker_begin_after_5s_owner_late_hold_confirms_nothing(void)
+{
+    Phone attacker;
+    arm();
+    runFor(4000);
+    TEST_ASSERT_TRUE(button(true));
+    const uint32_t pressedAt = now();
+    while (now() - armedAtMs < HOLD_TWICE_WINDOW_MS) {
+        rig->clock.ms += 10;
+        TEST_ASSERT_TRUE(button(true));
+        rig->engine.poll();
+    }
+    beginOk(attacker);
+    revealOk(attacker);
+    TEST_ASSERT_TRUE(finishHold(pressedAt));
+    expectIgnoredHold(now());
+    TEST_ASSERT_TRUE(hold(1500)); // pressed about 2500 ms into the display
+    expectIgnoredHold(now());
+}
+
+// One attempt, one code. A second Begin while the code is shown ends the attempt (BUSY, counted, 6.2), and a hold
+// pressed after that code was shown in full but released after the attempt ended confirms nothing; the next attempt
+// needs its own arming and its own full display before any press counts.
+static void test_press_bound_to_its_attempt_begin_replaced_mid_display(void)
+{
+    Phone cl, intruder, next;
+    arm();
+    beginOk(cl);
+    revealOk(cl);
+    runFor(displayMs(cl));
+    TEST_ASSERT_TRUE(rig->engine.enrollment().codeShown());
+    TEST_ASSERT_TRUE(button(true)); // an eligible press of this attempt
+    const uint32_t pressedAt = now();
+    rig->clock.ms += 500;
+    TEST_ASSERT_TRUE(button(true));
+    feed(beginFrame(intruder, 21));
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_BUSY, 21);
+    TEST_ASSERT_EQUAL(Enrollment::State::IDLE, state());
+    TEST_ASSERT_TRUE_MESSAGE(finishHold(pressedAt), "the press stays owned to its release");
+    expectNothingSent();
+    TEST_ASSERT_EQUAL(Enrollment::State::IDLE, state());
+    TEST_ASSERT_EQUAL_UINT32(1, failures());
+    runFor(3000);
+    arm();
+    beginOk(next);
+    revealOk(next);
+    TEST_ASSERT_FALSE(rig->engine.enrollment().codeShown());
+    confirm(next);
+    TEST_ASSERT_EQUAL_UINT32(1, failures());
+}
+
+// Review DEF-002 on the enrollment: a factory reset latched from any task ends an arming or a shown code at the next
+// main-loop entry (here the next button sample), so a HOLD after it neither confirms nor arms, and the latched store
+// keeps nothing.
+static void test_factory_reset_ends_arming_or_attempt_and_confirms_nothing(void)
+{
+    for (int at = 0; at < 2; at++) {
+        freshRig();
+        Phone cl;
+        arm();
+        if (at) {
+            beginOk(cl);
+            revealOk(cl);
+        }
+        EnrollmentStore::setFactoryResetTarget(&rig->store);
+        TEST_ASSERT_TRUE(EnrollmentStore::onFactoryReset());
+        TEST_ASSERT_EQUAL(at ? Enrollment::State::WAIT_CONFIRM : Enrollment::State::ARMED, state()); // no RAM touched
+        TEST_ASSERT_FALSE(hold(1500));
+        expectNothingSent();
+        TEST_ASSERT_EQUAL(Enrollment::State::IDLE, state());
+        TEST_ASSERT_FALSE(rig->store.hasIdentity());
+        TEST_ASSERT_FALSE(rig->storage.exists);
+        EnrollmentStore::setFactoryResetTarget(nullptr);
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
 }
 
 // ---- lockout (7.4, 13)
@@ -1489,6 +1773,13 @@ void setup()
     RUN_TEST(test_link_events_keep_a_bare_arming);
     RUN_TEST(test_reveal_and_complete_without_attempt_count_nothing);
     RUN_TEST(test_hold_ignored_outside_arming_and_confirmation);
+    RUN_TEST(test_attack_begin_inside_holdTwice_gap_not_armed_second_hold_upgrades);
+    RUN_TEST(test_normal_begin_refused_4999_accepted_5000_after_arming_release);
+    RUN_TEST(test_confirm_needs_press_at_or_after_full_code_shown_earlier_ignored);
+    RUN_TEST(test_main_loop_stall_restarts_code_from_marker_and_that_cycle_does_not_count);
+    RUN_TEST(test_attacker_begin_after_5s_owner_late_hold_confirms_nothing);
+    RUN_TEST(test_press_bound_to_its_attempt_begin_replaced_mid_display);
+    RUN_TEST(test_factory_reset_ends_arming_or_attempt_and_confirms_nothing);
     RUN_TEST(test_lockout_refuses_arming_refusal_signal_once_per_10s);
     RUN_TEST(test_lockout_refusal_interval_9999_10000);
     RUN_TEST(test_code_cycle_6000_plus_600_per_blink_7200_to_10800);

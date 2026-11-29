@@ -39,14 +39,27 @@ uint32_t SignalPlayer::codeCycleMs(uint8_t first, uint8_t second)
            CODE_CYCLE_PAUSE_MS;
 }
 
-void SignalPlayer::play(Signal s, uint32_t nowMs, uint8_t first, uint8_t second)
+void SignalPlayer::play(Signal s, uint32_t nowMs, uint8_t first, uint8_t second, uint32_t tag)
 {
     signal_ = s;
     startMs_ = nowMs;
     first_ = first;
     second_ = second;
     cuesDone_ = 0;
+    segIndex_ = 0;
+    segStartMs_ = nowMs;
+    tag_ = tag;
+    shown_ = false;
+    shownAtMs_ = 0;
     update(nowMs);
+}
+
+bool SignalPlayer::codeShown(uint32_t tag, uint32_t &atMs) const
+{
+    if (signal_ != Signal::CODE || tag_ != tag || !shown_)
+        return false;
+    atMs = shownAtMs_;
+    return true;
 }
 
 void SignalPlayer::stop()
@@ -119,36 +132,51 @@ uint32_t SignalPlayer::update(uint32_t nowMs)
     if (signal_ == Signal::NONE)
         return IDLE;
     const uint32_t elapsed = nowMs - startMs_;
-    uint32_t next = IDLE;
+    uint32_t nextCue = IDLE;
     Cue c;
     while (cueOf(signal_, cuesDone_, c)) {
         if (c.atMs > elapsed) {
-            next = c.atMs - elapsed;
+            nextCue = c.atMs - elapsed;
             break;
         }
         out_.haptic(c.cue);
         cuesDone_++;
     }
     const size_t n = segmentCount();
-    uint32_t total = 0;
-    for (size_t i = 0; i < n; i++)
-        total += segment(i).ms;
-    if (total == 0 || (!repeats() && elapsed >= total)) {
+    if (n == 0) {
         stop();
         return IDLE;
     }
-    const uint32_t pos = repeats() ? elapsed % total : elapsed;
-    uint32_t end = 0;
-    for (size_t i = 0; i < n; i++) {
-        const Segment s = segment(i);
-        end += s.ms;
-        if (pos < end) {
-            setLed(s.on);
-            const uint32_t left = end - pos;
-            return left < next ? left : next;
+    // Segment by segment, ends anchored to the start; a repeating signal never skips a whole segment.
+    for (;;) {
+        const uint32_t ms = segment(segIndex_).ms;
+        const uint32_t into = nowMs - segStartMs_;
+        if (into < ms)
+            break;
+        size_t next = segIndex_ + 1;
+        if (next == n) {
+            if (!repeats()) {
+                stop();
+                return IDLE;
+            }
+            next = 0;
+        }
+        if (repeats() && into - ms >= segment(next).ms) {
+            segIndex_ = 0; // a stall would skip a segment: restart from the marker, that cycle does not count
+            segStartMs_ = nowMs;
+            break;
+        }
+        segStartMs_ += ms;
+        segIndex_ = next;
+        if (signal_ == Signal::CODE && segIndex_ == n - 1 && !shown_) {
+            shown_ = true; // marker and both groups shown in one pass: the cycle pause began at its anchored start
+            shownAtMs_ = segStartMs_;
         }
     }
-    return next; // not reached: pos < total
+    const Segment s = segment(segIndex_);
+    setLed(s.on);
+    const uint32_t left = s.ms - (nowMs - segStartMs_);
+    return left < nextCue ? left : nextCue;
 }
 
 } // namespace kynoplan

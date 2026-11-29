@@ -36,7 +36,10 @@
 //    encrypted UNSUPPORTED_MESSAGE; Revoke and Rotate retried with the same request_id get the identical response under
 //    the next counter without being executed again (proved by changing the store between the two), the cache holds
 //    the last 4 such ids, and idempotent requests are executed again. A retried EndSession arrives after the session
-//    ended and is dropped silently.
+//    ended and is dropped silently;
+//  - review DEF-002: a factory reset latch, set from any task, is acted on at the engine's next main-loop entry: store
+//    RAM and file wiped, the live session and its stream and a pending handshake ended, nothing sent; until then the
+//    calling task has touched nothing.
 //
 // Regressions guarded: discovery refused for an unknown version (a newer client could never learn the range);
 // VERSION_UNSUPPORTED without its range; the request_id of a garbled frame echoed; an Error answered (ping-pong); a
@@ -45,7 +48,8 @@
 // clearing the failure throttle (a client could reset it with want_config) or a close keeping it; the unknown-key path
 // skipping the verification (a timing oracle for enrollment) or trusting its result; the 10 s or 30 s boundary off by
 // one or not wrap-safe; a session that survives its 3rd failure or counter exhaustion with its keys; a retransmitted
-// Revoke/Rotate executed twice; the retransmit cache, the failure count or old keys surviving into the next session.
+// Revoke/Rotate executed twice; the retransmit cache, the failure count or old keys surviving into the next session; a
+// session or stream that keeps serving after a factory reset, or a reset wiping RAM on the BLE task (a data race).
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: ProtocolEngine and Handshake must not be linked into an unflagged build. That pins their flag-only
@@ -546,6 +550,8 @@ void setUp(void)
 void tearDown(void)
 {
     rig.reset();
+    EnrollmentStore::setFactoryResetTarget(nullptr);
+    EnrollmentStore::clearFactoryResetLatchForTest(); // process-wide, like the device's until-reboot latch
 }
 
 // ---- pre-session
@@ -735,6 +741,46 @@ static void test_beginEnrollment_not_armed(void)
     feed(encode(f));
     expectError(kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED, 11);
     TEST_ASSERT_EQUAL_STRING("armed_check", stage());
+}
+
+// Review DEF-002: a factory reset latched from another task (NodeDB::factoryReset() on the BLE task) touches nothing
+// there; the engine's next main-loop entry (poll) wipes the store's RAM and file and ends the live session, its stream
+// and a pending handshake. Afterwards the old session's envelopes are dropped silently and a Hello is refused.
+static void test_factory_reset_tears_down_session_stream_and_handshake_on_next_poll(void)
+{
+    PeerClient cl, other;
+    enroll(cl.key);
+    connect(cl);
+    SecureMessage start = msgOf(kynoplan_gnss_v0_SecureMessage_start_stream_tag, 40);
+    start.body.start_stream.requested_period_ms = 1000;
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_stream_status_tag, request(cl, start).which_body);
+    TEST_ASSERT_TRUE(rig->engine.wantsReceiverAwake());
+    advance(HELLO_MIN_INTERVAL_MS);
+    hello(other); // a second phone's handshake, pending beside the live session
+    TEST_ASSERT_TRUE(rig->engine.handshakePending());
+
+    EnrollmentStore::setFactoryResetTarget(&rig->store);
+    EnrollmentStore::onFactoryReset();
+    TEST_ASSERT_TRUE_MESSAGE(rig->store.hasIdentity(), "RAM wiped on the calling task");
+    TEST_ASSERT_TRUE(rig->engine.sessionLive());
+
+    rig->engine.poll();
+    TEST_ASSERT_FALSE_MESSAGE(rig->engine.sessionLive(), "session survives the reset");
+    TEST_ASSERT_FALSE_MESSAGE(rig->engine.wantsReceiverAwake(), "stream survives the reset");
+    TEST_ASSERT_FALSE(rig->engine.handshakePending());
+    TEST_ASSERT_FALSE(rig->store.hasIdentity());
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store.slotsUsed());
+    TEST_ASSERT_FALSE(rig->storage.exists);
+    expectNothingSent();
+    send(cl, keepAlive(41));
+    expectNothingSent();
+    advance(HELLO_MIN_INTERVAL_MS);
+    feed(helloFrame(other, 42));
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 42);
+    // No new identity before the reboot completes the reset: a restarted engine fails closed and writes nothing.
+    TEST_ASSERT_FALSE(rig->engine.begin());
+    TEST_ASSERT_FALSE(rig->store.hasIdentity());
+    TEST_ASSERT_FALSE(rig->storage.exists);
 }
 
 // ---- handshake
@@ -1329,6 +1375,7 @@ void setup()
     RUN_TEST(test_nothing_sent_unprompted_by_timers);
     RUN_TEST(test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gnss_allows);
     RUN_TEST(test_beginEnrollment_not_armed);
+    RUN_TEST(test_factory_reset_tears_down_session_stream_and_handshake_on_next_poll);
     RUN_TEST(test_hello_missing_field_or_invalid_point_malformed_without_state_change);
     RUN_TEST(test_hello_rate_limit_one_per_2s_with_exact_retry_after_pending_untouched);
     RUN_TEST(test_new_hello_replaces_pending_without_counting_a_failure);

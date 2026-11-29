@@ -45,7 +45,9 @@
 //    stage unknown_key, and set_stream_rate_not_streaming gets the fixture response frame byte for byte;
 //  - SPEC 6.2-6.4 through ProtocolEngine and Enrollment (Enrollment.cpp), with the fixture's enrollment_id and
 //    device_nonce played back as the engine's two draws and the button driven as ButtonThread samples it: for all three
-//    enrollment.json flows the ARMED status after the arming HOLD (HOLD_TWICE, armed_for_replace_all, for replace_all),
+//    enrollment.json flows the ARMED status after the arming HOLD (HOLD_TWICE, armed_for_replace_all, for replace_all;
+//    a normal flow sends its Begin 5000 ms after the HOLD, when the device first accepts it, and the confirming HOLD is
+//    pressed once the code has been shown in full - review DEF-001; driver timing only, no fixture byte changes),
 //    EnrollmentPending, the WAITING_FOR_CONFIRMATION status, the CONFIRMED push (request_id 0) after the confirming HOLD
 //    and the EnrollmentResult (RFC 6979 device signature, so byte-exact via micro-ecc) are the fixture frames byte for
 //    byte, and the slot is stored; the three commitment_mismatch negatives get ERROR_COMMITMENT_MISMATCH at stage
@@ -1030,7 +1032,8 @@ bool holdButton(Device &d)
     return d.engine.onButton(false, d.clock.ms);
 }
 
-// Arms in the given mode: one HOLD, or for replace_all a second HOLD 1000 ms after the first one's release.
+// Arms in the given mode: one HOLD, or for replace_all a second HOLD 1000 ms after the first one's release. A normal
+// arming then waits the 5000 ms in which it refuses BeginEnrollment (review DEF-001); only the timing, no fixture byte.
 void armDevice(Device &d, bool replaceAll)
 {
     TEST_ASSERT_TRUE(holdButton(d));
@@ -1038,6 +1041,9 @@ void armDevice(Device &d, bool replaceAll)
         d.clock.ms += 1000;
         d.engine.poll();
         TEST_ASSERT_TRUE(holdButton(d));
+    } else {
+        d.clock.ms += HOLD_TWICE_WINDOW_MS;
+        d.engine.poll();
     }
     TEST_ASSERT_EQUAL(Enrollment::State::ARMED, d.engine.enrollment().state());
     TEST_ASSERT_EQUAL(replaceAll, d.engine.enrollment().armedForReplaceAll());
@@ -1226,6 +1232,13 @@ static void test_engine_enrollment_flows_byteExact(void)
         TEST_ASSERT_EQUAL_INT_MESSAGE(2, d.entropy.draws, v.name); // enrollment_id, then device_nonce
         d.feed(enrollmentFrame(i, "reveal_enrollment").frame);
         expectSent(d, enrollmentFrame(i, "authorization_status_waiting").frame, v.name);
+        for (;;) { // the owner holds only after the code was shown in full (review DEF-001): driver timing only
+            const uint32_t n = d.engine.poll();
+            if (d.engine.enrollment().codeShown())
+                break;
+            d.clock.ms += n ? n : 1;
+        }
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, d.transport.sent, v.name);
         TEST_ASSERT_TRUE(holdButton(d));
         expectSent(d, enrollmentFrame(i, "authorization_status_confirmed").frame, v.name);
         d.feed(enrollmentFrame(i, "complete_enrollment").frame);

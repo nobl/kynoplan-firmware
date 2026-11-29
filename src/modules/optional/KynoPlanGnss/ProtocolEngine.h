@@ -45,7 +45,11 @@ class ProtocolEngine
     // One button sample (ButtonThread, main loop); true = the enrollment owns the button and nothing else may act on it.
     bool onButton(bool pressed, uint32_t nowMs);
     // One assembled epoch (GPS drain, main loop): produces or replaces the pending sample only; poll() hands it off.
-    void onEpoch(const GnssEpoch &e) { stream_.onEpoch(e, availability()); }
+    void onEpoch(const GnssEpoch &e)
+    {
+        applyFactoryReset();
+        stream_.onEpoch(e, availability());
+    }
     // Timers, store countdown, signals, the stream heartbeat and the sample hand-off (9.6: only while the phone queue
     // is empty); returns ms until the next deadline or LED edge (at most 1000; 20 while a sample is pending, at most
     // 250 while a stream runs).
@@ -93,6 +97,8 @@ class ProtocolEngine
     };
 
     bool acceptsAuthRequests();
+    // First main-loop entry after a factory reset latched: store RAM, session, stream, handshake and enrollment end.
+    void applyFactoryReset();
     void newConnection(uint32_t connGen);
     void expireTimers(uint32_t now);
     void discardPending();
@@ -131,6 +137,7 @@ class ProtocolEngine
     Stream stream_;
 
     bool healthy_ = false;
+    bool factoryResetSeen_ = false;
     uint32_t deviceVersionMax_ = PROTOCOL_VERSION_MAX;
 
     // Per-connection Hello throttles (7.4)
