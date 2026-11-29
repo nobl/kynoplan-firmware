@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "Enrollment.h"
 #include "EnrollmentStore.h"
 #include "FrameCodec.h"
 #include "Handshake.h"
@@ -18,10 +19,10 @@ namespace kynoplan
 // 4.3 X1 Capabilities for the given availability.
 void fillCapabilities(Availability availability, kynoplan_gnss_v0_Capabilities &out);
 
-// Top-level dispatcher (SPEC 3.6-3.8, 4, 5, 7, 8, 12): pre-session requests, the handshake with its per-connection
-// throttles, one live session with keep-alive, List/Revoke/Rotate/EndSession and the 8.7 retransmit cache. Main loop only.
-// Entropy draw order per ClientHello: random(4) session_id (big-endian; redrawn while 0 or the live id), random(16)
-// device_nonce, ephemeralKeyPair().
+// Top-level dispatcher (SPEC 3.6-3.8, 4, 5, 6, 7, 8, 12): pre-session requests, enrollment, the handshake with its
+// per-connection throttles, one live session with keep-alive, List/Revoke/Rotate/EndSession and the 8.7 retransmit cache.
+// Main loop only. Entropy draw order per ClientHello: random(4) session_id (big-endian; redrawn while 0 or the live id),
+// random(16) device_nonce, ephemeralKeyPair(); per BeginEnrollment see Enrollment.
 class ProtocolEngine
 {
   public:
@@ -39,13 +40,16 @@ class ProtocolEngine
     // Config restart (false) or disconnect (true): ends the session and the pending handshake; a close also resets
     // the per-connection Hello throttles.
     void onLinkEvent(bool connectionClosed);
-    // Timers; returns ms until the next deadline (at most 1000).
+    // One button sample (ButtonThread, main loop); true = the enrollment owns the button and nothing else may act on it.
+    bool onButton(bool pressed, uint32_t nowMs);
+    // Timers, store countdown and signals; returns ms until the next deadline or LED edge (at most 1000).
     uint32_t poll();
     bool wantsReceiverAwake() const { return false; } // design 2.4: set by the stream (S5)
 
     Availability availability();
     bool sessionLive() const { return live_; }
     bool handshakePending() const { return pending_.active; }
+    const Enrollment &enrollment() const { return enrollment_; }
 
 #if defined(PIO_UNIT_TESTING)
     RejectStage lastRejectStage() const { return stage_; }
@@ -89,7 +93,7 @@ class ProtocolEngine
     void handlePlain(uint32_t now);
     void handleHello(uint32_t now);
     void handleAuth(uint32_t now);
-    void handleEnrollmentStub();
+    void handleEnrollment();
     void handleSecure(uint32_t now);
     void handleSessionRequest();
     kynoplan_gnss_v0_ErrorCode revoke(bool &endsSession);
@@ -113,6 +117,7 @@ class ProtocolEngine
     PhoneTransport &transport_;
     DeviceStatus &status_;
     SignalOutput &signals_;
+    Enrollment enrollment_;
 
     bool healthy_ = false;
     uint32_t deviceVersionMax_ = PROTOCOL_VERSION_MAX;

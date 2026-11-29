@@ -42,7 +42,14 @@
 //    handshake_version_range vector puts device_version_max = 3 into C, which the engine only does through its
 //    PIO_UNIT_TESTING seam (the accepted range stays [1, 1]). The rotation envelope is accepted (Ack, counter 2, slot
 //    rotated to the fixture key_id), negative unknown_key_id gets the fixture DeviceChallenge and then AUTH_FAILED at
-//    stage unknown_key, and set_stream_rate_not_streaming gets the fixture response frame byte for byte.
+//    stage unknown_key, and set_stream_rate_not_streaming gets the fixture response frame byte for byte;
+//  - SPEC 6.2-6.4 through ProtocolEngine and Enrollment (Enrollment.cpp), with the fixture's enrollment_id and
+//    device_nonce played back as the engine's two draws and the button driven as ButtonThread samples it: for all three
+//    enrollment.json flows the ARMED status after the arming HOLD (HOLD_TWICE, armed_for_replace_all, for replace_all),
+//    EnrollmentPending, the WAITING_FOR_CONFIRMATION status, the CONFIRMED push (request_id 0) after the confirming HOLD
+//    and the EnrollmentResult (RFC 6979 device signature, so byte-exact via micro-ecc) are the fixture frames byte for
+//    byte, and the slot is stored; the three commitment_mismatch negatives get ERROR_COMMITMENT_MISMATCH at stage
+//    commitment and end the attempt (disarmed, one failure counted, ABORTED shown, nothing stored).
 //
 // Regressions guarded: a non-canonical encoder (unpacked repeated fields, emitted defaults, dropped empty oneof
 // members, optional zeros omitted); a decoder that rejects valid input or accepts a truncated varint; the 233 limit
@@ -54,7 +61,11 @@
 // received Frame.protocol_version instead of the negotiated one; a receive order that checks the session or counter
 // after decrypting; a rejected envelope that advances the replay window or ends the session early; the engine
 // drawing its randomness in another order or endianness than the fixtures, building C or the device message from the
-// wrong values, deriving keys the client does not, or sealing SessionEstablished with another counter or request_id.
+// wrong values, deriving keys the client does not, or sealing SessionEstablished with another counter or request_id;
+// the enrollment drawing nonce and id in the other order, signing E without the client signature or over another
+// protocol_version, an AuthorizationStatus that reports enrollment_id while only armed or armed_for_replace_all after
+// Begin, a CONFIRMED push with a request_id, a commitment check that ignores the received label or mode, or a mismatch
+// that leaves the attempt running.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: neither the codec nor the nanopb descriptors must be linked into an unflagged build. That pins the
@@ -852,14 +863,17 @@ class MemStorage : public EnrollmentStorage
     }
 };
 
+// Stands still unless a test moves ms (the enrollment gestures).
 struct FixedClock : Clock {
-    uint32_t nowMs() override { return 1000; }
-    uint32_t monotonicMs() override { return 1000; }
+    uint32_t ms = 1000;
+    uint32_t nowMs() override { return ms; }
+    uint32_t monotonicMs() override { return ms; }
     uint32_t uptimeS() override { return 1; }
     uint32_t unixTimeS() override { return 0; }
 };
 
-// Plays back one handshake's device-side randomness in the engine's documented draw order.
+// Plays back one handshake's (or enrollment's) device-side randomness in the engine's documented draw order: the
+// 4-byte draw is the session_id or the enrollment_id, the 16-byte draw the device nonce.
 struct ScriptedEntropy : Entropy {
     uint32_t sessionId = 0;
     const uint8_t *deviceNonce = nullptr;
@@ -912,7 +926,7 @@ struct NoSignals : SignalOutput {
     void haptic(HapticCue) override {}
 };
 
-// A device holding the fixture identity with client_static enrolled.
+// A device holding the fixture identity with client_static enrolled (or, for the enrollment flows, nothing enrolled).
 struct Device {
     MemStorage storage;
     EnrollmentStore store{storage};
@@ -923,15 +937,17 @@ struct Device {
     NoSignals signals;
     ProtocolEngine engine{store, clock, entropy, transport, status, signals};
 
-    Device()
+    explicit Device(bool clientStaticEnrolled = true)
     {
         const KpTestKey &id = testKey("device_identity");
         TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
         TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
-        EnrollmentSlot slot = {};
-        memcpy(slot.clientPublicKey, pubOf("client_static"), PUBLIC_KEY_BYTES);
-        shortKeyId(slot.clientPublicKey, slot.keyId);
-        TEST_ASSERT_EQUAL(EnrollResult::OK, store.addSlot(slot, false));
+        if (clientStaticEnrolled) {
+            EnrollmentSlot slot = {};
+            memcpy(slot.clientPublicKey, pubOf("client_static"), PUBLIC_KEY_BYTES);
+            shortKeyId(slot.clientPublicKey, slot.keyId);
+            TEST_ASSERT_EQUAL(EnrollResult::OK, store.addSlot(slot, false));
+        }
         TEST_ASSERT_TRUE(engine.begin());
     }
     void feed(KpBytes b) { engine.onFrame(b.data, b.size, 1); }
@@ -978,6 +994,59 @@ void runHandshake(Device &d, uint32_t index)
     expectSent(d, handshakeFrame(index, "device_challenge").frame, v.name);
     d.feed(handshakeFrame(index, "client_auth").frame);
     TEST_ASSERT_TRUE_MESSAGE(d.engine.sessionLive(), v.name);
+}
+
+const KpFrameVector &enrollmentFrame(uint32_t vector, const char *name)
+{
+    for (const auto &f : ENROLLMENT_FRAMES)
+        if (f.vector == vector && strcmp(f.name, name) == 0)
+            return f;
+    TEST_FAIL_MESSAGE(name);
+    return ENROLLMENT_FRAMES[0];
+}
+
+// SPEC 6.2 HOLD as ButtonThread samples it: pressed for 1500 ms (one sample every 10 ms), then released. Nothing is
+// sent by the arming; true = the enrollment owns the button after the release.
+bool holdButton(Device &d)
+{
+    d.engine.onButton(true, d.clock.ms);
+    for (int i = 0; i < 150; i++) {
+        d.clock.ms += 10;
+        d.engine.onButton(true, d.clock.ms);
+    }
+    return d.engine.onButton(false, d.clock.ms);
+}
+
+// Arms in the given mode: one HOLD, or for replace_all a second HOLD 1000 ms after the first one's release.
+void armDevice(Device &d, bool replaceAll)
+{
+    TEST_ASSERT_TRUE(holdButton(d));
+    if (replaceAll) {
+        d.clock.ms += 1000;
+        d.engine.poll();
+        TEST_ASSERT_TRUE(holdButton(d));
+    }
+    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, d.engine.enrollment().state());
+    TEST_ASSERT_EQUAL(replaceAll, d.engine.enrollment().armedForReplaceAll());
+    TEST_ASSERT_EQUAL_INT(0, d.transport.sent);
+}
+
+// Encodes f and hands it to the engine on the fixture connection.
+void feedFrame(Device &d, const Frame &f)
+{
+    uint8_t buf[MAX_FRAME_BYTES];
+    size_t len = 0;
+    TEST_ASSERT_TRUE(encodeFrame(f, buf, sizeof(buf), len));
+    d.engine.onFrame(buf, len, 1);
+}
+
+void feedGetAuthorizationStatus(Device &d, uint32_t requestId)
+{
+    Frame f = kynoplan_gnss_v0_Frame_init_zero;
+    f.protocol_version = PROTOCOL_VERSION;
+    f.request_id = requestId;
+    f.which_body = kynoplan_gnss_v0_Frame_get_authorization_status_tag;
+    feedFrame(d, f);
 }
 
 SecureMessage openSent(Device &d, const uint8_t *kC2d, const uint8_t *kD2c, uint32_t sessionId, uint64_t counter)
@@ -1120,6 +1189,116 @@ static void test_engine_setStreamRate_not_streaming_response_byteExact(void)
     TEST_ASSERT_TRUE(d.engine.sessionLive());
 }
 
+// ---- S4: enrollment through the engine (ProtocolEngine.cpp, Enrollment.cpp) replayed against the fixtures
+
+// enrollment.json, all three flows on a device with nothing enrolled, the fixture's enrollment_id and device_nonce
+// played back as the engine's two draws: after the arming HOLD (HOLD_TWICE for replace_all) the status, then
+// EnrollmentPending, the WAITING_FOR_CONFIRMATION status, the CONFIRMED push of the confirming HOLD and the
+// EnrollmentResult with its RFC 6979 device signature are each the fixture frame byte for byte.
+static void test_engine_enrollment_flows_byteExact(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(8 * countOf(ENROLLMENTS), countOf(ENROLLMENT_FRAMES));
+    for (uint32_t i = 0; i < countOf(ENROLLMENTS); i++) {
+        const KpEnrollment &v = ENROLLMENTS[i];
+        Device d(false);
+        expectBytes(d.store.identityPublic(), PUBLIC_KEY_BYTES, v.deviceIdentityKey, v.name);
+        d.entropy.sessionId = v.enrollmentId;
+        d.entropy.deviceNonce = v.deviceNonce.data;
+
+        armDevice(d, v.replaceAll);
+        feedGetAuthorizationStatus(d, 10);
+        expectSent(d, enrollmentFrame(i, "authorization_status_armed").frame, v.name);
+        d.feed(enrollmentFrame(i, "begin_enrollment").frame);
+        expectSent(d, enrollmentFrame(i, "enrollment_pending").frame, v.name);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(2, d.entropy.draws, v.name); // enrollment_id, then device_nonce
+        d.feed(enrollmentFrame(i, "reveal_enrollment").frame);
+        expectSent(d, enrollmentFrame(i, "authorization_status_waiting").frame, v.name);
+        TEST_ASSERT_TRUE(holdButton(d));
+        expectSent(d, enrollmentFrame(i, "authorization_status_confirmed").frame, v.name);
+        d.feed(enrollmentFrame(i, "complete_enrollment").frame);
+        expectSent(d, enrollmentFrame(i, "enrollment_result").frame, v.name);
+
+        TEST_ASSERT_EQUAL(Enrollment::State::IDLE, d.engine.enrollment().state());
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, d.store.slotsUsed(), v.name);
+        const EnrollmentSlot *slot = d.store.find(v.keyId.data);
+        TEST_ASSERT_NOT_NULL_MESSAGE(slot, v.name);
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(v.clientPublicKey.data, slot->clientPublicKey, PUBLIC_KEY_BYTES, v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(v.labelUtf8.size, slot->labelLen, v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.store.failureCount(), v.name);
+    }
+}
+
+// negative.json commitment_mismatch_{sas_nonce,label,replace_all}: the Begin the device received (label and mode as
+// given, armed in that mode) and the revealed key and nonce do not hash to client_commitment. The Reveal gets
+// ERROR_COMMITMENT_MISMATCH at stage commitment, and the attempt ends: disarmed, one failure counted, nothing stored.
+static void test_engine_commitment_mismatch_negatives_abort(void)
+{
+    size_t checked = 0;
+    for (const auto &n : NEGATIVES) {
+        if (strcmp(n.category, "enrollment") != 0 || n.revealedClientPublicKey.size == 0)
+            continue;
+        checked++;
+        TEST_ASSERT_EQUAL_STRING_MESSAGE("commitment", n.stage, n.name);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE("ERROR_COMMITMENT_MISMATCH", n.response, n.name);
+        TEST_ASSERT_TRUE_MESSAGE(n.hasBeginReplaceAll, n.name);
+        Device d(false);
+        d.entropy.sessionId = ENROLLMENTS[0].enrollmentId;
+        d.entropy.deviceNonce = ENROLLMENTS[0].deviceNonce.data;
+        armDevice(d, n.beginReplaceAll);
+
+        Frame f = kynoplan_gnss_v0_Frame_init_zero;
+        f.protocol_version = PROTOCOL_VERSION;
+        f.request_id = 11;
+        f.which_body = kynoplan_gnss_v0_Frame_begin_enrollment_tag;
+        TEST_ASSERT_EQUAL_UINT32(COMMITMENT_BYTES, n.clientCommitment.size);
+        f.body.begin_enrollment.client_commitment.size = COMMITMENT_BYTES;
+        memcpy(f.body.begin_enrollment.client_commitment.bytes, n.clientCommitment.data, COMMITMENT_BYTES);
+        TEST_ASSERT_TRUE(strlen(n.beginLabel) <= LABEL_MAX_BYTES);
+        strcpy(f.body.begin_enrollment.label, n.beginLabel);
+        f.body.begin_enrollment.replace_all = n.beginReplaceAll;
+        feedFrame(d, f);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, d.transport.sent, n.name);
+        d.transport.sent = 0;
+        Frame pending;
+        RejectStage why;
+        TEST_ASSERT_TRUE(decodeFrame(d.transport.last, d.transport.lastLen, pending, why));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_enrollment_pending_tag, pending.which_body, n.name);
+
+        f = kynoplan_gnss_v0_Frame_init_zero;
+        f.protocol_version = PROTOCOL_VERSION;
+        f.request_id = 12;
+        f.which_body = kynoplan_gnss_v0_Frame_reveal_enrollment_tag;
+        auto &r = f.body.reveal_enrollment;
+        r.enrollment_id = pending.body.enrollment_pending.enrollment_id;
+        TEST_ASSERT_EQUAL_UINT32(PUBLIC_KEY_BYTES, n.revealedClientPublicKey.size);
+        r.client_public_key.size = PUBLIC_KEY_BYTES;
+        memcpy(r.client_public_key.bytes, n.revealedClientPublicKey.data, PUBLIC_KEY_BYTES);
+        TEST_ASSERT_EQUAL_UINT32(NONCE_BYTES, n.revealedClientSasNonce.size);
+        r.client_sas_nonce.size = NONCE_BYTES;
+        memcpy(r.client_sas_nonce.bytes, n.revealedClientSasNonce.data, NONCE_BYTES);
+        feedFrame(d, f);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, d.transport.sent, n.name);
+        d.transport.sent = 0;
+        Frame err;
+        TEST_ASSERT_TRUE(decodeFrame(d.transport.last, d.transport.lastLen, err, why));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_error_tag, err.which_body, n.name);
+        TEST_ASSERT_EQUAL_UINT32(12, err.request_id);
+        TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_ErrorCode_ERROR_COMMITMENT_MISMATCH, err.body.error.code, n.name);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(n.stage, rejectStageName(d.engine.lastRejectStage()), n.name);
+
+        TEST_ASSERT_EQUAL_MESSAGE(Enrollment::State::IDLE, d.engine.enrollment().state(), n.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, d.store.failureCount(), n.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.store.slotsUsed(), n.name);
+        feedGetAuthorizationStatus(d, 13);
+        Frame st;
+        TEST_ASSERT_TRUE(decodeFrame(d.transport.last, d.transport.lastLen, st, why));
+        TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED,
+                                  st.body.authorization_status.enrollment_state, n.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, st.body.authorization_status.enrollment_id, n.name);
+    }
+    TEST_ASSERT_EQUAL_UINT32(3, checked);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1153,6 +1332,8 @@ void setup()
     RUN_TEST(test_engine_rotation_fixture_accepted);
     RUN_TEST(test_engine_unknownKeyId_challenged_then_authFailed);
     RUN_TEST(test_engine_setStreamRate_not_streaming_response_byteExact);
+    RUN_TEST(test_engine_enrollment_flows_byteExact);
+    RUN_TEST(test_engine_commitment_mismatch_negatives_abort);
     exit(UNITY_END());
 }
 

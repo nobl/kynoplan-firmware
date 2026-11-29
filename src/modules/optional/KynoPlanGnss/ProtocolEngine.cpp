@@ -61,7 +61,8 @@ void fillCapabilities(Availability availability, kynoplan_gnss_v0_Capabilities &
 
 ProtocolEngine::ProtocolEngine(EnrollmentStore &store, Clock &clock, Entropy &entropy, PhoneTransport &transport,
                                DeviceStatus &status, SignalOutput &signals)
-    : store_(store), clock_(clock), entropy_(entropy), transport_(transport), status_(status), signals_(signals)
+    : store_(store), clock_(clock), entropy_(entropy), transport_(transport), status_(status), signals_(signals),
+      enrollment_(store, clock, entropy, signals)
 {
 }
 
@@ -110,6 +111,7 @@ void ProtocolEngine::newConnection(uint32_t connGen)
 {
     teardownSession();
     discardPending();
+    enrollment_.onLinkChange();
     helloFailures_ = 0;
     helloSpaced_ = false;
     connGen_ = connGen;
@@ -120,6 +122,7 @@ void ProtocolEngine::onLinkEvent(bool connectionClosed)
 {
     teardownSession();
     discardPending();
+    enrollment_.onLinkChange(); // Q11: the attempt is bound to the link it began on
     if (connectionClosed) {
         helloFailures_ = 0;
         helloSpaced_ = false;
@@ -154,13 +157,28 @@ void ProtocolEngine::expireTimers(uint32_t now)
     }
     if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_))
         teardownSession();
+    enrollment_.expire(now); // 6.2: a request after the arming or confirmation window finds it over
+}
+
+bool ProtocolEngine::onButton(bool pressed, uint32_t nowMs)
+{
+    Enrollment::ButtonResult r = enrollment_.onButton(pressed, nowMs, acceptsAuthRequests());
+    if (r.confirmed) {
+        // 6.2 step 5, the one push outside a session: to the attempt's own link (a link change has ended it otherwise).
+        startPlain(0, kynoplan_gnss_v0_Frame_authorization_status_tag);
+        fillAuthorizationStatus(tx_.body.authorization_status);
+        sendPlain();
+    }
+    return r.owned;
 }
 
 uint32_t ProtocolEngine::poll()
 {
     uint32_t now = clock_.nowMs();
     expireTimers(now);
-    uint32_t next = POLL_MAX_MS;
+    store_.tick(clock_.uptimeS());
+    uint32_t next = enrollment_.poll(now);
+    next = next < POLL_MAX_MS ? next : POLL_MAX_MS;
     if (pending_.active) {
         uint32_t r = remainingUntil(now, pending_.expiresAtMs);
         next = r < next ? r : next;
@@ -184,6 +202,11 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen)
         stage_ = why;
         // Q14: an undecodable frame has no trustworthy request_id; a decoded one with a bad length is echoed (3.6b).
         sendError(why == RejectStage::FIELD_LENGTH ? rx_.request_id : 0, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
+        // 3.6: a failed RevealEnrollment (and, Q7, CompleteEnrollment) ends the attempt.
+        if (why == RejectStage::FIELD_LENGTH && (rx_.which_body == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ||
+                                                 rx_.which_body == kynoplan_gnss_v0_Frame_complete_enrollment_tag))
+            enrollment_.onMalformedStep();
+        crypto::secureWipe(&rx_, sizeof(rx_));
         return;
     }
     if (rx_.which_body == kynoplan_gnss_v0_Frame_secure_tag)
@@ -231,7 +254,7 @@ void ProtocolEngine::handlePlain(uint32_t now)
     case kynoplan_gnss_v0_Frame_begin_enrollment_tag:
     case kynoplan_gnss_v0_Frame_reveal_enrollment_tag:
     case kynoplan_gnss_v0_Frame_complete_enrollment_tag:
-        handleEnrollmentStub();
+        handleEnrollment();
         return;
     default: // unknown oneof case or a device->client body (12)
         stage_ = RejectStage::UNSUPPORTED_BODY;
@@ -243,8 +266,7 @@ void ProtocolEngine::handlePlain(uint32_t now)
 void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v0_AuthorizationStatus &s)
 {
     s = kynoplan_gnss_v0_AuthorizationStatus_init_zero;
-    // Enrollment fields (state, enrollment_id, armed_for_replace_all) belong to the enrollment state machine (S4).
-    s.enrollment_state = kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_NONE;
+    enrollment_.fillStatus(s);
     s.slots_used = (uint32_t)store_.slotsUsed();
     s.slots_total = ENROLLMENT_SLOTS;
     if (store_.hasIdentity()) {
@@ -258,28 +280,38 @@ void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v0_AuthorizationStatu
         s.session_state = kynoplan_gnss_v0_SessionState_SESSION_STATE_HANDSHAKE;
 }
 
-void ProtocolEngine::handleEnrollmentStub()
+void ProtocolEngine::handleEnrollment()
 {
-    // Placeholder until the enrollment state machine (S4): nothing is ever armed, so every attempt is refused.
     const uint32_t rid = rx_.request_id;
     if (!acceptsAuthRequests()) {
         stage_ = RejectStage::AVAILABILITY;
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE);
         return;
     }
-    stage_ = RejectStage::ARMED_CHECK;
-    if (rx_.which_body == kynoplan_gnss_v0_Frame_begin_enrollment_tag) {
-        sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED);
-    } else if (rx_.which_body == kynoplan_gnss_v0_Frame_reveal_enrollment_tag) {
-        sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_EXPIRED);
-    } else {
+    kynoplan_gnss_v0_ErrorCode code;
+    switch (rx_.which_body) {
+    case kynoplan_gnss_v0_Frame_begin_enrollment_tag:
+        startPlain(rid, kynoplan_gnss_v0_Frame_enrollment_pending_tag);
+        code = enrollment_.begin(rx_.protocol_version, rx_.body.begin_enrollment, tx_.body.enrollment_pending, stage_);
+        break;
+    case kynoplan_gnss_v0_Frame_reveal_enrollment_tag:
+        code = enrollment_.reveal(rx_.body.reveal_enrollment, stage_);
+        if (code == kynoplan_gnss_v0_ErrorCode_ERROR_NONE) {
+            startPlain(rid, kynoplan_gnss_v0_Frame_authorization_status_tag);
+            fillAuthorizationStatus(tx_.body.authorization_status);
+        }
+        break;
+    default: // CompleteEnrollment: always an EnrollmentResult (3.6)
         startPlain(rid, kynoplan_gnss_v0_Frame_enrollment_result_tag);
-        tx_.body.enrollment_result.ok = false;
-        tx_.body.enrollment_result.error = kynoplan_gnss_v0_ErrorCode_ERROR_ENROLLMENT_EXPIRED;
-        tx_.body.enrollment_result.slots_used = (uint32_t)store_.slotsUsed();
-        tx_.body.enrollment_result.slots_total = ENROLLMENT_SLOTS;
-        sendPlain();
+        enrollment_.complete(rx_.body.complete_enrollment, tx_.body.enrollment_result, stage_);
+        code = kynoplan_gnss_v0_ErrorCode_ERROR_NONE;
+        break;
     }
+    if (code == kynoplan_gnss_v0_ErrorCode_ERROR_NONE)
+        sendPlain();
+    else
+        sendError(rid, code);
+    crypto::secureWipe(&tx_, sizeof(tx_));
 }
 
 void ProtocolEngine::handleHello(uint32_t now)

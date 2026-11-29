@@ -727,7 +727,7 @@ static void test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gn
     connect(cl);
 }
 
-// Without enrollment (S4) nothing is armed: begin_not_armed.
+// No HOLD, so nothing is armed: begin_not_armed (the enrollment itself is test_kynoplan_enrollment).
 static void test_beginEnrollment_not_armed(void)
 {
     Frame f = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 11);

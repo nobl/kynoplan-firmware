@@ -32,6 +32,9 @@ enum class RejectStage : uint8_t {
     AVAILABILITY,     // 4.2 (design 2.1 gating)
     HANDSHAKE_STATE,  // 7.1: no pending handshake, other session_id or expired
     UNSUPPORTED_BODY, // 12
+    ENROLLMENT_STATE, // 6.2: no attempt, another enrollment_id or a step out of order
+    SLOTS_FULL,       // 6.2
+    KEY_COLLISION,    // 6.2 step 3, 6.5
     COUNT,
 };
 
