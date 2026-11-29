@@ -33,7 +33,16 @@
 //    the consecutive-failure counter rises by exactly one (zero for session_check), the last accepted and next send
 //    counters do not move, the session survives and its keys still open a valid frame. ciphertext_177 already fails
 //    the Frame decode, before the channel sees it. The sender_padding vector (a 160-byte SecureMessage) cannot be
-//    padded.
+//    padded;
+//  - SPEC 7/8.5 through ProtocolEngine (ProtocolEngine.cpp, Handshake.cpp), with an Entropy that plays back the fixture's
+//    session_id, device_nonce and device ephemeral key: for both handshake.json vectors the engine answers the fixture
+//    ClientHello with exactly the fixture DeviceChallenge (the device signature is RFC 6979, so byte-exact via
+//    micro-ecc), accepts the fixture ClientAuth, and seals SessionEstablished under the fixture keys - for
+//    handshake_v0_1 byte-equal to envelopes.json[0]; the ephemeral private key is gone afterwards. The
+//    handshake_version_range vector puts device_version_max = 3 into C, which the engine only does through its
+//    PIO_UNIT_TESTING seam (the accepted range stays [1, 1]). The rotation envelope is accepted (Ack, counter 2, slot
+//    rotated to the fixture key_id), negative unknown_key_id gets the fixture DeviceChallenge and then AUTH_FAILED at
+//    stage unknown_key, and set_stream_rate_not_streaming gets the fixture response frame byte for byte.
 //
 // Regressions guarded: a non-canonical encoder (unpacked repeated fields, emitted defaults, dropped empty oneof
 // members, optional zeros omitted); a decoder that rejects valid input or accepts a truncated varint; the 233 limit
@@ -43,7 +52,9 @@
 // names; a transcript field missing, swapped, little-endian or hashed where the contract wants raw bytes (or the
 // reverse); a label without its 0x00 byte; the comparison code taken from the wrong hash bytes; the AAD built from the
 // received Frame.protocol_version instead of the negotiated one; a receive order that checks the session or counter
-// after decrypting; a rejected envelope that advances the replay window or ends the session early.
+// after decrypting; a rejected envelope that advances the replay window or ends the session early; the engine
+// drawing its randomness in another order or endianness than the fixtures, building C or the device message from the
+// wrong values, deriving keys the client does not, or sealing SessionEstablished with another counter or request_id.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: neither the codec nor the nanopb descriptors must be linked into an unflagged build. That pins the
@@ -54,6 +65,7 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/FrameCodec.h"
 #include "modules/optional/KynoPlanGnss/ProtocolConstants.h"
+#include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
 #include "modules/optional/KynoPlanGnss/SecureChannel.h"
 #include "modules/optional/KynoPlanGnss/Transcripts.h"
 #include <cstdio>
@@ -804,6 +816,310 @@ static void test_senderPadding_negative_refused(void)
     TEST_ASSERT_EQUAL_UINT32(1, checked);
 }
 
+// ---- S3: the handshake and session dispatcher replayed against the fixtures (ProtocolEngine.cpp, Handshake.cpp)
+
+namespace
+{
+class MemStorage : public EnrollmentStorage
+{
+  public:
+    uint8_t data[1024];
+    size_t len = 0;
+    bool exists = false;
+    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
+    {
+        n = 0;
+        if (!exists)
+            return ReadStatus::MISSING;
+        n = len < cap ? len : cap;
+        memcpy(buf, data, n);
+        return ReadStatus::OK;
+    }
+    bool write(const uint8_t *buf, size_t n) override
+    {
+        if (n > sizeof(data))
+            return false;
+        memcpy(data, buf, n);
+        len = n;
+        exists = true;
+        return true;
+    }
+    bool remove() override
+    {
+        exists = false;
+        len = 0;
+        return true;
+    }
+};
+
+struct FixedClock : Clock {
+    uint32_t nowMs() override { return 1000; }
+    uint32_t monotonicMs() override { return 1000; }
+    uint32_t uptimeS() override { return 1; }
+    uint32_t unixTimeS() override { return 0; }
+};
+
+// Plays back one handshake's device-side randomness in the engine's documented draw order.
+struct ScriptedEntropy : Entropy {
+    uint32_t sessionId = 0;
+    const uint8_t *deviceNonce = nullptr;
+    const KpTestKey *ephemeral = nullptr;
+    int draws = 0;
+    bool random(uint8_t *out, size_t n) override
+    {
+        draws++;
+        if (n == 4) {
+            out[0] = sessionId >> 24;
+            out[1] = sessionId >> 16;
+            out[2] = sessionId >> 8;
+            out[3] = sessionId;
+            return true;
+        }
+        TEST_ASSERT_EQUAL_UINT32(NONCE_BYTES, n);
+        memcpy(out, deviceNonce, n);
+        return true;
+    }
+    bool ephemeralKeyPair(uint8_t priv[32], uint8_t pub[65]) override
+    {
+        memcpy(priv, ephemeral->privateScalar.data, 32);
+        memcpy(pub, ephemeral->publicKey.data, 65);
+        return true;
+    }
+};
+
+struct RecordingTransport : PhoneTransport {
+    uint8_t last[MAX_FRAME_BYTES];
+    size_t lastLen = 0;
+    int sent = 0;
+    bool linkUp() override { return true; }
+    bool queueEmpty() override { return true; }
+    bool sendFrame(const uint8_t *frame, size_t len) override
+    {
+        memcpy(last, frame, len);
+        lastLen = len;
+        sent++;
+        return true;
+    }
+    uint32_t nodeNum() override { return 1; }
+};
+
+struct AvailableStatus : DeviceStatus {
+    Availability availability() override { return kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE; }
+};
+
+struct NoSignals : SignalOutput {
+    void setLed(bool) override {}
+    void haptic(HapticCue) override {}
+};
+
+// A device holding the fixture identity with client_static enrolled.
+struct Device {
+    MemStorage storage;
+    EnrollmentStore store{storage};
+    FixedClock clock;
+    ScriptedEntropy entropy;
+    RecordingTransport transport;
+    AvailableStatus status;
+    NoSignals signals;
+    ProtocolEngine engine{store, clock, entropy, transport, status, signals};
+
+    Device()
+    {
+        const KpTestKey &id = testKey("device_identity");
+        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
+        TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
+        EnrollmentSlot slot = {};
+        memcpy(slot.clientPublicKey, pubOf("client_static"), PUBLIC_KEY_BYTES);
+        shortKeyId(slot.clientPublicKey, slot.keyId);
+        TEST_ASSERT_EQUAL(EnrollResult::OK, store.addSlot(slot, false));
+        TEST_ASSERT_TRUE(engine.begin());
+    }
+    void feed(KpBytes b) { engine.onFrame(b.data, b.size, 1); }
+    void script(const KpHandshake &v)
+    {
+        entropy.sessionId = v.sessionId;
+        entropy.deviceNonce = v.deviceNonce.data;
+        entropy.ephemeral = &testKey(v.deviceEphemeralKey);
+    }
+};
+
+bool containsKey(const ProtocolEngine &e, KpBytes key)
+{
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(&e);
+    for (size_t i = 0; i + key.size <= sizeof(e); i++)
+        if (memcmp(p + i, key.data, key.size) == 0)
+            return true;
+    return false;
+}
+
+const KpFrameVector &handshakeFrame(uint32_t vector, const char *name)
+{
+    for (const auto &f : HANDSHAKE_FRAMES)
+        if (f.vector == vector && strcmp(f.name, name) == 0)
+            return f;
+    TEST_FAIL_MESSAGE(name);
+    return HANDSHAKE_FRAMES[0];
+}
+
+void expectSent(Device &d, KpBytes want, const char *what)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, d.transport.sent, what);
+    expectBytes(d.transport.last, d.transport.lastLen, want, what);
+    d.transport.sent = 0;
+}
+
+// Runs the fixture handshake through the engine; DeviceChallenge must be the fixture frame byte for byte.
+void runHandshake(Device &d, uint32_t index)
+{
+    const KpHandshake &v = HANDSHAKES[index];
+    d.script(v);
+    d.engine.setDeviceVersionMaxForTest(v.deviceVersionMax);
+    d.feed(handshakeFrame(index, "client_hello").frame);
+    expectSent(d, handshakeFrame(index, "device_challenge").frame, v.name);
+    d.feed(handshakeFrame(index, "client_auth").frame);
+    TEST_ASSERT_TRUE_MESSAGE(d.engine.sessionLive(), v.name);
+}
+
+SecureMessage openSent(Device &d, const uint8_t *kC2d, const uint8_t *kD2c, uint32_t sessionId, uint64_t counter)
+{
+    TEST_ASSERT_EQUAL_INT(1, d.transport.sent);
+    d.transport.sent = 0;
+    Frame f;
+    RejectStage why;
+    TEST_ASSERT_TRUE(decodeFrame(d.transport.last, d.transport.lastLen, f, why));
+    TEST_ASSERT_EQUAL_UINT64(counter, f.body.secure.counter);
+    SecureChannel client;
+    TEST_ASSERT_TRUE(client.begin(sessionId, PROTOCOL_VERSION, kC2d, kD2c, SecureChannel::Role::CLIENT));
+    SecureMessage m;
+    TEST_ASSERT_TRUE_MESSAGE(client.open(f, m, why), rejectStageName(why));
+    return m;
+}
+} // namespace
+
+// SPEC 7.2/7.3/8.5 handshake_v0_1: DeviceChallenge (RFC 6979 signature via micro-ecc) and SessionEstablished
+// (envelopes.json[0], d2c counter 1, request_id 22) byte-exact from the engine; the key schedule gives the fixture keys.
+static void test_engine_handshake_v0_1_challenge_and_sessionEstablished_byteExact(void)
+{
+    const KpHandshake &v = handshake("handshake_v0_1");
+    uint8_t keyId[KEY_ID_BYTES];
+    shortKeyId(pubOf("client_static"), keyId);
+    expectBytes(keyId, sizeof(keyId), v.keyId, "key_id = H256(client_public_key)[0..8]");
+    uint8_t kC2d[16], kD2c[16];
+    TEST_ASSERT_TRUE(deriveSessionKeys(v.Z.data, v.clientNonce.data, v.deviceNonce.data, v.TH.data, kC2d, kD2c));
+    expectBytes(kC2d, sizeof(kC2d), v.kC2d, "k_c2d");
+    expectBytes(kD2c, sizeof(kD2c), v.kD2c, "k_d2c");
+
+    Device d;
+    runHandshake(d, 0);
+    const KpEnvelope &established = envelope("session_established_d2c_1");
+    expectSent(d, established.frame, established.name);
+    TEST_ASSERT_FALSE(containsKey(d.engine, testKey(v.deviceEphemeralKey).privateScalar));
+}
+
+// handshake_version_range (client max 2, device max 3 in C, selected 1): challenge byte-exact, session keys = fixture.
+static void test_engine_handshake_version_range_challenge_byteExact_and_keys(void)
+{
+    const KpHandshake &v = handshake("handshake_version_range");
+    Device d;
+    runHandshake(d, 1);
+    SecureMessage m = openSent(d, v.kC2d.data, v.kD2c.data, v.sessionId, 1);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_session_established_tag, m.which_body);
+    TEST_ASSERT_EQUAL_UINT32(v.clientAuthRequestId, m.request_id);
+}
+
+// rotate_in_handshake_v0_1: the envelope rotate_client_key_c2d_2 is accepted (Ack, d2c counter 2) and the slot now
+// holds client_new under its fixture key_id.
+static void test_engine_rotation_fixture_accepted(void)
+{
+    const KpRotation &r = ROTATIONS[0];
+    Device d;
+    runHandshake(d, 0);
+    d.transport.sent = 0;
+    d.feed(envelope("rotate_client_key_c2d_2").frame);
+    SecureMessage m = openSent(d, ENVELOPE_SESSION.kC2d.data, ENVELOPE_SESSION.kD2c.data, ENVELOPE_SESSION.sessionId, 2);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag, m.which_body);
+    TEST_ASSERT_EQUAL_UINT32(9, m.request_id);
+    const EnrollmentSlot *slot = d.store.find(r.newKeyId.data);
+    TEST_ASSERT_NOT_NULL(slot);
+    TEST_ASSERT_EQUAL_MEMORY(pubOf(r.newClientKey), slot->clientPublicKey, PUBLIC_KEY_BYTES);
+    TEST_ASSERT_NULL(d.store.find(handshake(r.session).keyId.data));
+}
+
+// negative.json unknown_key_id: the Hello with an unenrolled key_id gets the fixture's DeviceChallenge (same C,
+// device signature byte-exact), and the attacker's ClientAuth gets AUTH_FAILED at stage unknown_key.
+static void test_engine_unknownKeyId_challenged_then_authFailed(void)
+{
+    const KpNegative &n = *negative("unknown_key_id");
+    TEST_ASSERT_EQUAL_UINT32(HELLO_TRANSCRIPT_BYTES, n.H.size);
+    TEST_ASSERT_EQUAL_UINT32(CHALLENGE_TRANSCRIPT_BYTES, n.C.size);
+    Device d;
+    const uint8_t *c = n.C.data;
+    d.entropy.sessionId = (uint32_t)c[0] << 24 | (uint32_t)c[1] << 16 | (uint32_t)c[2] << 8 | c[3];
+    d.entropy.deviceNonce = c + 4 + PUBLIC_KEY_BYTES;
+    for (const auto &k : TEST_KEYS)
+        if (memcmp(k.publicKey.data, c + 4, PUBLIC_KEY_BYTES) == 0)
+            d.entropy.ephemeral = &k;
+    TEST_ASSERT_NOT_NULL(d.entropy.ephemeral);
+
+    Frame hello = kynoplan_gnss_v0_Frame_init_zero;
+    hello.protocol_version = PROTOCOL_VERSION;
+    hello.request_id = 21;
+    hello.which_body = kynoplan_gnss_v0_Frame_client_hello_tag;
+    auto &h = hello.body.client_hello;
+    h.key_id.size = KEY_ID_BYTES;
+    memcpy(h.key_id.bytes, n.H.data, KEY_ID_BYTES);
+    expectBytes(h.key_id.bytes, KEY_ID_BYTES, n.keyId, "key_id in H");
+    h.client_ephemeral_key.size = PUBLIC_KEY_BYTES;
+    memcpy(h.client_ephemeral_key.bytes, n.H.data + KEY_ID_BYTES, PUBLIC_KEY_BYTES);
+    h.client_nonce.size = NONCE_BYTES;
+    memcpy(h.client_nonce.bytes, n.H.data + KEY_ID_BYTES + PUBLIC_KEY_BYTES, NONCE_BYTES);
+    const uint8_t *vmax = n.H.data + HELLO_TRANSCRIPT_BYTES - 4;
+    h.client_version_max = (uint32_t)vmax[0] << 24 | (uint32_t)vmax[1] << 16 | (uint32_t)vmax[2] << 8 | vmax[3];
+    uint8_t buf[MAX_FRAME_BYTES];
+    size_t len = 0;
+    TEST_ASSERT_TRUE(encodeFrame(hello, buf, sizeof(buf), len));
+    d.engine.onFrame(buf, len, 1);
+
+    TEST_ASSERT_EQUAL_INT(1, d.transport.sent);
+    d.transport.sent = 0;
+    Frame dc;
+    RejectStage why;
+    TEST_ASSERT_TRUE(decodeFrame(d.transport.last, d.transport.lastLen, dc, why));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body);
+    expectBytes(dc.body.device_challenge.device_signature.bytes, dc.body.device_challenge.device_signature.size,
+                n.deviceSignature, "device_signature over the fixture H and C");
+
+    Frame auth = kynoplan_gnss_v0_Frame_init_zero;
+    auth.protocol_version = PROTOCOL_VERSION;
+    auth.request_id = 22;
+    auth.which_body = kynoplan_gnss_v0_Frame_client_auth_tag;
+    auth.body.client_auth.session_id = d.entropy.sessionId;
+    auth.body.client_auth.client_signature.size = SIGNATURE_BYTES;
+    memcpy(auth.body.client_auth.client_signature.bytes, n.clientSignature.data, SIGNATURE_BYTES);
+    TEST_ASSERT_TRUE(encodeFrame(auth, buf, sizeof(buf), len));
+    d.engine.onFrame(buf, len, 1);
+    TEST_ASSERT_EQUAL_INT(1, d.transport.sent);
+    Frame err;
+    TEST_ASSERT_TRUE(decodeFrame(d.transport.last, d.transport.lastLen, err, why));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, err.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, err.body.error.code);
+    TEST_ASSERT_EQUAL_STRING(n.stage, rejectStageName(d.engine.lastRejectStage()));
+    TEST_ASSERT_FALSE(d.engine.sessionLive());
+}
+
+// negative.json set_stream_rate_not_streaming: the encrypted UNSUPPORTED_MESSAGE response (d2c counter 2) byte-exact.
+static void test_engine_setStreamRate_not_streaming_response_byteExact(void)
+{
+    const KpNegative &n = *negative("set_stream_rate_not_streaming");
+    Device d;
+    runHandshake(d, 0);
+    d.transport.sent = 0;
+    d.feed(n.inputFrame);
+    expectSent(d, n.responseFrame, n.name);
+    TEST_ASSERT_EQUAL_STRING(n.stage, rejectStageName(d.engine.lastRejectStage()));
+    TEST_ASSERT_TRUE(d.engine.sessionLive());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -832,6 +1148,11 @@ void setup()
     RUN_TEST(test_envelopes_open_byteExact);
     RUN_TEST(test_secureReceive_negatives_hit_stage_and_count_exactly);
     RUN_TEST(test_senderPadding_negative_refused);
+    RUN_TEST(test_engine_handshake_v0_1_challenge_and_sessionEstablished_byteExact);
+    RUN_TEST(test_engine_handshake_version_range_challenge_byteExact_and_keys);
+    RUN_TEST(test_engine_rotation_fixture_accepted);
+    RUN_TEST(test_engine_unknownKeyId_challenged_then_authFailed);
+    RUN_TEST(test_engine_setStreamRate_not_streaming_response_byteExact);
     exit(UNITY_END());
 }
 

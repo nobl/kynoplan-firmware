@@ -1,0 +1,52 @@
+#pragma once
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+
+#include "generated/kynoplan_gnss.pb.h"
+#include <stddef.h>
+#include <stdint.h>
+
+// What ProtocolEngine needs from the device; the module glue implements these, tests fake them.
+namespace kynoplan
+{
+
+typedef kynoplan_gnss_v0_Availability Availability;
+
+struct Clock {
+    virtual ~Clock() {}
+    virtual uint32_t nowMs() = 0;       // Time::getMillis(); deadlines are compared with Throttle::deadlinePassedAt()
+    virtual uint32_t monotonicMs() = 0; // (uint32_t)Time::getMillisMonotonic()
+    virtual uint32_t uptimeS() = 0;     // EnrollmentStore lockout clock
+    virtual uint32_t unixTimeS() = 0;   // 0 if unknown
+};
+
+struct Entropy {
+    virtual ~Entropy() {}
+    virtual bool random(uint8_t *out, size_t n) = 0;                      // crypto::randomBytes
+    virtual bool ephemeralKeyPair(uint8_t priv[32], uint8_t pub[65]) = 0; // crypto::p256GenerateKeyPair
+};
+
+struct PhoneTransport {
+    virtual ~PhoneTransport() {}
+    virtual bool linkUp() = 0;                                    // BLE PhoneAPI connected and link generation unchanged
+    virtual bool queueEmpty() = 0;                                // service->isToPhoneQueueEmpty()
+    virtual bool sendFrame(const uint8_t *frame, size_t len) = 0; // phone-only path
+    virtual uint32_t nodeNum() = 0;
+};
+
+struct DeviceStatus {
+    virtual ~DeviceStatus() {}
+    virtual Availability availability() = 0; // glue checks; engine health (begin()) overrides with UNSPECIFIED
+};
+
+enum class HapticCue : uint8_t { TICK, SHORT, LONG };
+
+struct SignalOutput {
+    virtual ~SignalOutput() {}
+    virtual void setLed(bool on) = 0;
+    virtual void haptic(HapticCue cue) = 0;
+};
+
+} // namespace kynoplan
+
+#endif // KYNOPLAN_GNSS_STREAM

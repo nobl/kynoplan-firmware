@@ -22,11 +22,16 @@ enum class RejectStage : uint8_t {
     DECRYPT,
     PADDING,
     DIRECTION,
-    VALIDATE_POINT, // 7.5
-    COMMITMENT,     // 6.3
-    UNKNOWN_KEY,    // 7.1
-    ARMED_CHECK,    // 6.2
-    STREAM_STATE,   // 9.1
+    VALIDATE_POINT,   // 7.5
+    COMMITMENT,       // 6.3
+    UNKNOWN_KEY,      // 7.1
+    ARMED_CHECK,      // 6.2
+    STREAM_STATE,     // 9.1
+    VERIFY_SIGNATURE, // 7.2, 6.5
+    RATE_LIMIT,       // 7.4
+    AVAILABILITY,     // 4.2 (design 2.1 gating)
+    HANDSHAKE_STATE,  // 7.1: no pending handshake, other session_id or expired
+    UNSUPPORTED_BODY, // 12
     COUNT,
 };
 

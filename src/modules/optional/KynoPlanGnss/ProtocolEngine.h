@@ -1,0 +1,156 @@
+#pragma once
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+
+#include "EnrollmentStore.h"
+#include "FrameCodec.h"
+#include "Handshake.h"
+#include "Platform.h"
+#include "ProtocolConstants.h"
+#include "SecureChannel.h"
+#include "Transcripts.h"
+#include <stddef.h>
+#include <stdint.h>
+
+namespace kynoplan
+{
+
+// 4.3 X1 Capabilities for the given availability.
+void fillCapabilities(Availability availability, kynoplan_gnss_v0_Capabilities &out);
+
+// Top-level dispatcher (SPEC 3.6-3.8, 4, 5, 7, 8, 12): pre-session requests, the handshake with its per-connection
+// throttles, one live session with keep-alive, List/Revoke/Rotate/EndSession and the 8.7 retransmit cache. Main loop only.
+// Entropy draw order per ClientHello: random(4) session_id (big-endian; redrawn while 0 or the live id), random(16)
+// device_nonce, ephemeralKeyPair().
+class ProtocolEngine
+{
+  public:
+    ProtocolEngine(EnrollmentStore &store, Clock &clock, Entropy &entropy, PhoneTransport &transport, DeviceStatus &status,
+                   SignalOutput &signals);
+    ~ProtocolEngine();
+    ProtocolEngine(const ProtocolEngine &) = delete;
+    ProtocolEngine &operator=(const ProtocolEngine &) = delete;
+
+    // selfTest, store load, identity (generated through Entropy when MISSING, then checked). False = unhealthy: the
+    // engine fails closed (availability UNSPECIFIED, handshake and enrollment refused).
+    bool begin();
+    // One received frame of the BLE connection connGen; a new connGen is a new connection (throttles reset).
+    void onFrame(const uint8_t *data, size_t len, uint32_t connGen);
+    // Config restart (false) or disconnect (true): ends the session and the pending handshake; a close also resets
+    // the per-connection Hello throttles.
+    void onLinkEvent(bool connectionClosed);
+    // Timers; returns ms until the next deadline (at most 1000).
+    uint32_t poll();
+    bool wantsReceiverAwake() const { return false; } // design 2.4: set by the stream (S5)
+
+    Availability availability();
+    bool sessionLive() const { return live_; }
+    bool handshakePending() const { return pending_.active; }
+
+#if defined(PIO_UNIT_TESTING)
+    RejectStage lastRejectStage() const { return stage_; }
+    uint32_t clientVerifiesForTest() const { return clientVerifies_; }
+    const uint8_t *lastVerifyKeyForTest() const { return lastVerifyKey_; }
+    SecureChannel &channelForTest() { return channel_; }
+    // Only the u32be(device_version_max) of transcript C (handshake.json handshake_version_range uses 3); the
+    // accepted version range stays [1, 1].
+    void setDeviceVersionMaxForTest(uint32_t v) { deviceVersionMax_ = v; }
+#endif
+
+  private:
+    struct Pending {
+        bool active;
+        uint32_t sessionId;
+        uint32_t expiresAtMs;
+        uint32_t selectedVersion;
+        uint8_t keyId[KEY_ID_BYTES];
+        uint8_t clientNonce[NONCE_BYTES];
+        uint8_t deviceNonce[NONCE_BYTES];
+        uint8_t clientEphemeral[PUBLIC_KEY_BYTES];
+        uint8_t ephemeralPriv[crypto::P256_SCALAR_LEN];
+        uint8_t h[HELLO_TRANSCRIPT_BYTES];
+        uint8_t c[CHALLENGE_TRANSCRIPT_BYTES];
+        uint8_t deviceSig[SIGNATURE_BYTES];
+    };
+    struct CacheEntry {
+        bool used;
+        uint32_t requestId;
+        pb_size_t requestTag;
+        kynoplan_gnss_v0_ErrorCode code; // ERROR_NONE = the response was Ack
+    };
+
+    bool acceptsAuthRequests();
+    void newConnection(uint32_t connGen);
+    void expireTimers(uint32_t now);
+    void discardPending();
+    void teardownSession();
+    void countHandshakeFailure(uint32_t requestId, RejectStage stage);
+
+    void handlePlain(uint32_t now);
+    void handleHello(uint32_t now);
+    void handleAuth(uint32_t now);
+    void handleEnrollmentStub();
+    void handleSecure(uint32_t now);
+    void handleSessionRequest();
+    kynoplan_gnss_v0_ErrorCode revoke(bool &endsSession);
+    kynoplan_gnss_v0_ErrorCode rotate();
+    void answerStreamStub();
+    void fillAuthorizationStatus(kynoplan_gnss_v0_AuthorizationStatus &out);
+
+    void startPlain(uint32_t requestId, pb_size_t tag);
+    void sendPlain();
+    void sendError(uint32_t requestId, kynoplan_gnss_v0_ErrorCode code, uint32_t retryAfterMs = 0);
+    void startSecure(pb_size_t tag);
+    bool sendSecure();
+    void sendSecureResult(kynoplan_gnss_v0_ErrorCode code);
+    const CacheEntry *findCached(uint32_t requestId, pb_size_t tag) const;
+    void remember(uint32_t requestId, pb_size_t tag, kynoplan_gnss_v0_ErrorCode code);
+    bool verifyClient(const uint8_t pub[PUBLIC_KEY_BYTES], const void *msg, size_t len, const uint8_t sig[SIGNATURE_BYTES]);
+
+    EnrollmentStore &store_;
+    Clock &clock_;
+    Entropy &entropy_;
+    PhoneTransport &transport_;
+    DeviceStatus &status_;
+    SignalOutput &signals_;
+
+    bool healthy_ = false;
+    uint32_t deviceVersionMax_ = PROTOCOL_VERSION_MAX;
+
+    // Per-connection Hello throttles (7.4)
+    bool haveConnGen_ = false;
+    uint32_t connGen_ = 0;
+    uint32_t helloFailures_ = 0;
+    bool helloSpaced_ = false; // a Hello was answered and helloAllowedAtMs_ applies
+    uint32_t helloAllowedAtMs_ = 0;
+
+    Pending pending_ = {};
+
+    // Live session
+    SecureChannel channel_;
+    bool live_ = false;
+    uint32_t sessionExpiresAtMs_ = 0;
+    uint8_t callerKeyId_[KEY_ID_BYTES] = {};
+    uint8_t callerPub_[PUBLIC_KEY_BYTES] = {};
+    uint8_t th_[crypto::SHA256_LEN] = {};
+    CacheEntry cache_[RETRANSMIT_CACHE_ENTRIES] = {};
+    size_t cacheNext_ = 0;
+
+    // Member scratch: no per-frame stack or heap for nanopb structs.
+    kynoplan_gnss_v0_Frame rx_ = kynoplan_gnss_v0_Frame_init_zero;
+    kynoplan_gnss_v0_Frame tx_ = kynoplan_gnss_v0_Frame_init_zero;
+    kynoplan_gnss_v0_SecureMessage in_ = kynoplan_gnss_v0_SecureMessage_init_zero;
+    kynoplan_gnss_v0_SecureMessage out_ = kynoplan_gnss_v0_SecureMessage_init_zero;
+    uint8_t buf_[MAX_FRAME_BYTES] = {};
+    uint8_t signed_[AUTH_CLIENT_MESSAGE_BYTES] = {};
+
+    RejectStage stage_ = RejectStage::NONE;
+#if defined(PIO_UNIT_TESTING)
+    uint32_t clientVerifies_ = 0;
+    uint8_t lastVerifyKey_[PUBLIC_KEY_BYTES] = {};
+#endif
+};
+
+} // namespace kynoplan
+
+#endif // KYNOPLAN_GNSS_STREAM
