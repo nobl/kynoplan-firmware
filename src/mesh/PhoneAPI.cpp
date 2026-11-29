@@ -42,6 +42,9 @@
 #endif
 #include "Throttle.h"
 #include "gps/RTC.h"
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
+#endif
 
 #if HAS_SCREEN_MIRROR
 // Per-connection mirror state, keyed by PhoneAPI* for the auth slots' nRF52 reason. close() can clear a slot from
@@ -338,6 +341,10 @@ PhoneAPI::~PhoneAPI()
 
 void PhoneAPI::handleStartConfig()
 {
+#if defined(KYNOPLAN_GNSS_STREAM)
+    if (api_type == TYPE_BLE)
+        kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONFIG_START); // a config restart ends the KynoPlan session
+#endif
     // Must be before setting state (because state is how we know !connected)
     if (!isConnected()) {
         onConnectionChanged(true);
@@ -432,6 +439,10 @@ void PhoneAPI::handleStartConfig()
 void PhoneAPI::close()
 {
     LOG_DEBUG("PhoneAPI::close()");
+#if defined(KYNOPLAN_GNSS_STREAM)
+    if (api_type == TYPE_BLE)
+        kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CLOSED); // also without want_config, so outside the state check
+#endif
     if (service->api_state == service->STATE_BLE && api_type == TYPE_BLE)
         service->api_state = service->STATE_DISCONNECTED;
     else if (service->api_state == service->STATE_WIFI && api_type == TYPE_WIFI)

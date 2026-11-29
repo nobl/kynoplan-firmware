@@ -26,4 +26,17 @@ bool kynoplanGnssWantsReceiverAwake();
 // Main-loop context only. Implemented in GPS.cpp; does nothing while the receiver is already searching.
 void kynoplanGnssKick();
 
+// PhoneAPI.cpp, TYPE_BLE only: a want_config restart or a close ends the session (SPEC 3.10, 5).
+enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED };
+using KynoplanLinkFn = void (*)(KynoplanBleLinkEvent ev);
+// Register the link sink once, before BLE runs; nullptr detaches.
+void kynoplanGnssSetLinkTap(KynoplanLinkFn fn);
+// Any task (BLE callbacks, main loop): the sink only bumps atomics and wakes the module.
+void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev);
+
+// ButtonThread.cpp, user button, main loop: every sample; true = the module owns the button (no other action).
+using KynoplanButtonFn = bool (*)(bool pressed, uint32_t nowMs);
+void kynoplanGnssSetButtonTap(KynoplanButtonFn fn);
+bool kynoplanGnssOnButton(bool pressed, uint32_t nowMs);
+
 #endif

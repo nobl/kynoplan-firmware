@@ -17,6 +17,11 @@
 //                      and on an upgraded copy. Re-encoding the decoded copy instead drops any field
 //                      this build does not know and changes the frame on the air, so the frames here
 //                      carry one: a relay that re-encodes fails on size and bytes.
+//   KynoPlan Q1        with KYNOPLAN_GNSS_STREAM only ([env:coverage-kynoplan]): the CORE_PORTNUMS_ONLY port filter in
+//                      Router::dispatchReceived() lets the BLE client's own port-300 request (RX_SRC_USER) reach modules,
+//                      so the KynoPlan module can answer REBROADCAST_MODE, and nothing else: the client's port 301 and
+//                      both ports off the air are filtered as before. Exempting every client port, or dropping the
+//                      exemption, fails it.
 //
 // The harness builds real PKI frames, so the suite runs only where PKI is compiled in.
 
@@ -393,9 +398,72 @@ void test_upgraded_copy_is_relayed_with_its_received_ciphertext(void)
     assertRelayedAsReceived(upgraded, pipelineRadio->lastSent());
 }
 
+#if defined(KYNOPLAN_GNSS_STREAM)
+/// Records which of ports 300 and 301 reach module dispatch, and from where.
+class KynoPlanPortProbe : public MeshModule
+{
+  public:
+    KynoPlanPortProbe() : MeshModule("kynoplanProbe") {}
+    bool wantPacket(const meshtastic_MeshPacket *p) override
+    {
+        return p->decoded.portnum == (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM ||
+               p->decoded.portnum == (meshtastic_PortNum)(KYNOPLAN_GNSS_PORTNUM + 1);
+    }
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override
+    {
+        seen.push_back({(uint32_t)mp.decoded.portnum, currentRequestSource});
+        return ProcessMessage::CONTINUE;
+    }
+    struct Seen {
+        uint32_t port;
+        RxSource src;
+    };
+    std::vector<Seen> seen;
+};
+static KynoPlanPortProbe *kynoplanProbe = nullptr;
+
+// Design Q1: CORE_PORTNUMS_ONLY keeps ignoring non-core ports, except a client's own KynoPlan request (port 300 from
+// RX_SRC_USER), which must reach the module so it can answer REBROADCAST_MODE. The adjacent port from the same client,
+// and both ports off the air, are handled exactly as before: under CORE_PORTNUMS_ONLY only the client's port 300 gets
+// through, under ALL every packet but the mesh port 300 (the local-only guard) does.
+void test_core_portnums_only_exempts_only_client_port300(void)
+{
+    const uint32_t ports[] = {KYNOPLAN_GNSS_PORTNUM, KYNOPLAN_GNSS_PORTNUM + 1};
+    PacketId id = 0xADB00001;
+    for (auto mode : {meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY,
+                      meshtastic_Config_DeviceConfig_RebroadcastMode_ALL}) {
+        const bool core = mode == meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
+        config.device.rebroadcast_mode = mode;
+        kynoplanProbe->seen.clear();
+        for (uint32_t port : ports) {
+            meshtastic_MeshPacket client = makeDecoded(0x00001234, LOCAL_NODE, (meshtastic_PortNum)port, SMALL_PAYLOAD);
+            client.id = 0;
+            pipelineService->handleToRadio(client, KynoplanToRadioTransport::BLE);
+            meshtastic_MeshPacket heard = makeDecoded(REMOTE_NODE, LOCAL_NODE, (meshtastic_PortNum)port, SMALL_PAYLOAD);
+            heard.id = id++;
+            heard.hop_limit = heard.hop_start = 3;
+            heard.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+            runPipelineIngress(channelEncode(heard));
+        }
+        drainPhoneQueue();
+        const size_t expected = core ? 1 : 3;
+        TEST_ASSERT_EQUAL_MESSAGE(expected, kynoplanProbe->seen.size(), modeName(mode));
+        TEST_ASSERT_EQUAL_UINT32(KYNOPLAN_GNSS_PORTNUM, kynoplanProbe->seen[0].port);
+        TEST_ASSERT_EQUAL(RX_SRC_USER, kynoplanProbe->seen[0].src);
+        for (size_t i = 1; i < kynoplanProbe->seen.size(); i++)
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(KYNOPLAN_GNSS_PORTNUM + 1, kynoplanProbe->seen[i].port,
+                                             "mesh port 300 never reaches modules");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "nothing here is relayed: all of it is to us");
+    }
+}
+#endif
+
 void setup()
 {
     pipelineHarnessCreate();
+#if defined(KYNOPLAN_GNSS_STREAM)
+    kynoplanProbe = new KynoPlanPortProbe();
+#endif
     UNITY_BEGIN();
     RUN_TEST(test_remote_admin_between_other_nodes_relays_in_every_mode);
     RUN_TEST(test_pki_unicast_between_strangers_relays_unless_mode_needs_identity);
@@ -410,6 +478,9 @@ void setup()
     RUN_TEST(test_relay_decision_ignores_signature_policy);
     RUN_TEST(test_readable_frame_is_relayed_with_its_received_ciphertext);
     RUN_TEST(test_upgraded_copy_is_relayed_with_its_received_ciphertext);
+#if defined(KYNOPLAN_GNSS_STREAM)
+    RUN_TEST(test_core_portnums_only_exempts_only_client_port300);
+#endif
     const int result = UNITY_END();
     pipelineHarnessDestroy();
     exit(result);

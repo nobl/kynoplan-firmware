@@ -17,6 +17,11 @@
 #ifdef ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
 #endif
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "UptimeClock.h"
+#include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
+extern ButtonThread *UserButtonThread;
+#endif
 
 using namespace concurrency;
 
@@ -133,6 +138,20 @@ int32_t ButtonThread::runOnce()
     // OneButton stays idle until its debounce accepts the press, so a raw press must keep the loop awake too
     bool buttonCurrentlyPressed = isButtonPressed(_pinNum);
     canSleep &= userButton.isIdle() && !buttonCurrentlyPressed;
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+    // While the KynoPlan enrollment owns the user button, no other action runs: no event, lead-up or shutdown
+    if (this == UserButtonThread && kynoplanGnssOnButton(buttonCurrentlyPressed, Time::getMillis())) {
+        userButton.reset();
+        btnEvent = BUTTON_EVENT_NONE;
+        waitingForLongPress = false;
+        leadUpPlayed = false;
+        leadUpSequenceActive = false;
+        resetLeadUpSequence();
+        buttonWasPressed = buttonCurrentlyPressed;
+        return buttonCurrentlyPressed ? 10 : 50;
+    }
+#endif
 
     // Check if we should play lead-up sound during long press
     // Play lead-up when button has been held for BUTTON_LEADUP_MS but before long press triggers

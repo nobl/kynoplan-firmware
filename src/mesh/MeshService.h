@@ -232,6 +232,10 @@ class MeshService
     void sendRoutingErrorResponse(meshtastic_Routing_Error error, const meshtastic_MeshPacket *mp);
 
     bool isToPhoneQueueEmpty();
+#if defined(KYNOPLAN_GNSS_STREAM)
+    // sendToPhone() drops a port-300 packet into a full queue without telling the caller; the module asks first.
+    bool hasToPhoneQueueSpace() { return toPhoneQueue.numFree() > 0; }
+#endif
 
     ErrorCode sendQueueStatusToPhone(const meshtastic_QueueStatus &qs, ErrorCode res, uint32_t mesh_packet_id);
 
