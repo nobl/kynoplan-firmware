@@ -9,6 +9,7 @@
 #include "Platform.h"
 #include "ProtocolConstants.h"
 #include "SecureChannel.h"
+#include "Stream.h"
 #include "Transcripts.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -20,9 +21,10 @@ namespace kynoplan
 void fillCapabilities(Availability availability, kynoplan_gnss_v0_Capabilities &out);
 
 // Top-level dispatcher (SPEC 3.6-3.8, 4, 5, 6, 7, 8, 12): pre-session requests, enrollment, the handshake with its
-// per-connection throttles, one live session with keep-alive, List/Revoke/Rotate/EndSession and the 8.7 retransmit cache.
-// Main loop only. Entropy draw order per ClientHello: random(4) session_id (big-endian; redrawn while 0 or the live id),
-// random(16) device_nonce, ephemeralKeyPair(); per BeginEnrollment see Enrollment.
+// per-connection throttles, one live session with keep-alive, List/Revoke/Rotate/EndSession and the 8.7 retransmit cache,
+// and the session's stream (9). Main loop only. Entropy draw order per ClientHello: random(4) session_id (big-endian;
+// redrawn while 0 or the live id), random(16) device_nonce, ephemeralKeyPair(); per BeginEnrollment see Enrollment; per
+// new stream see Stream.
 class ProtocolEngine
 {
   public:
@@ -42,14 +44,21 @@ class ProtocolEngine
     void onLinkEvent(bool connectionClosed);
     // One button sample (ButtonThread, main loop); true = the enrollment owns the button and nothing else may act on it.
     bool onButton(bool pressed, uint32_t nowMs);
-    // Timers, store countdown and signals; returns ms until the next deadline or LED edge (at most 1000).
+    // One assembled epoch (GPS drain, main loop): produces or replaces the pending sample only; poll() hands it off.
+    void onEpoch(const GnssEpoch &e) { stream_.onEpoch(e, availability()); }
+    // Timers, store countdown, signals, the stream heartbeat and the sample hand-off (9.6: only while the phone queue
+    // is empty); returns ms until the next deadline or LED edge (at most 1000; 20 while a sample is pending, at most
+    // 250 while a stream runs).
     uint32_t poll();
-    bool wantsReceiverAwake() const { return false; } // design 2.4: set by the stream (S5)
+    // True from StartStream until StopStream or the session end (9.2: the receiver stays awake while streaming). The
+    // glue kicks the GPS thread on its false -> true edge.
+    bool wantsReceiverAwake() const { return stream_.running(); }
 
     Availability availability();
     bool sessionLive() const { return live_; }
     bool handshakePending() const { return pending_.active; }
     const Enrollment &enrollment() const { return enrollment_; }
+    const Stream &stream() const { return stream_; }
 
 #if defined(PIO_UNIT_TESTING)
     RejectStage lastRejectStage() const { return stage_; }
@@ -98,7 +107,8 @@ class ProtocolEngine
     void handleSessionRequest();
     kynoplan_gnss_v0_ErrorCode revoke(bool &endsSession);
     kynoplan_gnss_v0_ErrorCode rotate();
-    void answerStreamStub();
+    void handleStream();
+    void handOffSample(bool ignoreQueue);
     void fillAuthorizationStatus(kynoplan_gnss_v0_AuthorizationStatus &out);
 
     void startPlain(uint32_t requestId, pb_size_t tag);
@@ -118,6 +128,7 @@ class ProtocolEngine
     DeviceStatus &status_;
     SignalOutput &signals_;
     Enrollment enrollment_;
+    Stream stream_;
 
     bool healthy_ = false;
     uint32_t deviceVersionMax_ = PROTOCOL_VERSION_MAX;

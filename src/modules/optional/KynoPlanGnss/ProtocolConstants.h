@@ -87,9 +87,13 @@ constexpr size_t RETRANSMIT_CACHE_ENTRIES = 4;
 constexpr uint32_t SESSION_TIMEOUT_MS = 30000;
 constexpr uint32_t KEEPALIVE_INTERVAL_MS = 10000;
 
-// Stream (9.3)
-constexpr uint32_t SAMPLE_EXPIRY_MS = 1500;
-constexpr uint32_t RECEIVER_SILENT_MS = 3000;
+// Stream (9.2, 9.3)
+constexpr uint32_t SAMPLE_EXPIRY_MS = 1500;    // older at encryption: dropped and counted
+constexpr uint32_t CLIENT_STALE_AGE_MS = 2000; // 9.3 client rule; the device never sends an age above the expiry
+static_assert(SAMPLE_EXPIRY_MS < CLIENT_STALE_AGE_MS, "9.3: a handed-off sample is never stale");
+constexpr uint32_t RECEIVER_SILENT_MS = 3000; // more than this without an epoch: SILENT
+constexpr size_t MEDIAN_INTERVAL_EPOCHS = 15; // design 2.4: median over the last 15 epochs of the stream
+constexpr uint32_t MS_PER_DAY = 86400000;     // utcTodMs deltas are taken modulo one day (midnight)
 
 } // namespace kynoplan
 

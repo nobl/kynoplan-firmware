@@ -15,6 +15,8 @@ static_assert(RECEIVER_NATIVE_PERIOD_MS == SUPPORTED_PERIODS_MS[0], "X1 native p
 namespace
 {
 constexpr uint32_t POLL_MAX_MS = 1000;
+constexpr uint32_t POLL_PENDING_MS = 20;    // design 2.4: a pending sample waits for the phone queue
+constexpr uint32_t POLL_STREAMING_MS = 250; // design 2.4
 constexpr int SESSION_ID_DRAWS = 8;
 
 // Copies at most maxBytes of src, cut back to a UTF-8 character boundary.
@@ -62,7 +64,7 @@ void fillCapabilities(Availability availability, kynoplan_gnss_v0_Capabilities &
 ProtocolEngine::ProtocolEngine(EnrollmentStore &store, Clock &clock, Entropy &entropy, PhoneTransport &transport,
                                DeviceStatus &status, SignalOutput &signals)
     : store_(store), clock_(clock), entropy_(entropy), transport_(transport), status_(status), signals_(signals),
-      enrollment_(store, clock, entropy, signals)
+      enrollment_(store, clock, entropy, signals), stream_(entropy)
 {
 }
 
@@ -146,6 +148,7 @@ void ProtocolEngine::teardownSession()
     crypto::secureWipe(th_, sizeof(th_));
     memset(cache_, 0, sizeof(cache_));
     cacheNext_ = 0;
+    stream_.endSession(); // 5: interrupted, no STOPPED is sent
     crypto::secureWipe(&out_, sizeof(out_));
 }
 
@@ -185,6 +188,15 @@ uint32_t ProtocolEngine::poll()
     }
     if (live_) {
         uint32_t r = remainingUntil(now, sessionExpiresAtMs_);
+        next = r < next ? r : next;
+    }
+    if (live_ && stream_.running()) {
+        const uint32_t mono = clock_.monotonicMs();
+        stream_.checkSilence(mono, availability());
+        handOffSample(false);
+        uint32_t r = stream_.hasPending() ? POLL_PENDING_MS : POLL_STREAMING_MS;
+        uint32_t s = stream_.msUntilSilence(mono);
+        r = s < r ? s : r;
         next = r < next ? r : next;
     }
     return next;
@@ -577,7 +589,8 @@ void ProtocolEngine::handleSessionRequest()
     }
     switch (tag) {
     case kynoplan_gnss_v0_SecureMessage_keep_alive_tag:
-        sendSecureResult(kynoplan_gnss_v0_ErrorCode_ERROR_NONE); // stream STOPPED until S5: always answered
+        if (!stream_.running()) // 3.6b: no Ack while STARTING or STREAMING, it would supersede a sample
+            sendSecureResult(kynoplan_gnss_v0_ErrorCode_ERROR_NONE);
         return;
     case kynoplan_gnss_v0_SecureMessage_list_enrollments_tag: {
         startSecure(kynoplan_gnss_v0_SecureMessage_enrollments_tag);
@@ -622,7 +635,7 @@ void ProtocolEngine::handleSessionRequest()
     case kynoplan_gnss_v0_SecureMessage_set_stream_rate_tag:
     case kynoplan_gnss_v0_SecureMessage_get_stream_status_tag:
     case kynoplan_gnss_v0_SecureMessage_stop_stream_tag:
-        answerStreamStub();
+        handleStream();
         return;
     default: // 12: a body this version does not know
         stage_ = RejectStage::UNSUPPORTED_BODY;
@@ -692,24 +705,53 @@ kynoplan_gnss_v0_ErrorCode ProtocolEngine::rotate()
     }
 }
 
-void ProtocolEngine::answerStreamStub()
+// 9.1, 9.6: one StreamStatus or Error per request. StopStream and GetStreamStatus while STOPPED read the frozen status,
+// so a retried StopStream needs no retransmit cache.
+void ProtocolEngine::handleStream()
 {
-    // Placeholder until the stream (S5): the stream state is always STOPPED and the session has had no stream.
+    const uint32_t mono = clock_.monotonicMs();
+    const Availability avail = availability();
+    kynoplan_gnss_v0_ErrorCode code = kynoplan_gnss_v0_ErrorCode_ERROR_NONE;
     switch (in_.which_body) {
-    case kynoplan_gnss_v0_SecureMessage_set_stream_rate_tag: // 9.1: no stream running
-        stage_ = RejectStage::STREAM_STATE;
-        sendSecureResult(kynoplan_gnss_v0_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
-        return;
     case kynoplan_gnss_v0_SecureMessage_start_stream_tag:
-        sendSecureResult(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE);
-        return;
-    default:
-        startSecure(kynoplan_gnss_v0_SecureMessage_stream_status_tag);
-        out_.body.stream_status.state = kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED;
-        out_.body.stream_status.availability = availability();
-        sendSecure();
+        code = stream_.start(in_.body.start_stream.requested_period_ms, avail, mono, stage_);
+        break;
+    case kynoplan_gnss_v0_SecureMessage_set_stream_rate_tag:
+        code = stream_.setRate(in_.body.set_stream_rate.requested_period_ms, stage_);
+        break;
+    case kynoplan_gnss_v0_SecureMessage_stop_stream_tag:
+        if (stream_.running()) {
+            handOffSample(true); // 9.6: before STOPPED, whatever the queue holds
+            if (!live_)
+                return; // the hand-off exhausted the counter and ended the session
+            stream_.stop(mono, avail);
+        }
+        break;
+    default: // GetStreamStatus
+        break;
+    }
+    if (code != kynoplan_gnss_v0_ErrorCode_ERROR_NONE) {
+        sendSecureResult(code);
         return;
     }
+    startSecure(kynoplan_gnss_v0_SecureMessage_stream_status_tag);
+    stream_.fillStatus(mono, avail, out_.body.stream_status);
+    sendSecure();
+}
+
+// 9.5/9.6: the pending sample is sealed here, so age_ms is taken at encryption and a device-side drop uses no counter.
+void ProtocolEngine::handOffSample(bool ignoreQueue)
+{
+    if (!live_ || !stream_.hasPending() || !transport_.linkUp() || (!ignoreQueue && !transport_.queueEmpty()))
+        return;
+    out_ = kynoplan_gnss_v0_SecureMessage_init_zero; // request_id 0: a push
+    out_.which_body = kynoplan_gnss_v0_SecureMessage_sample_tag;
+    if (stream_.takePending(clock_.monotonicMs(), out_.body.sample) != Stream::Take::READY) {
+        crypto::secureWipe(&out_, sizeof(out_));
+        return;
+    }
+    if (sendSecure())
+        stream_.sampleSent(); // otherwise it stays pending (no packet available) and is retried
 }
 
 void ProtocolEngine::startPlain(uint32_t requestId, pb_size_t tag)

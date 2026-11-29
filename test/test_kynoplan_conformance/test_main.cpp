@@ -49,7 +49,14 @@
 //    EnrollmentPending, the WAITING_FOR_CONFIRMATION status, the CONFIRMED push (request_id 0) after the confirming HOLD
 //    and the EnrollmentResult (RFC 6979 device signature, so byte-exact via micro-ecc) are the fixture frames byte for
 //    byte, and the slot is stored; the three commitment_mismatch negatives get ERROR_COMMITMENT_MISMATCH at stage
-//    commitment and end the attempt (disarmed, one failure counted, ABORTED shown, nothing stored).
+//    commitment and end the attempt (disarmed, one failure counted, ABORTED shown, nothing stored);
+//  - SPEC 9 through ProtocolEngine and Stream (Stream.cpp), trace_synthetic.json: all four scenarios replayed on the
+//    test clock (Time::setTestMillis, device_ms = 500000 + t), with both fixture handshakes, the scripted stream_ids,
+//    an epoch every second including the pre-stream and disconnect ones, and the phone queue occupied in the windows
+//    of the timeline notes (6990-8100 ms, 9990 ms on). Every device->client frame - SessionEstablished, STARTING with
+//    receiver_state FIX, each sample with its epoch_counter, age_ms and dropped_total (seq 7 superseded, seq 10 handed
+//    off by StopStream with age 305), STOPPED, the identical STOPPED for the retried StopStream, and the received =
+//    false frames - is byte-exact and in order; the KeepAlive while streaming and the busy-queue polls send nothing.
 //
 // Regressions guarded: a non-canonical encoder (unpacked repeated fields, emitted defaults, dropped empty oneof
 // members, optional zeros omitted); a decoder that rejects valid input or accepts a truncated varint; the 233 limit
@@ -65,7 +72,9 @@
 // the enrollment drawing nonce and id in the other order, signing E without the client signature or over another
 // protocol_version, an AuthorizationStatus that reports enrollment_id while only armed or armed_for_replace_all after
 // Begin, a CONFIRMED push with a request_id, a commitment check that ignores the received label or mode, or a mismatch
-// that leaves the attempt running.
+// that leaves the attempt running; a stream that seals at production instead of hand-off (age_ms and counters shift),
+// counts pre-stream epochs, ignores the phone queue, sends a superseded sample, acks a KeepAlive while streaming, or
+// re-measures the STOPPED status on a retry.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: neither the codec nor the nanopb descriptors must be linked into an unflagged build. That pins the
@@ -74,6 +83,7 @@
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "UptimeClock.h"
 #include "modules/optional/KynoPlanGnss/FrameCodec.h"
 #include "modules/optional/KynoPlanGnss/ProtocolConstants.h"
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
@@ -82,7 +92,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <stdint.h>
+#include <vector>
 // After the generated .pb.h (FrameCodec.h): the vectors fill its structs.
 #include "KpProtocolVectors.h"
 #include <unity.h>
@@ -1299,6 +1312,351 @@ static void test_engine_commitment_mismatch_negatives_abort(void)
     TEST_ASSERT_EQUAL_UINT32(3, checked);
 }
 
+// ---- S5: the stream through the engine (ProtocolEngine.cpp, Stream.cpp) replayed against trace_synthetic.json
+
+namespace
+{
+constexpr uint32_t TRACE_MONO_OFFSET = 500000; // trace t_ms 0 = device_ms 500000 (sample seq 1: t 1000, device_ms 501000)
+constexpr int64_t TRACE_FIX_UTC_AT_0 = INT64_C(1780308000000); // seq 1: fix_utc_ms 1780308001000 at t 1000
+constexpr uint32_t TRACE_EPOCH_COUNTER_AT_0 = 100; // assembler epochs since boot, so epoch_counter must subtract a base
+constexpr uint32_t TRACE_BUSY_POLL_MS = 10;        // the main loop polls while the queue is occupied
+
+void setTraceTime(uint32_t tMs)
+{
+    Time::setTestMillis(TRACE_MONO_OFFSET + tMs);
+}
+
+// Clock::nowMs() and monotonicMs() as the glue reads them, both from the test clock.
+struct TraceClock : Clock {
+    uint32_t nowMs() override { return Time::getMillis(); }
+    uint32_t monotonicMs() override { return (uint32_t)Time::getMillisMonotonic(); }
+    uint32_t uptimeS() override { return 1; }
+    uint32_t unixTimeS() override { return 0; }
+};
+
+// ScriptedEntropy plus one scripted stream_id: the next 4-byte draw after StartStream is queued.
+struct TraceEntropy : ScriptedEntropy {
+    uint32_t streamId = 0;
+    int streamDraws = 0;
+    bool random(uint8_t *out, size_t n) override
+    {
+        if (n == 4 && streamId != 0) {
+            out[0] = streamId >> 24;
+            out[1] = streamId >> 16;
+            out[2] = streamId >> 8;
+            out[3] = streamId;
+            streamId = 0;
+            streamDraws++;
+            return true;
+        }
+        return ScriptedEntropy::random(out, n);
+    }
+};
+
+// The phone queue: occupied in the timeline's windows [from, to) (to = UINT32_MAX: until the end).
+struct BusyWindow {
+    uint32_t from;
+    uint32_t to;
+};
+
+struct TraceTransport : PhoneTransport {
+    std::deque<std::vector<uint8_t>> sent;
+    std::vector<BusyWindow> busy;
+    uint32_t tMs = 0;
+    bool linkUp() override { return true; }
+    bool queueEmpty() override
+    {
+        for (const BusyWindow &w : busy)
+            if (tMs >= w.from && tMs < w.to)
+                return false;
+        return true;
+    }
+    bool sendFrame(const uint8_t *frame, size_t len) override
+    {
+        sent.emplace_back(frame, frame + len);
+        return true;
+    }
+    uint32_t nodeNum() override { return 1; }
+};
+
+struct TraceDevice {
+    MemStorage storage;
+    EnrollmentStore store{storage};
+    TraceClock clock;
+    TraceEntropy entropy;
+    TraceTransport transport;
+    AvailableStatus status;
+    NoSignals signals;
+    ProtocolEngine engine{store, clock, entropy, transport, status, signals};
+    uint32_t connGen = 1;
+
+    TraceDevice()
+    {
+        const KpTestKey &id = testKey("device_identity");
+        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
+        TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
+        EnrollmentSlot slot = {};
+        memcpy(slot.clientPublicKey, pubOf("client_static"), PUBLIC_KEY_BYTES);
+        shortKeyId(slot.clientPublicKey, slot.keyId);
+        TEST_ASSERT_EQUAL(EnrollResult::OK, store.addSlot(slot, false));
+        TEST_ASSERT_TRUE(engine.begin());
+    }
+    void feed(KpBytes b) { engine.onFrame(b.data, b.size, connGen); }
+    std::vector<uint8_t> take(const char *what)
+    {
+        TEST_ASSERT_FALSE_MESSAGE(transport.sent.empty(), what);
+        std::vector<uint8_t> b = transport.sent.front();
+        transport.sent.pop_front();
+        return b;
+    }
+};
+
+// The receiver epoch completed at trace time tMs: the produced sample's fields where the fixture has one (its kind
+// decides valid), otherwise a fix like seq 4's (pre-stream and disconnect epochs), or no fix after the scenario's last
+// sample (only the frozen status may then report FIX).
+GnssEpoch traceEpoch(uint32_t scenario, uint32_t tMs, bool afterLastSample)
+{
+    const uint32_t deviceMs = TRACE_MONO_OFFSET + tMs;
+    kynoplan_gnss_v0_StreamSample s = kynoplan_gnss_v0_StreamSample_init_zero;
+    bool found = false;
+    for (const auto &p : TRACE_SAMPLES) {
+        if (p.scenario != scenario)
+            continue;
+        kynoplan_gnss_v0_StreamSample c;
+        p.sample(c);
+        if (c.device_ms == deviceMs) {
+            s = c;
+            found = true;
+        }
+    }
+    if (!found) {
+        for (const auto &p : TRACE_SAMPLES)
+            if (p.scenario == scenario && p.seq == 4)
+                p.sample(s);
+        s.fix_utc_ms = TRACE_FIX_UTC_AT_0 + tMs;
+        if (afterLastSample)
+            s.kind = kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX;
+    }
+    TEST_ASSERT_TRUE(s.has_fix_utc_ms);
+    TEST_ASSERT_EQUAL_INT64(TRACE_FIX_UTC_AT_0 + tMs, s.fix_utc_ms);
+    GnssEpoch e = {};
+    e.epochCounter = TRACE_EPOCH_COUNTER_AT_0 + tMs / 1000;
+    e.fixUtcMs = s.fix_utc_ms;
+    e.utcTodMs = (uint32_t)(s.fix_utc_ms % MS_PER_DAY);
+    e.hasDate = true;
+    e.deviceMsFirstByte = deviceMs - 120;
+    e.deviceMsComplete = deviceMs;
+    e.valid = s.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX;
+    e.hasGga = s.has_gga_quality;
+    e.ggaQuality = (uint8_t)s.gga_quality;
+    e.hasRmc = true;
+    e.rmcStatus = e.valid ? 'A' : 'V';
+    e.hasPosition = e.valid;
+    e.latE7 = s.lat_e7;
+    e.lonE7 = s.lon_e7;
+    e.hasAltitude = s.has_alt_msl_cm;
+    e.altMslCm = s.alt_msl_cm;
+    e.hasGeoidSep = s.has_geoid_sep_cm;
+    e.geoidSepCm = s.geoid_sep_cm;
+    e.hasSpeed = s.has_speed_mm_s;
+    e.speedMmS = s.speed_mm_s;
+    e.hasCourse = s.has_course_cdeg;
+    e.courseCdeg = (uint16_t)s.course_cdeg;
+    e.hasHdop = s.has_hdop_x100;
+    e.hdopX100 = (uint16_t)s.hdop_x100;
+    e.hasSats = s.has_sats_used;
+    e.satsUsed = (uint8_t)s.sats_used;
+    e.closeReason = GnssEpochClose::COMPLETE;
+    return e;
+}
+
+// Q15: the queue-busy windows of the timeline notes ("... enters the phone queue; the phone reads it only at t=8100",
+// "another mesh packet occupies the phone queue" - never read again).
+std::vector<BusyWindow> busyWindows(uint32_t scenario)
+{
+    std::vector<BusyWindow> w;
+    for (const auto &n : TRACE_TIMELINE) {
+        if (n.scenario != scenario || !strstr(n.note, "phone queue") || strstr(n.note, "produced"))
+            continue;
+        const char *until = strstr(n.note, "reads it only at t=");
+        w.push_back(BusyWindow{n.tMs, until ? (uint32_t)atoi(until + strlen("reads it only at t=")) : UINT32_MAX});
+    }
+    return w;
+}
+
+std::vector<uint32_t> disconnectTimes(uint32_t scenario)
+{
+    std::vector<uint32_t> t;
+    for (const auto &n : TRACE_TIMELINE)
+        if (n.scenario == scenario && strstr(n.note, "BLE disconnect"))
+            t.push_back(n.tMs);
+    return t;
+}
+
+const KpTraceSession &traceSession(uint32_t scenario, const char *name)
+{
+    for (const auto &s : TRACE_SESSIONS)
+        if (s.scenario == scenario && strcmp(s.name, name) == 0)
+            return s;
+    TEST_FAIL_MESSAGE(name);
+    return TRACE_SESSIONS[0];
+}
+
+uint32_t handshakeIndex(const char *name)
+{
+    for (uint32_t i = 0; i < countOf(HANDSHAKES); i++)
+        if (strcmp(HANDSHAKES[i].name, name) == 0)
+            return i;
+    TEST_FAIL_MESSAGE(name);
+    return 0;
+}
+
+struct TraceReplay {
+    uint32_t scenario;
+    TraceDevice d;
+    std::vector<uint32_t> disconnects;
+    uint32_t lastSampleMs = 0;
+    uint32_t nowT = 0;
+    bool started = false;
+    char what[96];
+
+    explicit TraceReplay(uint32_t sc) : scenario(sc)
+    {
+        d.transport.busy = busyWindows(sc);
+        disconnects = disconnectTimes(sc);
+        for (const auto &p : TRACE_SAMPLES)
+            if (p.scenario == sc) {
+                kynoplan_gnss_v0_StreamSample s;
+                p.sample(s);
+                lastSampleMs = s.device_ms - TRACE_MONO_OFFSET;
+            }
+    }
+
+    void at(uint32_t t)
+    {
+        setTraceTime(t);
+        d.transport.tMs = t;
+    }
+
+    // Every millisecond up to and including t: the epoch of each whole second, the disconnects, and a main-loop poll
+    // every 10 ms while the phone queue is occupied, which must send nothing (9.6: a sample never displaces it).
+    void advanceTo(uint32_t t)
+    {
+        for (uint32_t ms = started ? nowT + 1 : 0; ms <= t; ms++) {
+            at(ms);
+            if (ms % 1000 == 0)
+                d.engine.onEpoch(traceEpoch(scenario, ms, ms > lastSampleMs));
+            for (uint32_t dt : disconnects)
+                if (dt == ms) {
+                    d.engine.onLinkEvent(true);
+                    d.connGen++;
+                }
+            if (ms % TRACE_BUSY_POLL_MS == 0 && !d.transport.queueEmpty()) {
+                size_t before = d.transport.sent.size();
+                d.engine.poll();
+                snprintf(what, sizeof(what), "%s: sent while the phone queue is busy, t=%u", TRACE_SCENARIOS[scenario].name,
+                         (unsigned)ms);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(before, d.transport.sent.size(), what);
+            }
+        }
+        nowT = t;
+        started = true;
+    }
+
+    // The fixture handshake of session `name` at the current time: DeviceChallenge byte-exact, SessionEstablished
+    // queued (the trace's key-confirmation event compares it).
+    void handshakeFor(const char *name)
+    {
+        const KpTraceSession &ts = traceSession(scenario, name);
+        uint32_t index = handshakeIndex(ts.handshake);
+        const KpHandshake &v = HANDSHAKES[index];
+        TEST_ASSERT_EQUAL_UINT32(ts.sessionId, v.sessionId);
+        expectBytes(v.kC2d.data, v.kC2d.size, ts.kC2d, "trace session k_c2d = handshake k_c2d");
+        expectBytes(v.kD2c.data, v.kD2c.size, ts.kD2c, "trace session k_d2c = handshake k_d2c");
+        d.entropy.sessionId = v.sessionId;
+        d.entropy.deviceNonce = v.deviceNonce.data;
+        d.entropy.ephemeral = &testKey(v.deviceEphemeralKey);
+        d.engine.setDeviceVersionMaxForTest(v.deviceVersionMax);
+        d.feed(handshakeFrame(index, "client_hello").frame);
+        std::vector<uint8_t> dc = d.take(v.name);
+        expectBytes(dc.data(), dc.size(), handshakeFrame(index, "device_challenge").frame, v.name);
+        d.feed(handshakeFrame(index, "client_auth").frame);
+        TEST_ASSERT_TRUE_MESSAGE(d.engine.sessionLive(), v.name);
+    }
+
+    void run()
+    {
+        std::vector<const KpTraceEvent *> evs;
+        for (const auto &e : TRACE_EVENTS)
+            if (e.scenario == scenario)
+                evs.push_back(&e);
+        TEST_ASSERT_TRUE(evs.size() > 0);
+        size_t d2c = 0;
+        for (size_t i = 0; i < evs.size(); i++) {
+            const KpTraceEvent &ev = *evs[i];
+            SecureMessage m;
+            ev.decrypted(m);
+            snprintf(what, sizeof(what), "%s event %u (t=%u, counter %u)", TRACE_SCENARIOS[scenario].name, (unsigned)i,
+                     (unsigned)ev.tMs, (unsigned)ev.counter);
+            if (ev.dir == 1) {
+                // The device handles a request at the time of the first frame it causes (StopStream at 10300 hands
+                // off seq 10 with age_ms 305); a KeepAlive while streaming causes none and is handled on arrival.
+                const bool keepAlive = m.which_body == kynoplan_gnss_v0_SecureMessage_keep_alive_tag;
+                TEST_ASSERT_TRUE_MESSAGE(keepAlive || (i + 1 < evs.size() && evs[i + 1]->dir == 2), what);
+                advanceTo(keepAlive ? ev.tMs : evs[i + 1]->tMs);
+                if (m.which_body == kynoplan_gnss_v0_SecureMessage_start_stream_tag) {
+                    SecureMessage reply;
+                    evs[i + 1]->decrypted(reply);
+                    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_SecureMessage_stream_status_tag, reply.which_body, what);
+                    d.entropy.streamId = reply.body.stream_status.stream_id; // scripted stream_id
+                }
+                int draws = d.entropy.streamDraws;
+                d.feed(ev.frame);
+                if (m.which_body == kynoplan_gnss_v0_SecureMessage_start_stream_tag)
+                    TEST_ASSERT_EQUAL_INT_MESSAGE(draws + 1, d.entropy.streamDraws, what);
+                if (keepAlive) {
+                    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.transport.sent.size(), what); // 3.6b: no Ack while streaming
+                    TEST_ASSERT_TRUE_MESSAGE(d.engine.sessionLive(), what);
+                }
+                continue;
+            }
+            advanceTo(ev.tMs);
+            if (d.transport.sent.empty()) {
+                if (m.which_body == kynoplan_gnss_v0_SecureMessage_session_established_tag)
+                    handshakeFor(ev.session);
+                else
+                    d.engine.poll(); // the sample hand-off
+            }
+            std::vector<uint8_t> got = d.take(what);
+            expectBytes(got.data(), got.size(), ev.frame, what); // received = false frames too: the loss is in transport
+            d2c++;
+        }
+        snprintf(what, sizeof(what), "%s: frames beyond the trace", TRACE_SCENARIOS[scenario].name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.transport.sent.size(), what);
+        TEST_ASSERT_TRUE(d2c > 0);
+    }
+};
+} // namespace
+
+// trace_synthetic.json, all four scenarios replayed through the engine: the fixture handshakes (scripted entropy) give
+// session A (handshake_v0_1) and B (handshake_version_range, after the 4500 ms disconnect), the scripted stream_ids are
+// the next 4-byte draw after StartStream, an epoch completes every whole second from t = 0 (device_ms = 500000 + t;
+// the pre-stream and disconnect epochs make every STARTING status say FIX), and the phone queue is occupied in the
+// timeline windows (6990-8100 ms and from 9990 ms on), where polls every 10 ms send nothing. Every device->client frame
+// of the trace - SessionEstablished, STARTING, each sample with its age_ms and dropped_total, STOPPED and the retried
+// STOPPED, and the received = false ones - is the engine's frame byte for byte and in order, and nothing else is sent.
+static void test_engine_trace_scenarios_byteExact(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(4, countOf(TRACE_SCENARIOS));
+    for (uint32_t sc = 0; sc < countOf(TRACE_SCENARIOS); sc++) {
+        Time::resetMonotonicForTests(); // each scenario restarts the clock at t = 0
+        std::unique_ptr<TraceReplay> r(new TraceReplay(sc));
+        r->run();
+        TEST_ASSERT_FALSE_MESSAGE(r->d.engine.wantsReceiverAwake(), TRACE_SCENARIOS[sc].name); // every trace ends STOPPED
+    }
+    Time::useRealClock();
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1334,6 +1692,7 @@ void setup()
     RUN_TEST(test_engine_setStreamRate_not_streaming_response_byteExact);
     RUN_TEST(test_engine_enrollment_flows_byteExact);
     RUN_TEST(test_engine_commitment_mismatch_negatives_abort);
+    RUN_TEST(test_engine_trace_scenarios_byteExact);
     exit(UNITY_END());
 }
 
