@@ -625,10 +625,15 @@ void holdToArm()
     TEST_ASSERT_EQUAL(Enrollment::State::ARMED, rig->engine.enrollment().state());
 }
 
-// Arms, sends BeginEnrollment and returns the enrollment_id of the attempt now waiting for RevealEnrollment.
+// Arms, sends BeginEnrollment and returns the enrollment_id of the attempt now waiting for RevealEnrollment. A normal
+// arming takes Begin only HOLD_TWICE_WINDOW_MS after its HOLD release (DEF-001), so the client waits that long first.
 uint32_t beginAttempt()
 {
     holdToArm();
+    for (uint32_t waited = 0; waited < HOLD_TWICE_WINDOW_MS; waited += 100) {
+        advance(100);
+        rig->engine.poll();
+    }
     Frame f = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 200);
     f.body.begin_enrollment.client_commitment.size = 32;
     memset(f.body.begin_enrollment.client_commitment.bytes, 0x33, 32);
