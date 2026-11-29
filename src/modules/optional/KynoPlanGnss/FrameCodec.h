@@ -29,7 +29,7 @@ enum class RejectStage : uint8_t {
     STREAM_STATE,     // 9.1
     VERIFY_SIGNATURE, // 7.2, 6.5
     RATE_LIMIT,       // 7.4
-    AVAILABILITY,     // 4.2 (design 2.1 gating)
+    AVAILABILITY,     // 4.2: unhealthy, REBROADCAST_MODE, or not AVAILABLE for a stream
     HANDSHAKE_STATE,  // 7.1: no pending handshake, other session_id or expired
     UNSUPPORTED_BODY, // 12
     ENROLLMENT_STATE, // 6.2: no attempt, another enrollment_id or a step out of order
@@ -42,6 +42,8 @@ const char *rejectStageName(RejectStage stage);
 
 // Received Frame: 3.5 size, nanopb decode, then 3.6 lengths. SecureEnvelope.ciphertext is left to the 8.4 order.
 bool decodeFrame(const uint8_t *data, size_t len, kynoplan_gnss_v0_Frame &out, RejectStage &why);
+// The body (oneof field number) of a frame decodeFrame() refused: the last one at the top level, 0 if none parses.
+pb_size_t peekFrameBodyTag(const uint8_t *data, size_t len);
 // Decrypted, unpadded SecureMessage: nanopb decode, then 3.6 lengths.
 bool decodeSecureMessage(const uint8_t *data, size_t len, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why);
 

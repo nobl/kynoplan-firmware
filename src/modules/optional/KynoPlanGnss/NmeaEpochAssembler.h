@@ -25,15 +25,16 @@ struct GnssEpoch {
     uint32_t speedMmS;   // RMC speed over ground
     uint16_t courseCdeg; // RMC course over ground, 0..35999
     uint16_t hdopX100;   // GGA HDOP * 100, saturated at 65535
-    uint8_t ggaQuality;  // GGA fix quality 0..8 (an empty field, or a value above 8, reads as 0)
+    uint8_t ggaQuality;  // GGA fix quality 0..8, valid when hasGgaQuality (an empty field or a value above 8 is absent, 0)
     uint8_t satsUsed;    // GGA satellites used
     char rmcStatus;      // 'A' / 'V', 0 without RMC
     char rmcMode;        // NMEA 2.3+ mode indicator (A/D/E/N/...), 0 when absent
     // A measured fix (KynoPlan SPEC 9.3): GGA and RMC present, status 'A', quality 1..5, mode (if sent) not E/M/S/N.
     bool valid;
     bool hasGga;
+    bool hasGgaQuality;
     bool hasRmc;
-    bool hasDate;     // fixUtcMs is set (date from this epoch's RMC, or carried forward from a status-A RMC)
+    bool hasDate;     // fixUtcMs is set: from this epoch's RMC if its status is A, else carried from a status-A RMC
     bool dateCarried; // hasDate, but the date came from an earlier epoch, not this epoch's RMC
     bool hasPosition;
     bool hasAltitude;

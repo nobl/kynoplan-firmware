@@ -33,7 +33,7 @@ void *currentTask()
 #endif
 }
 
-// DRV2605 library 1 effects; tuned on hardware (design 5.3).
+// DRV2605 library 1 effects; starting values, to be tuned on hardware.
 #ifdef HAS_DRV2605
 constexpr uint8_t HAPTIC_TICK_EFFECT = 1;   // strong click 100%
 constexpr uint8_t HAPTIC_SHORT_EFFECT = 47; // buzz 1 100%
@@ -41,6 +41,7 @@ constexpr uint8_t HAPTIC_LONG_EFFECT = 15;  // 750 ms alert 100%
 #endif
 
 static_assert(sizeof(meshtastic_Data_payload_t::bytes) <= kynoplan::MAX_FRAME_BYTES, "a payload always fits a mailbox slot");
+static_assert(kynoplan::PORTNUM == KYNOPLAN_GNSS_PORTNUM, "SPEC 3.1 port and the shared guards' port disagree");
 static_assert(kynoplan::MAX_FRAME_BYTES <= sizeof(meshtastic_Data_payload_t::bytes), "a frame always fits a payload");
 
 // SPEC 14.2: each guard defines its marker beside it; reading them here makes a build without a guard fail to link.
@@ -207,7 +208,7 @@ void KynoPlanGnssModule::logTransitions()
     }
 }
 
-// Design 3 row S7: stack high-water marks of the loop and BLE tasks, every 60 s.
+// Stack high-water marks of the loop and BLE tasks, every 60 s, for sizing them on the first hardware image.
 void KynoPlanGnssModule::logStacks()
 {
 #ifdef ARCH_NRF52
@@ -322,9 +323,8 @@ bool KynoPlanGnssModule::Adapters::ephemeralKeyPair(uint8_t priv[32], uint8_t pu
     return kynoplan::crypto::p256GenerateKeyPair(priv, pub);
 }
 
-// Every send checks the link: the BLE PhoneAPI's own link up, no link event since the engine was last told (SPEC 3.10,
-// 5), and room in the phone queue, which would otherwise drop the frame unseen (the engine then spends no counter, and
-// a pending sample stays pending or, at StopStream, is counted as dropped).
+// BLE link up, no link event the engine has not seen (SPEC 3.10, 5), and phone queue room, which sendToPhone() lacks:
+// it would drop the frame unseen. Down: nothing sealed, a pending sample stays (counted as dropped at StopStream).
 bool KynoPlanGnssModule::Adapters::linkUp()
 {
     return service && module.bleUp.load() && module.linkGen.load() == module.processedLinkGen && service->hasToPhoneQueueSpace();
@@ -358,7 +358,7 @@ uint32_t KynoPlanGnssModule::Adapters::nodeNum()
     return nodeDB ? nodeDB->getNodeNum() : 0;
 }
 
-// Design 2.1: unhealthy first (the engine adds self-test, store and identity), then Q1, then the receiver.
+// SPEC 4.2: unhealthy first (the engine adds self-test, store and identity), then the rebroadcast mode, then the receiver.
 kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 {
     if (!module.markersOk)
@@ -383,7 +383,7 @@ kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 void KynoPlanGnssModule::Adapters::setLed(bool on)
 {
 #ifdef PIN_LED3
-    digitalWrite(PIN_LED3, on ? LED_STATE_ON : LED_STATE_OFF); // LED3 is otherwise unused on the X1 (design findings)
+    digitalWrite(PIN_LED3, on ? LED_STATE_ON : LED_STATE_OFF); // LED3 is otherwise unused on the X1
 #else
     (void)on;
 #endif

@@ -368,7 +368,8 @@ bool NmeaEpochAssembler::parseGga(const Field *f, size_t nf, GnssEpoch &s, uint3
     if (f[6].n != 0) {
         if (f[6].n != 1 || !parseDigits(f[6].p, 1, u))
             return false;
-        s.ggaQuality = u <= MAX_GGA_QUALITY ? (uint8_t)u : 0; // 9 is outside NMEA 0..8: treated as absent
+        s.hasGgaQuality = u <= MAX_GGA_QUALITY; // 9 is outside NMEA 0..8: treated as absent
+        s.ggaQuality = s.hasGgaQuality ? (uint8_t)u : 0;
     }
     if (f[7].n != 0) {
         if (f[7].n > GGA_MAX_SATS_DIGITS || !parseDigits(f[7].p, f[7].n, u) || u > UINT8_MAX)
@@ -459,6 +460,7 @@ void NmeaEpochAssembler::mergeSentence(bool isGga, const GnssEpoch &s, uint32_t 
     if (isGga) {
         pending.hasGga = true;
         pending.ggaQuality = s.ggaQuality;
+        pending.hasGgaQuality = s.hasGgaQuality;
         pending.satsUsed = s.satsUsed;
         pending.hasSats = s.hasSats;
         pending.hdopX100 = s.hdopX100;
@@ -498,7 +500,7 @@ void NmeaEpochAssembler::emitPending(GnssEpochClose reason, uint32_t nowMs)
     const uint32_t tod = e.utcTodMs;
     bool hasDate = false;
     int32_t days = 0;
-    if (pendingHasRmcDate) {
+    if (pendingHasRmcDate && e.rmcStatus == 'A') { // a void RMC may carry the receiver's default date
         hasDate = true;
         days = pendingDays;
     } else if (hasDateAnchor) {

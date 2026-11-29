@@ -11,12 +11,17 @@ namespace kynoplan
 static_assert(AUTH_CLIENT_MESSAGE_BYTES >= AUTH_DEVICE_MESSAGE_BYTES && AUTH_CLIENT_MESSAGE_BYTES >= ROTATE_MESSAGE_BYTES,
               "signed-message scratch");
 static_assert(RECEIVER_NATIVE_PERIOD_MS == SUPPORTED_PERIODS_MS[0], "X1 native period");
+static_assert(PUBLIC_KEY_BYTES == crypto::P256_PUBKEY_LEN && PUBLIC_KEY_PREFIX == crypto::P256_UNCOMPRESSED_PREFIX &&
+                  SIGNATURE_BYTES == crypto::P256_SIG_LEN && CCM_NONCE_BYTES == crypto::CCM_NONCE_LEN &&
+                  CCM_TAG_BYTES == crypto::CCM_TAG_LEN,
+              "SPEC 3.6/8.1 sizes and the crypto layer disagree");
 
 namespace
 {
-constexpr uint32_t POLL_MAX_MS = 1000;
-constexpr uint32_t POLL_PENDING_MS = 20;    // design 2.4: a pending sample waits for the phone queue
-constexpr uint32_t POLL_STREAMING_MS = 250; // design 2.4
+// EnrollmentStore::tick() has no due time; its finest step is the 10 s write retry, so idle polls need be no denser.
+constexpr uint32_t POLL_IDLE_MS = ENROLL_PERSIST_RETRY_MIN_S * 1000;
+constexpr uint32_t POLL_PENDING_MS = 20;    // a pending sample waits for the phone queue to empty
+constexpr uint32_t POLL_STREAMING_MS = 250; // firmware default heartbeat check while a stream runs
 constexpr int SESSION_ID_DRAWS = 8;
 
 // Copies at most maxBytes of src, cut back to a UTF-8 character boundary.
@@ -40,6 +45,11 @@ bool sameKeyId(const uint8_t *a, const uint8_t *b)
 uint32_t remainingUntil(uint32_t now, uint32_t deadline)
 {
     return Throttle::deadlinePassedAt(now, deadline) ? 0 : deadline - now;
+}
+
+bool isEnrollmentStep(pb_size_t body)
+{
+    return body == kynoplan_gnss_v0_Frame_reveal_enrollment_tag || body == kynoplan_gnss_v0_Frame_complete_enrollment_tag;
 }
 } // namespace
 
@@ -124,7 +134,7 @@ void ProtocolEngine::onLinkEvent(bool connectionClosed)
 {
     teardownSession();
     discardPending();
-    enrollment_.onLinkChange(); // Q11: the attempt is bound to the link it began on
+    enrollment_.onLinkChange(); // the attempt is bound to the link it began on (SPEC 6.2)
     if (connectionClosed) {
         helloFailures_ = 0;
         helloSpaced_ = false;
@@ -160,7 +170,9 @@ void ProtocolEngine::expireTimers(uint32_t now)
     }
     if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_))
         teardownSession();
-    enrollment_.expire(now); // 6.2: a request after the arming or confirmation window finds it over
+    if (helloSpaced_ && now - helloAtMs_ >= HELLO_MIN_INTERVAL_MS)
+        helloSpaced_ = false; // elapsed form: no idle time reads as a spacing still running (7.4)
+    enrollment_.expire(now);  // 6.2: a request after the arming or confirmation window finds it over
 }
 
 void ProtocolEngine::applyFactoryReset()
@@ -194,7 +206,7 @@ uint32_t ProtocolEngine::poll()
     expireTimers(now);
     store_.tick(clock_.uptimeS());
     uint32_t next = enrollment_.poll(now);
-    next = next < POLL_MAX_MS ? next : POLL_MAX_MS;
+    next = next < POLL_IDLE_MS ? next : POLL_IDLE_MS;
     if (pending_.active) {
         uint32_t r = remainingUntil(now, pending_.expiresAtMs);
         next = r < next ? r : next;
@@ -207,7 +219,12 @@ uint32_t ProtocolEngine::poll()
         const uint32_t mono = clock_.monotonicMs();
         stream_.checkSilence(mono, availability());
         handOffSample(false);
-        uint32_t r = stream_.hasPending() ? POLL_PENDING_MS : POLL_STREAMING_MS;
+        stream_.dropExpired(mono); // still held back by the queue or the link: counted when it expires, not later
+        uint32_t r = POLL_STREAMING_MS;
+        if (stream_.hasPending()) {
+            const uint32_t e = stream_.msUntilExpiry(mono);
+            r = e < POLL_PENDING_MS ? e : POLL_PENDING_MS;
+        }
         uint32_t s = stream_.msUntilSilence(mono);
         r = s < r ? s : r;
         next = r < next ? r : next;
@@ -226,12 +243,19 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen)
     RejectStage why = RejectStage::NONE;
     if (!decodeFrame(data, len, rx_, why)) {
         stage_ = why;
-        // Q14: an undecodable frame has no trustworthy request_id; a decoded one with a bad length is echoed (3.6b).
-        sendError(why == RejectStage::FIELD_LENGTH ? rx_.request_id : 0, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
-        // 3.6: a failed RevealEnrollment (and, Q7, CompleteEnrollment) ends the attempt.
-        if (why == RejectStage::FIELD_LENGTH && (rx_.which_body == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ||
-                                                 rx_.which_body == kynoplan_gnss_v0_Frame_complete_enrollment_tag))
-            enrollment_.onMalformedStep();
+        const pb_size_t body = why == RejectStage::FIELD_LENGTH ? rx_.which_body
+                               : why == RejectStage::DECODE     ? peekFrameBodyTag(data, len)
+                                                                : 0;
+        if (body == kynoplan_gnss_v0_Frame_secure_tag && live_) {
+            channel_.countUndecodable(); // 8.4: dropped silently, a failure of the live session
+            if (!channel_.active())
+                teardownSession();
+        } else {
+            // An undecodable frame has no trustworthy request_id; a decoded one with a bad length is echoed (3.6b).
+            sendError(why == RejectStage::FIELD_LENGTH ? rx_.request_id : 0, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
+        }
+        if (isEnrollmentStep(body))
+            enrollment_.onMalformedStep(); // 3.6, 6.2: a refused Reveal or Complete ends the attempt
         crypto::secureWipe(&rx_, sizeof(rx_));
         return;
     }
@@ -246,7 +270,7 @@ void ProtocolEngine::handlePlain(uint32_t now)
 {
     const uint32_t rid = rx_.request_id;
     switch (rx_.which_body) {
-    case kynoplan_gnss_v0_Frame_get_capabilities_tag: // Q8: discovery answers any version
+    case kynoplan_gnss_v0_Frame_get_capabilities_tag: // discovery answers any version, so a newer client learns the range
         startPlain(rid, kynoplan_gnss_v0_Frame_capabilities_tag);
         fillCapabilities(availability(), tx_.body.capabilities);
         sendPlain();
@@ -268,6 +292,8 @@ void ProtocolEngine::handlePlain(uint32_t now)
         tx_.body.error.supported_version_min = PROTOCOL_VERSION_MIN;
         tx_.body.error.supported_version_max = PROTOCOL_VERSION_MAX;
         sendPlain();
+        if (isEnrollmentStep(rx_.which_body))
+            enrollment_.onMalformedStep(); // 6.2: a refused step ends the attempt
         return;
     }
     switch (rx_.which_body) {
@@ -300,7 +326,7 @@ void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v0_AuthorizationStatu
         shortKeyId(store_.identityPublic(), s.device_id.bytes);
     }
     s.lockout_remaining_ms = store_.lockoutRemainingS(clock_.uptimeS()) * 1000u;
-    if (live_)
+    if (live_) // also while streaming: plaintext status never tells an observer that positions flow
         s.session_state = kynoplan_gnss_v0_SessionState_SESSION_STATE_ESTABLISHED;
     else if (pending_.active)
         s.session_state = kynoplan_gnss_v0_SessionState_SESSION_STATE_HANDSHAKE;
@@ -312,6 +338,8 @@ void ProtocolEngine::handleEnrollment()
     if (!acceptsAuthRequests()) {
         stage_ = RejectStage::AVAILABILITY;
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE);
+        if (isEnrollmentStep(rx_.which_body))
+            enrollment_.onMalformedStep(); // 6.2: a refused step ends the attempt
         return;
     }
     kynoplan_gnss_v0_ErrorCode code;
@@ -355,19 +383,20 @@ void ProtocolEngine::handleHello(uint32_t now)
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
         return;
     }
-    if (!crypto::p256PublicKeyValid(hello.client_ephemeral_key.bytes, PUBLIC_KEY_BYTES)) {
-        stage_ = RejectStage::VALIDATE_POINT;
-        sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
-        return;
-    }
+    // The throttles come before the point validation, so it never runs more often than they allow (7.4).
     if (helloFailures_ >= HANDSHAKE_FAILURES_MAX) {
         stage_ = RejectStage::RATE_LIMIT;
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED); // no retry_after_ms: reconnect required (7.4)
         return;
     }
-    if (helloSpaced_ && !Throttle::deadlinePassedAt(now, helloAllowedAtMs_)) {
+    if (helloSpaced_) { // expireTimers() just cleared it if the spacing has passed
         stage_ = RejectStage::RATE_LIMIT;
-        sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, helloAllowedAtMs_ - now);
+        sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, HELLO_MIN_INTERVAL_MS - (now - helloAtMs_));
+        return;
+    }
+    if (!crypto::p256PublicKeyValid(hello.client_ephemeral_key.bytes, PUBLIC_KEY_BYTES)) {
+        stage_ = RejectStage::VALIDATE_POINT;
+        sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
         return;
     }
 
@@ -407,7 +436,7 @@ void ProtocolEngine::handleHello(uint32_t now)
     p.active = true;
     p.expiresAtMs = now + HANDSHAKE_EXPIRES_MS;
     helloSpaced_ = true;
-    helloAllowedAtMs_ = now + HELLO_MIN_INTERVAL_MS;
+    helloAtMs_ = now;
 
     startPlain(rid, kynoplan_gnss_v0_Frame_device_challenge_tag);
     kynoplan_gnss_v0_DeviceChallenge &dc = tx_.body.device_challenge;

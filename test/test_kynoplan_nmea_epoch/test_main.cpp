@@ -13,10 +13,14 @@
 //    (7 / M), simulation (8 / S) and no-fix mode N are positions the receiver did not measure, and a client that
 //    records them as fixes stores invented tracks;
 //  - GGA carries no date, so its date is carried from the last RMC, including across midnight and a year end, where the
-//    GGA of 00:00:00 can arrive before (or without) the RMC that carries the new date. Only a status-A RMC sets the
-//    carried date (a void RMC may carry the receiver's default date), and an RMC date must exist in the calendar and
-//    fall inside MIN_DATE_YEAR..MAX_DATE_YEAR, else it is no date at all;
-//  - GGA quality outside NMEA's 0..8 reads as 0 (absent), never as a quality the client must interpret;
+//    GGA of 00:00:00 can arrive before (or without) the RMC that carries the new date. Only a status-A RMC dates an
+//    epoch or sets the carried date (a void RMC may carry the receiver's default date, so its own epoch gets the
+//    carried date or none), and an RMC date must exist in the calendar and fall inside MIN_DATE_YEAR..MAX_DATE_YEAR,
+//    else it is no date at all;
+//  - GGA quality outside NMEA's 0..8, or an empty quality field, is absent (hasGgaQuality false, 0), never a quality
+//    the client must interpret; a reported 0 is present;
+//  - against TinyGPS++ on the same bytes: a measured fix gives the same values; the differences are intended and each
+//    pinned (dead reckoning, quality 9, a void RMC's date, a field left empty by the next sentence);
 //  - coordinates, speed and course are converted with integer math, so the record carries exactly the precision the
 //    NMEA digits do - no float rounding of 1e-7 degree positions;
 //  - corrupt input (bad checksum, malformed fields, overlong or truncated lines) is dropped and counted, and the parser
@@ -28,17 +32,25 @@
 // "quality > 0" rule); GGA-only epochs dated on the previous day after midnight, or undated; float-rounded lat/lon;
 // dropped checksum verification; parser state lost between feed() calls; the timeout firing one ms late or early, or
 // firing inside feed() on a split drain; a void RMC's default date dating later epochs; Feb 30 or a 1980 receiver
-// default accepted as a date; GGA quality 9 passed through;
+// default accepted as a date; GGA quality 9 passed through; a void RMC's default date reported as a NO_FIX fix time
+// (cold start: a plausible but wrong fix_utc_ms); an empty or 9 quality reported as a present 0; a parsing change that
+// silently departs from what Meshtastic's own GPS path reads from the same sentences;
 // a stuck parser after an overlong line; decimation choosing the wrong seconds.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
-// case instead: NmeaEpochAssembler must not be linked into an unflagged build. That pins the module's flag-only guards;
+// case instead: NmeaEpochAssembler must not be linked into an unflagged build (probed through a mangled symbol, which
+// the flagged suite proves resolves). That pins the module's flag-only guards;
 // the regression guarded is the module creeping back into every unflagged env, as it did when its guards also accepted
 // PIO_UNIT_TESTING. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
+
+// Mangled name of kynoplan::selectForPeriod(const GnssEpoch &, uint32_t).
+extern "C" void kpProbeSelectForPeriod() __asm__("_ZN8kynoplan15selectForPeriodERKNS_9GnssEpochEj") __attribute__((weak));
+
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/NmeaEpochAssembler.h"
+#include <TinyGPS++.h>
 #include <cstdio>
 #include <cstdlib>
 #include <stdint.h>
@@ -321,8 +333,29 @@ static void test_gga_quality_above_8_reads_as_absent(void)
 {
     const GnssEpoch e = pairWith(9, 'A');
     TEST_ASSERT_EQUAL_UINT8(0, e.ggaQuality);
+    TEST_ASSERT_FALSE(e.hasGgaQuality);
+    TEST_ASSERT_TRUE(e.hasGga);
     TEST_ASSERT_FALSE(e.valid);
     TEST_ASSERT_EQUAL_UINT8(8, pairWith(8, 'A').ggaQuality);
+    TEST_ASSERT_TRUE(pairWith(8, 'A').hasGgaQuality);
+}
+
+// The stream sends gga_quality only when present: an empty quality field is absent like a 9, a reported 0 is present.
+static void test_gga_quality_presence_empty_9_and_0(void)
+{
+    NmeaEpochAssembler a;
+    feedStr(a, nmea("GNGGA,123519.00,4807.038247,N,01131.000000,E,,12,0.90,545.40,M,46.90,M,,"), 0);
+    feedStr(a, rmc("123519.00"), 20);
+    std::vector<GnssEpoch> v = drain(a);
+    TEST_ASSERT_EQUAL_UINT32(1, v.size());
+    TEST_ASSERT_TRUE(v[0].hasGga);
+    TEST_ASSERT_FALSE(v[0].hasGgaQuality);
+    TEST_ASSERT_FALSE(v[0].valid);
+    TEST_ASSERT_TRUE(v[0].hasSats); // the other GGA fields are kept
+    const GnssEpoch zero = pairWith(0, 'A');
+    TEST_ASSERT_TRUE(zero.hasGgaQuality);
+    TEST_ASSERT_EQUAL_UINT8(0, zero.ggaQuality);
+    TEST_ASSERT_FALSE(single(rmc("123519.00")).hasGgaQuality); // no GGA at all
 }
 
 static void test_mode_N_with_good_data_is_not_valid(void)
@@ -366,7 +399,7 @@ static void test_time_without_fix_is_emitted_invalid(void)
     TEST_ASSERT_FALSE(v[0].hasPosition);
     TEST_ASSERT_FALSE(v[0].hasSpeed);
     TEST_ASSERT_FALSE(v[0].hasCourse);
-    TEST_ASSERT_TRUE(v[0].hasDate);
+    TEST_ASSERT_FALSE(v[0].hasDate); // a void RMC's date is the receiver's guess (no status-A date to carry yet)
     TEST_ASSERT_EQUAL_UINT16(9999, v[0].hdopX100);
     TEST_ASSERT_EQUAL_INT('N', v[0].rmcMode);
     TEST_ASSERT_EQUAL_UINT32(0, a.stats().badSentences);
@@ -607,8 +640,9 @@ static void test_small_backward_step_leaves_date_unknown(void)
     TEST_ASSERT_FALSE(v[1].hasDate);
 }
 
-// A void RMC before the first fix carries whatever date the receiver defaults to. It dates its own NO_FIX epoch, but
-// must not become the date later GGA-only epochs inherit; an earlier status-A date stays the carried one.
+// A void RMC before the first fix carries whatever date the receiver defaults to (an AG3335 at cold start sends a
+// plausible in-window one). It dates neither its own NO_FIX epoch nor later GGA-only epochs; an earlier status-A date
+// stays the carried one, also for the void RMC's own epoch.
 static void test_void_rmc_date_does_not_date_later_epochs(void)
 {
     constexpr uint32_t T = NmeaEpochAssembler::DEFAULT_TIMEOUT_MS;
@@ -619,7 +653,7 @@ static void test_void_rmc_date_does_not_date_later_epochs(void)
     a.poll(1000 + T);
     std::vector<GnssEpoch> v = drain(a);
     TEST_ASSERT_EQUAL_UINT32(2, v.size());
-    TEST_ASSERT_TRUE(v[0].hasDate); // its own date, as SPEC 9.3 lets a NO_FIX carry fix_utc_ms
+    TEST_ASSERT_FALSE(v[0].hasDate); // no fix_utc_ms from a void RMC's date
     TEST_ASSERT_FALSE(v[1].hasDate);
 
     NmeaEpochAssembler b;
@@ -631,6 +665,8 @@ static void test_void_rmc_date_does_not_date_later_epochs(void)
     b.poll(2000 + T);
     v = drain(b);
     TEST_ASSERT_EQUAL_UINT32(3, v.size());
+    TEST_ASSERT_TRUE(v[1].hasDate && v[1].dateCarried); // the void RMC's 2025 date replaced by the carried one
+    TEST_ASSERT_EQUAL_INT64(DAY_2026_11_27 * MS_PER_DAY + tod(12, 35, 20), v[1].fixUtcMs);
     TEST_ASSERT_TRUE(v[2].hasDate && v[2].dateCarried);
     TEST_ASSERT_EQUAL_INT64(DAY_2026_11_27 * MS_PER_DAY + tod(12, 35, 21), v[2].fixUtcMs);
 }
@@ -797,6 +833,109 @@ static void test_selectForPeriod_without_date_uses_time_of_day(void)
     TEST_ASSERT_FALSE(selectForPeriod(e, 5000));
 }
 
+// --- cross-check with TinyGPS++, the parser Meshtastic's GPS thread uses on the same bytes ---
+
+void tinyFeed(TinyGPSPlus &t, const std::string &s)
+{
+    for (char c : s)
+        t.encode(c);
+}
+
+int32_t tinyE7(const RawDegrees &d)
+{
+    const int64_t v = (int64_t)d.deg * 10000000 + (d.billionths + 50) / 100;
+    return (int32_t)(d.negative ? -v : v);
+}
+
+GnssEpoch onlyEpoch(NmeaEpochAssembler &a)
+{
+    a.poll(NmeaEpochAssembler::DEFAULT_TIMEOUT_MS * 10);
+    std::vector<GnssEpoch> v = drain(a);
+    TEST_ASSERT_EQUAL_UINT32(1, v.size());
+    return v[0];
+}
+
+// A measured fix: both parsers read the same values from the same sentences - time, date, position (to 1e-7 degree;
+// TinyGPS++ keeps billionths), altitude, geoid separation, HDOP, satellites, quality, course and speed (TinyGPS++
+// keeps knots x 100, so the mm/s are compared after the same conversion).
+static void test_tinygps_crosscheck_measured_fix_agrees(void)
+{
+    const std::string s =
+        gga("123519.00", "4807.038247,S,01131.000000,W") + rmc("123519.00", "271126", "4807.038247,S,01131.000000,W");
+    NmeaEpochAssembler a;
+    TinyGPSPlus t;
+    feedStr(a, s, 0);
+    tinyFeed(t, s);
+    const GnssEpoch e = onlyEpoch(a);
+    TEST_ASSERT_TRUE(e.valid && t.location.isValid() && t.date.isValid() && t.time.isValid());
+    TEST_ASSERT_EQUAL_UINT32(tod(t.time.hour(), t.time.minute(), t.time.second(), t.time.centisecond() * 10), e.utcTodMs);
+    TEST_ASSERT_EQUAL_UINT16(2026, t.date.year());
+    TEST_ASSERT_EQUAL_INT64(DAY_2026_11_27 * MS_PER_DAY + e.utcTodMs, e.fixUtcMs);
+    TEST_ASSERT_INT32_WITHIN(1, tinyE7(t.location.rawLat()), e.latE7);
+    TEST_ASSERT_INT32_WITHIN(1, tinyE7(t.location.rawLng()), e.lonE7);
+    TEST_ASSERT_TRUE(e.latE7 < 0 && e.lonE7 < 0);
+    TEST_ASSERT_EQUAL_INT32(t.altitude.value(), e.altMslCm);
+    TEST_ASSERT_EQUAL_INT32(t.geoidHeight.value(), e.geoidSepCm);
+    TEST_ASSERT_EQUAL_UINT32(t.hdop.value(), e.hdopX100);
+    TEST_ASSERT_EQUAL_UINT32(t.satellites.value(), e.satsUsed);
+    TEST_ASSERT_EQUAL_UINT8(t.fixQuality(), e.ggaQuality);
+    TEST_ASSERT_EQUAL_UINT32(t.course.value(), e.courseCdeg);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)(((uint64_t)t.speed.value() * 1852 + 180) / 360), e.speedMmS);
+}
+
+// The intended differences, each a SPEC 9.3 rule TinyGPS++ (built for Meshtastic's position reports) does not apply:
+//  1. dead reckoning (quality 6, mode E): TinyGPS++ commits a location for any quality > 0; here it is no fix;
+//  2. quality 9 (outside NMEA 0..8): TinyGPS++ reports 9; here it is absent;
+//  3. a void RMC's date: TinyGPS++ takes it; here it is no date (the receiver's default at cold start);
+//  4. a field the next sentence leaves empty: TinyGPS++ keeps the old value valid; here each epoch has only its own.
+static void test_tinygps_crosscheck_intended_differences(void)
+{
+    NmeaEpochAssembler a;
+    TinyGPSPlus t;
+    std::string s = gga("123519.00", LATLON, 6) + rmc("123519.00", "271126", LATLON, "22.40", "84.40", 'A', 'E');
+    feedStr(a, s, 0);
+    tinyFeed(t, s);
+    TEST_ASSERT_TRUE(t.location.isValid());
+    TEST_ASSERT_EQUAL_UINT8(6, t.fixQuality());
+    TEST_ASSERT_FALSE(onlyEpoch(a).valid);
+
+    NmeaEpochAssembler b;
+    TinyGPSPlus u;
+    s = gga("123519.00", LATLON, 9) + rmc("123519.00");
+    feedStr(b, s, 0);
+    tinyFeed(u, s);
+    TEST_ASSERT_EQUAL_UINT8(9, u.fixQuality());
+    TEST_ASSERT_FALSE(onlyEpoch(b).hasGgaQuality);
+
+    NmeaEpochAssembler c;
+    TinyGPSPlus w;
+    s = gga("123519.00", LATLON, 0) + rmc("123519.00", "010125", LATLON, "0.00", "0.00", 'V', 'N');
+    feedStr(c, s, 0);
+    tinyFeed(w, s);
+    TEST_ASSERT_TRUE(w.date.isValid());
+    TEST_ASSERT_EQUAL_UINT16(2025, w.date.year());
+    TEST_ASSERT_FALSE(onlyEpoch(c).hasDate);
+
+    NmeaEpochAssembler d;
+    TinyGPSPlus x;
+    s = gga("123519.00") + rmc("123519.00") + nmea("GNGGA,123520.00,4807.038247,N,01131.000000,E,1,12,0.90,,M,46.90,M,,") +
+        rmc("123520.00");
+    feedStr(d, s, 0);
+    tinyFeed(x, s);
+    std::vector<GnssEpoch> v = drain(d);
+    TEST_ASSERT_EQUAL_UINT32(2, v.size());
+    TEST_ASSERT_TRUE(x.altitude.isValid());
+    TEST_ASSERT_EQUAL_INT32(54540, x.altitude.value()); // the 12:35:19 altitude, still reported at 12:35:20
+    TEST_ASSERT_TRUE(v[0].hasAltitude);
+    TEST_ASSERT_FALSE(v[1].hasAltitude);
+}
+
+// The mangled name probed by the unflagged case resolves in this build.
+static void test_unflagged_probe_symbol_resolves_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeSelectForPeriod != nullptr);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -812,6 +951,7 @@ void setup()
     RUN_TEST(test_manual_quality7_is_not_valid);
     RUN_TEST(test_simulator_quality8_is_not_valid);
     RUN_TEST(test_gga_quality_above_8_reads_as_absent);
+    RUN_TEST(test_gga_quality_presence_empty_9_and_0);
     RUN_TEST(test_mode_N_with_good_data_is_not_valid);
     RUN_TEST(test_validity_quality_and_mode_boundaries);
     RUN_TEST(test_time_without_fix_is_emitted_invalid);
@@ -839,6 +979,9 @@ void setup()
     RUN_TEST(test_selectForPeriod_2000_selects_even_seconds);
     RUN_TEST(test_selectForPeriod_5000_selects_every_fifth_second);
     RUN_TEST(test_selectForPeriod_without_date_uses_time_of_day);
+    RUN_TEST(test_tinygps_crosscheck_measured_fix_agrees);
+    RUN_TEST(test_tinygps_crosscheck_intended_differences);
+    RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     exit(UNITY_END());
 }
 
@@ -846,13 +989,7 @@ void loop() {}
 
 #else // !KYNOPLAN_GNSS_STREAM
 
-// Weak references: they resolve to null unless the module objects are linked into this binary.
 #include <unity.h>
-namespace kynoplan
-{
-struct GnssEpoch;
-bool selectForPeriod(const GnssEpoch &epoch, uint32_t periodMs) __attribute__((weak));
-} // namespace kynoplan
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -860,7 +997,7 @@ void tearDown(void) {}
 // selectForPeriod() lives in NmeaEpochAssembler.cpp, so it is linked exactly when the assembler is.
 static void test_nmea_epoch_assembler_not_linked_without_flag(void)
 {
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::selectForPeriod == nullptr, "NmeaEpochAssembler linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeSelectForPeriod == nullptr, "NmeaEpochAssembler linked into an unflagged build");
 }
 
 void setup()

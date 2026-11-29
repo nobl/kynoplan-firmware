@@ -17,7 +17,9 @@
 //    version, counter, ciphertext length, decrypt, padding, decode, direction) except a session_id mismatch, which is
 //    dropped without effect; a success resets the count and the third consecutive failure ends the session. A
 //    rejection moves no counter: the last accepted counter only advances after the direction check, so a frame that
-//    decrypts but fails later can be followed by a valid frame with the same counter;
+//    decrypts but fails later can be followed by a valid frame with the same counter. A secure frame the Frame codec
+//    already refused (too large to decode, negative.json ciphertext_177) counts the same way through
+//    countUndecodable(), which does nothing without a session;
 //  - SPEC 8.4 direction and SPEC 12: a known body of the other direction is refused at stage direction, a body this
 //    version does not know reaches the engine (which answers UNSUPPORTED_MESSAGE); a sender refuses to seal a body of
 //    the other direction or no body at all, without spending a counter;
@@ -25,7 +27,8 @@
 //    ends (explicitly, by three failures, by counter exhaustion, by begin() of a new session, by destruction), and
 //    no plaintext stays in the channel's scratch after a seal or an open.
 //
-// Regressions guarded: off-by-one padding (a 159-byte message refused, a 160-byte one accepted); stripping 0x80 or
+// Regressions guarded: an undecodable secure frame not counted (unlimited free probes of a live session) or ending a
+// session early; off-by-one padding (a 159-byte message refused, a 160-byte one accepted); stripping 0x80 or
 // zeros from inside the message; a counter starting at 0 (proto3 omits it and the frame shrinks to 190 bytes); replay
 // accepted; a 32-bit counter truncation; a session that keeps sealing past 2^31-1 and so reuses a nonce after a
 // wrap; a session_id mismatch counted (any BLE peer could end a session without knowing its id) or resetting the
@@ -33,11 +36,16 @@
 // then rejected; key material left in RAM after teardown; decrypted plaintext left behind in member scratch.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
-// case instead: SecureChannel and Transcripts must not be linked into an unflagged build. That pins their flag-only
-// guards; the regression guarded is the module creeping back into every unflagged env. The full suite runs in
-// [env:coverage-kynoplan].
+// case instead: SecureChannel and Transcripts must not be linked into an unflagged build (probed through mangled
+// symbols, which the flagged suite proves resolve). That pins their flag-only guards; the regression guarded is the
+// module creeping back into every unflagged env. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
+
+// Mangled names of kynoplan::unpadMessage() (SecureChannel.cpp) and kynoplan::envelopeNonce() (Transcripts.cpp).
+extern "C" void kpProbeUnpadMessage() __asm__("_ZN8kynoplan12unpadMessageEPKhRm") __attribute__((weak));
+extern "C" void kpProbeEnvelopeNonce() __asm__("_ZN8kynoplan13envelopeNonceENS_9DirectionEjmPh") __attribute__((weak));
+
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/SecureChannel.h"
 #include <cstdlib>
@@ -378,6 +386,29 @@ static void test_three_consecutive_failures_end_session_and_wipe_keys(void)
     expectStage("session_check", openStage(device, sealed(client, keepAlive(2))));
 }
 
+// 8.4: a secure frame the Frame codec refused (negative.json ciphertext_177) is a decode-stage failure of the session:
+// countUndecodable() counts it like any open() failure, a success resets it, the third ends the session and wipes the
+// keys; without a session it does nothing.
+static void test_countUndecodable_counts_towards_the_failure_limit(void)
+{
+    SecureChannel device, client;
+    device.countUndecodable();
+    TEST_ASSERT_EQUAL_UINT32(0, device.consecutiveFailures());
+    startPair(device, client);
+    device.countUndecodable();
+    device.countUndecodable();
+    TEST_ASSERT_EQUAL_UINT32(2, device.consecutiveFailures());
+    expectStage("none", openStage(device, sealed(client, keepAlive(1))));
+    TEST_ASSERT_EQUAL_UINT32(0, device.consecutiveFailures());
+    device.countUndecodable();
+    expectStage("decrypt", openStage(device, tampered(sealed(client, keepAlive(2)))));
+    TEST_ASSERT_TRUE(device.active());
+    device.countUndecodable();
+    TEST_ASSERT_FALSE(device.active());
+    TEST_ASSERT_FALSE(holdsKey(device, K_C2D));
+    TEST_ASSERT_FALSE(holdsKey(device, K_D2C));
+}
+
 static void test_success_resets_failure_count(void)
 {
     SecureChannel device, client;
@@ -610,6 +641,13 @@ static void test_no_plaintext_left_in_scratch_after_seal_or_open(void)
     TEST_ASSERT_FALSE(containsBytes(&device, sizeof(device), MARK, KEY_ID_BYTES - 1));
 }
 
+// The flagged half of the unflagged probe: the mangled names it checks are the real symbols.
+static void test_unflagged_probe_symbols_resolve_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeUnpadMessage != nullptr);
+    TEST_ASSERT_TRUE(&kpProbeEnvelopeNonce != nullptr);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -633,6 +671,8 @@ void setup()
     RUN_TEST(test_begin_refuses_zero_id_or_version_and_restarts_counters);
     RUN_TEST(test_end_and_destructor_wipe_both_keys);
     RUN_TEST(test_no_plaintext_left_in_scratch_after_seal_or_open);
+    RUN_TEST(test_countUndecodable_counts_towards_the_failure_limit);
+    RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }
 
@@ -640,25 +680,16 @@ void loop() {}
 
 #else // !KYNOPLAN_GNSS_STREAM
 
-// Weak references: they resolve to null unless the module objects are linked into this binary.
-#include <stddef.h>
-#include <stdint.h>
 #include <unity.h>
-namespace kynoplan
-{
-enum class Direction : uint8_t;
-bool unpadMessage(const uint8_t *in, size_t &len) __attribute__((weak));
-void envelopeNonce(Direction dir, uint32_t sessionId, uint64_t counter, uint8_t *out) __attribute__((weak));
-} // namespace kynoplan
 
 void setUp(void) {}
 void tearDown(void) {}
 
-// unpadMessage() lives in SecureChannel.cpp and envelopeNonce() in Transcripts.cpp.
+// The probes resolve to null unless the module objects are linked into this binary.
 static void test_secure_channel_not_linked_without_flag(void)
 {
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::unpadMessage == nullptr, "SecureChannel linked into an unflagged build");
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::envelopeNonce == nullptr, "Transcripts linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeUnpadMessage == nullptr, "SecureChannel linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeEnvelopeNonce == nullptr, "Transcripts linked into an unflagged build");
 }
 
 void setup()

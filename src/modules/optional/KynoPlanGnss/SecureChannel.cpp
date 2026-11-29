@@ -139,6 +139,12 @@ bool SecureChannel::reject(RejectStage stage, kynoplan_gnss_v0_SecureMessage &ou
     return false;
 }
 
+void SecureChannel::countUndecodable()
+{
+    if (active() && ++failures_ >= ENVELOPE_FAILURES_MAX)
+        end();
+}
+
 bool SecureChannel::open(const kynoplan_gnss_v0_Frame &frame, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why)
 {
     if (!active())

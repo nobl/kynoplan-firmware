@@ -97,28 +97,3 @@ PB_BIND(kynoplan_gnss_v0_StreamSample, kynoplan_gnss_v0_StreamSample, AUTO)
 
 
 PB_BIND(kynoplan_gnss_v0_Error, kynoplan_gnss_v0_Error, AUTO)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

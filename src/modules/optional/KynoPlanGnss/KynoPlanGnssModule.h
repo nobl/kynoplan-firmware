@@ -12,9 +12,8 @@
 #include "mesh/SinglePortModule.h"
 #include <atomic>
 
-// Glue between the device and ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): port-300 frames from the BLE PhoneAPI reach
-// handleReceived() on the BLE task, which only copies them into the mailbox; runOnce(), the GPS drain hooks and the
-// button hook (all main loop) do everything else. Responses go to the phone only (MeshService::sendToPhone).
+// Device glue for ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): the BLE task only copies port-300 frames into the mailbox;
+// runOnce() and the GPS and button hooks (main loop) do the rest. Responses go to the phone only.
 class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThread
 {
   public:

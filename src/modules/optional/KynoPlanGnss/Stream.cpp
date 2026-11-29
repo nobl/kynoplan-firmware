@@ -39,9 +39,12 @@ kynoplan_gnss_v0_ReceiverState Stream::receiverState(uint32_t nowMs, Availabilit
 
 void Stream::onEpoch(const GnssEpoch &e, Availability availability)
 {
+    const bool counterBack = haveEpoch_ && e.epochCounter - lastEpochCounter_ - 1 >= 0x80000000u; // not after the last
     if (running() && !baseKnown_) { // no epoch seen before StartStream: this one is the stream's first
         epochBase_ = e.epochCounter - 1;
         baseKnown_ = true;
+    } else if (running() && counterBack) { // the assembler restarted its count: the stream's epoch_counter continues
+        epochBase_ = e.epochCounter - streamEpochCounter_ - 1;
     }
     haveEpoch_ = true;
     lastEpochValid_ = e.valid;
@@ -74,7 +77,7 @@ void Stream::onEpoch(const GnssEpoch &e, Availability availability)
     s.sats_used = e.satsUsed;
     s.has_hdop_x100 = e.hasHdop;
     s.hdop_x100 = e.hdopX100;
-    s.has_gga_quality = e.hasGga;
+    s.has_gga_quality = e.hasGgaQuality;
     s.gga_quality = e.ggaQuality;
     if (e.valid) { // a measured fix always has its position (NmeaEpochAssembler)
         s.kind = kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX;
@@ -190,6 +193,20 @@ Stream::Take Stream::takePending(uint32_t nowMs, kynoplan_gnss_v0_StreamSample &
 void Stream::sampleSent()
 {
     hasPending_ = false;
+}
+
+void Stream::dropExpired(uint32_t nowMs)
+{
+    if (hasPending_ && nowMs - pending_.device_ms > SAMPLE_EXPIRY_MS) {
+        hasPending_ = false;
+        dropped_++;
+    }
+}
+
+uint32_t Stream::msUntilExpiry(uint32_t nowMs) const
+{
+    const uint32_t age = nowMs - pending_.device_ms;
+    return age > SAMPLE_EXPIRY_MS ? 0 : SAMPLE_EXPIRY_MS + 1 - age;
 }
 
 void Stream::stop(uint32_t nowMs, Availability availability)

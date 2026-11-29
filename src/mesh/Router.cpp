@@ -1727,7 +1727,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
         shouldIgnoreNonstandardPorts = true;
 #endif
 #if defined(KYNOPLAN_GNSS_STREAM)
-        // The BLE client's own KynoPlan request still reaches the module, which answers REBROADCAST_MODE (Q1)
+        // The BLE client's own KynoPlan request still reaches the module, which answers REBROADCAST_MODE (SPEC 4.2)
         if (src == RX_SRC_USER && kynoplanGnssPortPacket(*p))
             shouldIgnoreNonstandardPorts = false;
 #endif

@@ -20,11 +20,8 @@ namespace kynoplan
 // 4.3 X1 Capabilities for the given availability.
 void fillCapabilities(Availability availability, kynoplan_gnss_v0_Capabilities &out);
 
-// Top-level dispatcher (SPEC 3.6-3.8, 4, 5, 6, 7, 8, 12): pre-session requests, enrollment, the handshake with its
-// per-connection throttles, one live session with keep-alive, List/Revoke/Rotate/EndSession and the 8.7 retransmit cache,
-// and the session's stream (9). Main loop only. Entropy draw order per ClientHello: random(4) session_id (big-endian;
-// redrawn while 0 or the live id), random(16) device_nonce, ephemeralKeyPair(); per BeginEnrollment see Enrollment; per
-// new stream see Stream.
+// SPEC 3.6-3.8, 4-9, 12: pre-session requests, enrollment, the throttled handshake, one session and its stream; main loop.
+// Draws per ClientHello: random(4) session_id (big-endian, redrawn while 0 or live), random(16) nonce, ephemeralKeyPair().
 class ProtocolEngine
 {
   public:
@@ -50,9 +47,8 @@ class ProtocolEngine
         applyFactoryReset();
         stream_.onEpoch(e, availability());
     }
-    // Timers, store countdown, signals, the stream heartbeat and the sample hand-off (9.6: only while the phone queue
-    // is empty); returns ms until the next deadline or LED edge (at most 1000; 20 while a sample is pending, at most
-    // 250 while a stream runs).
+    // Timers, store tick, signals, heartbeat, sample hand-off (9.6: phone queue empty) and expiry; ms until the next due
+    // time: at most 10000 idle, 250 while streaming, 20 (or the expiry, if nearer) while a sample is pending.
     uint32_t poll();
     // True from StartStream until StopStream or the session end (9.2: the receiver stays awake while streaming). The
     // glue kicks the GPS thread on its false -> true edge.
@@ -144,8 +140,8 @@ class ProtocolEngine
     bool haveConnGen_ = false;
     uint32_t connGen_ = 0;
     uint32_t helloFailures_ = 0;
-    bool helloSpaced_ = false; // a Hello was answered and helloAllowedAtMs_ applies
-    uint32_t helloAllowedAtMs_ = 0;
+    bool helloSpaced_ = false; // a Hello was answered at helloAtMs_; cleared once the spacing has passed
+    uint32_t helloAtMs_ = 0;
 
     Pending pending_ = {};
 

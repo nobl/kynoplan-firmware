@@ -27,7 +27,14 @@
 //    than 3000 ms pass without an epoch or a heartbeat (3000 no, 3001 yes, then every 3001 ms), receiver_state SILENT,
 //    or OFF with NO_GNSS (Q10: the stream continues and reports the new availability);
 //  - SPEC 9.3 expiry: a sample 1500 ms old at encryption is sent with age_ms 1500, at 1501 it is dropped and counted
-//    and uses no envelope counter; no sent sample is ever stale (age_ms > 2000);
+//    and uses no envelope counter; no sent sample is ever stale (age_ms > 2000); a sample held back by the queue is
+//    dropped the moment it expires, and poll() aims at that moment when it is nearer than 20 ms;
+//  - send failures: sendFrame() false leaves the sample pending (no sampleSent()) and it is resent under the next
+//    counter (one counter gap, no loss); a link that is down seals nothing; a failed StopStream hand-off counts the
+//    sample as dropped;
+//  - SPEC 9.4 epoch_counter continues when the assembler restarts its count mid-stream; gga_quality is present only
+//    when the GGA carried a defined quality; the plaintext AuthorizationStatus stays ESTABLISHED while streaming (owner
+//    decision, contract #29);
 //  - SPEC 9.6 backpressure: nothing is handed off while the phone queue is occupied, at most one sample is pending, a
 //    newer one replaces it (dropped_total + 1, counted once even if the replaced one had expired), dropped_total is
 //    carried by every sample and the status; StopStream hands a pending sample off before STOPPED whatever the queue
@@ -35,7 +42,7 @@
 //  - SPEC 3.6b / 9.7: KeepAlive gets no response while STARTING or STREAMING, an Ack while STOPPED;
 //  - design 2.4: the median epoch interval over the last 15 epochs of the stream (0 with fewer than 2), receiver_state
 //    UNKNOWN before any epoch, FIX / ACQUIRING per the last epoch, SILENT after 3000 ms without one; poll() returns 20
-//    while a sample is pending and at most 250 while streaming; epochs without a session send nothing;
+//    while a sample is pending, at most 250 while streaming and 10000 idle; epochs without a session send nothing;
 //  - the four stream rules of kynoplan-protocol #24 (v0.1.3 clarification), each stated and tested explicitly:
 //    (1) a RECEIVER_SILENT heartbeat is never a fix: none of lat_e7, lon_e7, alt_msl_cm, geoid_sep_cm, speed_mm_s,
 //        course_cdeg, fix_utc_ms, sats_used, hdop_x100, gga_quality, even right after a full NEW_FIX; it repeats the
@@ -66,7 +73,10 @@
 // that copies the last fix's position, time or satellites, advances epoch_counter, counts as an epoch or refreshes the
 // receiver's last-epoch time; a silence timer reset only by selected (not decimated) epochs, or not by epochs at all;
 // a heartbeat on every poll; an even median rounded up or taken as one middle value; an EndSession or a timeout that
-// leaves the session keys usable, so a later StartStream under them starts or changes a stream.
+// leaves the session keys usable, so a later StartStream under them starts or changes a stream. From the review: an
+// expired sample counted only when the queue frees; an unsent sample marked sent (lost) or not resent; a mid-stream
+// assembler restart silencing the stream; gga_quality reported as 0 when the receiver gave none; STREAMING leaked in
+// plaintext.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: Stream must not be linked into an unflagged build (probed through a mangled symbol, which the flagged
@@ -175,10 +185,16 @@ struct FakeEntropy : Entropy {
 struct FakeTransport : PhoneTransport {
     std::deque<Bytes> sent;
     bool queueFree = true; // false: a mesh packet occupies the shared phone queue
-    bool linkUp() override { return true; }
+    bool up = true;        // false: the BLE link is down or a link event is still unseen
+    int failSends = 0;     // the next n sendFrame() calls find no packet (nothing queued, false)
+    bool linkUp() override { return up; }
     bool queueEmpty() override { return queueFree; }
     bool sendFrame(const uint8_t *frame, size_t len) override
     {
+        if (failSends > 0) {
+            failSends--;
+            return false;
+        }
         sent.emplace_back(frame, frame + len);
         return true;
     }
@@ -514,7 +530,7 @@ GnssEpoch fixEpoch(int64_t fixUtcMs)
     e.satsUsed = 12;
     e.rmcStatus = 'A';
     e.rmcMode = 'A';
-    e.valid = e.hasGga = e.hasRmc = e.hasPosition = e.hasAltitude = e.hasGeoidSep = true;
+    e.valid = e.hasGga = e.hasGgaQuality = e.hasRmc = e.hasPosition = e.hasAltitude = e.hasGeoidSep = true;
     e.hasHdop = e.hasSats = e.hasSpeed = e.hasCourse = true;
     return e;
 }
@@ -865,7 +881,7 @@ static void test_no_fix_fields_never_position_altitude_speed_course(void)
 
     advance(1000);
     GnssEpoch e = noFixEpoch(NOON_MS + 2000); // nothing at all but the time
-    e.hasDate = e.hasGga = e.hasSats = e.hasHdop = false;
+    e.hasDate = e.hasGga = e.hasGgaQuality = e.hasSats = e.hasHdop = false;
     feedEpoch(e);
     s = pollSample();
     TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX, s.kind);
@@ -1544,7 +1560,7 @@ static void test_receiver_state_unknown_fix_acquiring_silent_off(void)
 // heartbeat deadline when that is nearer.
 static void test_poll_cadence_while_streaming(void)
 {
-    TEST_ASSERT_EQUAL_UINT32(1000, rig->engine.poll());
+    TEST_ASSERT_EQUAL_UINT32(10000, rig->engine.poll()); // idle: no 1 Hz wake
     startStream(1000);
     TEST_ASSERT_EQUAL_UINT32(250, rig->engine.poll());
     advance(2900);
@@ -1556,7 +1572,7 @@ static void test_poll_cadence_while_streaming(void)
     TEST_ASSERT_EQUAL_UINT32(250, rig->engine.poll());
     takeSample();
     stopStream();
-    TEST_ASSERT_EQUAL_UINT32(1000, rig->engine.poll());
+    TEST_ASSERT_EQUAL_UINT32(10000, rig->engine.poll());
 }
 
 // Epochs before any session, and after the session ended, change nothing on the wire.
@@ -1570,6 +1586,143 @@ static void test_epochs_without_session_send_nothing(void)
     }
     expectNothingSent();
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
+}
+
+// ---- review remediation: expiry while held back, send failures, counter restart, gga_quality presence, status
+
+// 9.3/9.6: a sample held back by an occupied queue is dropped and counted the moment it expires (age 1501), not when
+// the queue frees or a newer sample replaces it; poll() asks for 20 ms, or the expiry when that is nearer.
+static void test_expired_pending_dropped_while_held_back_poll_aims_at_expiry(void)
+{
+    startStream(1000);
+    rig->transport.queueFree = false;
+    advance(1000);
+    feedEpoch(fixEpoch(NOON_MS + 1000));
+    TEST_ASSERT_EQUAL_UINT32(20, rig->engine.poll());
+    advance(SAMPLE_EXPIRY_MS - 10);
+    TEST_ASSERT_EQUAL_UINT32(11, rig->engine.poll());
+    advance(10); // age 1500: still sendable
+    TEST_ASSERT_EQUAL_UINT32(1, rig->engine.poll());
+    TEST_ASSERT_TRUE(rig->engine.stream().hasPending());
+    advance(1);
+    TEST_ASSERT_EQUAL_UINT32(250, rig->engine.poll());
+    TEST_ASSERT_FALSE(rig->engine.stream().hasPending());
+    expectNothingSent();
+    Status st = getStatus();
+    TEST_ASSERT_EQUAL_UINT32(1, st.dropped_total);
+    TEST_ASSERT_EQUAL_UINT32(1, st.last_seq);
+}
+
+// sendFrame() false (no packet for the phone queue): the sealed sample is not sent, stays pending and goes out at the
+// next poll under the next counter - the failed seal spent one, so the client sees a counter gap and no sample loss.
+// A link that is down seals nothing at all (no gap) and the sample waits. StopStream whose hand-off fails counts the
+// sample as dropped, so STOPPED stays consistent (last_seq produced, dropped_total + 1).
+static void test_send_failure_or_link_down_keeps_sample_pending_stop_counts_failed_hand_off(void)
+{
+    startStream(1000);
+    advance(1000);
+    feedEpoch(fixEpoch(NOON_MS + 1000));
+    rig->transport.failSends = 1;
+    rig->engine.poll();
+    expectNothingSent();
+    TEST_ASSERT_TRUE(rig->engine.stream().hasPending()); // no sampleSent() for an unsent frame
+    advance(5);
+    rig->client.lastCounter++; // spent by the failed send
+    Sample s = pollSample();
+    TEST_ASSERT_EQUAL_UINT32(1, s.seq);
+    TEST_ASSERT_EQUAL_UINT32(5, s.age_ms);
+    TEST_ASSERT_EQUAL_UINT32(0, s.dropped_total);
+    TEST_ASSERT_FALSE(rig->engine.stream().hasPending());
+
+    rig->transport.up = false;
+    advance(1000);
+    feedEpoch(fixEpoch(NOON_MS + 2000));
+    rig->engine.poll();
+    expectNothingSent();
+    TEST_ASSERT_TRUE(rig->engine.stream().hasPending());
+    rig->transport.up = true;
+    s = pollSample(); // openNext() checks the counter is the next one: nothing was sealed while the link was down
+    TEST_ASSERT_EQUAL_UINT32(2, s.seq);
+
+    rig->transport.queueFree = false;
+    advance(1000);
+    feedEpoch(fixEpoch(NOON_MS + 3000));
+    rig->engine.poll();
+    rig->transport.failSends = 1;
+    SecureMessage stop = msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag);
+    send(stop);
+    rig->client.lastCounter++; // the failed hand-off
+    SecureMessage r = openNext();
+    TEST_ASSERT_EQUAL_UINT32(stop.request_id, r.request_id);
+    expectNothingSent();
+    Status st = expectStatus(r);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.state);
+    TEST_ASSERT_EQUAL_UINT32(3, st.last_seq);
+    TEST_ASSERT_EQUAL_UINT32(1, st.dropped_total);
+    TEST_ASSERT_FALSE(rig->engine.stream().hasPending());
+}
+
+// 9.4: epoch_counter counts the stream's epochs, not the assembler's: when NmeaEpochAssembler::reset() restarts its
+// count at 1 mid-stream, the stream's epoch_counter continues (4, 5) instead of every later epoch being taken for a
+// pre-stream one (no sample at all until the assembler caught up with the old base).
+static void test_epoch_counter_continues_across_an_assembler_restart(void)
+{
+    startStream(1000);
+    TEST_ASSERT_EQUAL_UINT32(3, runSeconds(NOON_MS + 1000, 3).size());
+    NmeaEpochAssembler restarted; // the glue's assembler after reset()
+    for (uint32_t i = 0; i < 2; i++) {
+        advance(1000);
+        char t[16], b[160];
+        snprintf(t, sizeof(t), "1200%02u.00", (unsigned)(4 + i));
+        snprintf(b, sizeof(b), "GNGGA,%s,4807.038247,N,01131.000000,E,1,12,0.90,545.40,M,46.90,M,,", t);
+        std::string sentences = nmea(b);
+        snprintf(b, sizeof(b), "GNRMC,%s,A,4807.038247,N,01131.000000,E,22.40,84.40,271126,,,A,V", t);
+        sentences += nmea(b);
+        restarted.feed(sentences.data(), sentences.size(), mono() - 50);
+        GnssEpoch e;
+        TEST_ASSERT_TRUE(restarted.pop(e));
+        TEST_ASSERT_EQUAL_UINT32(i + 1, e.epochCounter);
+        e.deviceMsComplete = mono();
+        rig->engine.onEpoch(e);
+        Sample s = pollSample();
+        TEST_ASSERT_EQUAL_UINT32(4 + i, s.epoch_counter);
+        TEST_ASSERT_EQUAL_UINT32(4 + i, s.seq);
+        TEST_ASSERT_EQUAL_INT64(NOON_MS + (4 + i) * 1000LL, s.fix_utc_ms);
+    }
+    TEST_ASSERT_EQUAL_UINT32(5, getStatus().epochs_total);
+}
+
+// 9.3: gga_quality is present only when the GGA carried a quality NMEA defines - an empty field or a 9 is absent, not
+// a reported 0 (no fix); a reported 0 is present.
+static void test_gga_quality_presence_follows_the_receiver(void)
+{
+    startStream(1000);
+    advance(1000);
+    GnssEpoch e = noFixEpoch(NOON_MS + 1000);
+    e.hasGgaQuality = false; // the GGA came, its quality field did not
+    feedEpoch(e);
+    Sample s = pollSample();
+    TEST_ASSERT_FALSE(s.has_gga_quality);
+    TEST_ASSERT_TRUE(s.has_sats_used && s.has_hdop_x100);
+    advance(1000);
+    feedEpoch(noFixEpoch(NOON_MS + 2000));
+    s = pollSample();
+    TEST_ASSERT_TRUE(s.has_gga_quality);
+    TEST_ASSERT_EQUAL_UINT32(0, s.gga_quality);
+}
+
+// Owner decision (contract #29 pending): the plaintext AuthorizationStatus says ESTABLISHED while a stream runs -
+// STREAMING would tell any BLE observer that positions are flowing.
+static void test_plaintext_authorization_status_stays_established_while_streaming(void)
+{
+    startStream(1000);
+    runSeconds(NOON_MS + 1000, 2);
+    TEST_ASSERT_TRUE(rig->engine.wantsReceiverAwake());
+    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_authorization_status_tag, 77)));
+    Frame f = take();
+    expectNothingSent();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, f.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_ESTABLISHED, f.body.authorization_status.session_state);
 }
 
 // The mangled name probed by the unflagged case resolves in this build.
@@ -1616,6 +1769,11 @@ void setup()
     RUN_TEST(test_receiver_state_unknown_fix_acquiring_silent_off);
     RUN_TEST(test_poll_cadence_while_streaming);
     RUN_TEST(test_epochs_without_session_send_nothing);
+    RUN_TEST(test_expired_pending_dropped_while_held_back_poll_aims_at_expiry);
+    RUN_TEST(test_send_failure_or_link_down_keeps_sample_pending_stop_counts_failed_hand_off);
+    RUN_TEST(test_epoch_counter_continues_across_an_assembler_restart);
+    RUN_TEST(test_gga_quality_presence_follows_the_receiver);
+    RUN_TEST(test_plaintext_authorization_status_stays_established_while_streaming);
     RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     exit(UNITY_END());
 }

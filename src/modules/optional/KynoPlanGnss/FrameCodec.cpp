@@ -68,6 +68,29 @@ template <size_t N> bool stringWithin(const char (&s)[N], size_t maxBytes)
     return strnlen(s, N) <= maxBytes;
 }
 
+bool isFrameBody(uint32_t tag)
+{
+    switch (tag) {
+    case kynoplan_gnss_v0_Frame_get_capabilities_tag:
+    case kynoplan_gnss_v0_Frame_capabilities_tag:
+    case kynoplan_gnss_v0_Frame_get_authorization_status_tag:
+    case kynoplan_gnss_v0_Frame_authorization_status_tag:
+    case kynoplan_gnss_v0_Frame_begin_enrollment_tag:
+    case kynoplan_gnss_v0_Frame_enrollment_pending_tag:
+    case kynoplan_gnss_v0_Frame_complete_enrollment_tag:
+    case kynoplan_gnss_v0_Frame_enrollment_result_tag:
+    case kynoplan_gnss_v0_Frame_client_hello_tag:
+    case kynoplan_gnss_v0_Frame_device_challenge_tag:
+    case kynoplan_gnss_v0_Frame_client_auth_tag:
+    case kynoplan_gnss_v0_Frame_error_tag:
+    case kynoplan_gnss_v0_Frame_reveal_enrollment_tag:
+    case kynoplan_gnss_v0_Frame_secure_tag:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool encodeTo(const pb_msgdesc_t *fields, const void *msg, uint8_t *out, size_t cap, size_t limit, size_t &len)
 {
     pb_ostream_t os = pb_ostream_from_buffer(out, cap);
@@ -172,6 +195,23 @@ bool decodeFrame(const uint8_t *data, size_t len, kynoplan_gnss_v0_Frame &out, R
     }
     why = RejectStage::NONE;
     return true;
+}
+
+pb_size_t peekFrameBodyTag(const uint8_t *data, size_t len)
+{
+    pb_istream_t is = pb_istream_from_buffer(data, len);
+    pb_size_t body = 0;
+    pb_wire_type_t type;
+    uint32_t tag;
+    bool eof;
+    // The header of a body field counts even if its content is cut off: it says what the client sent.
+    while (pb_decode_tag(&is, &type, &tag, &eof)) {
+        if (type == PB_WT_STRING && isFrameBody(tag))
+            body = (pb_size_t)tag;
+        if (!pb_skip_field(&is, type))
+            break;
+    }
+    return body;
 }
 
 bool decodeSecureMessage(const uint8_t *data, size_t len, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why)

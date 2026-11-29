@@ -50,6 +50,8 @@ class SecureChannel
     // 8.4 order from request_id on (frame already decoded). False: out zeroed, why says where; every stage except
     // session_check counts towards ENVELOPE_FAILURES_MAX, which ends the session.
     bool open(const kynoplan_gnss_v0_Frame &frame, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why);
+    // A secure frame decodeFrame() refused (8.4 decode stage) counts like a failed open(); no-op without a session.
+    void countUndecodable();
 
 #if defined(PIO_UNIT_TESTING)
     void setCountersForTest(uint64_t nextSend, uint64_t lastAccepted)

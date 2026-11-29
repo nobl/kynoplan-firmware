@@ -49,9 +49,15 @@
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: KpCrypto (kynoplan::crypto) or the vendored micro-ecc must not be linked into an unflagged build. That
 // pins the module's flag-only guards; the regression guarded is the module creeping back into every unflagged env, as
-// it did when its guards also accepted PIO_UNIT_TESTING. The full suite runs in [env:coverage-kynoplan].
+// it did when its guards also accepted PIO_UNIT_TESTING. The probes are named symbols, which the flagged suite proves
+// resolve. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
+
+// kynoplan::crypto::selfTest() (KpCrypto.cpp) by its mangled name, and micro-ecc's signer (KpUecc.cpp).
+extern "C" void kpProbeCryptoSelfTest() __asm__("_ZN8kynoplan6crypto8selfTestEv") __attribute__((weak));
+extern "C" void kpProbeUeccSignDeterministic() __asm__("uECC_sign_deterministic") __attribute__((weak));
+
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/KpCrypto.h"
 #include "modules/optional/KynoPlanGnss/KpCryptoBackend.h" // test seam, micro-ecc helpers
@@ -900,6 +906,13 @@ static void test_constant_time_equal_and_wipe(void)
     TEST_ASSERT_TRUE(allZero(a, sizeof(a)));
 }
 
+// The flagged half of the unflagged probe: the names it checks are the real symbols.
+static void test_unflagged_probe_symbols_resolve_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeCryptoSelfTest != nullptr);
+    TEST_ASSERT_TRUE(&kpProbeUeccSignDeterministic != nullptr);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -940,6 +953,7 @@ void setup()
     RUN_TEST(test_uecc_word32_signer_rfc6979_appendix_a25_vectors);
     RUN_TEST(test_uecc_word32_signer_matches_openssl_rfc6979);
     RUN_TEST(test_constant_time_equal_and_wipe);
+    RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }
 
@@ -947,22 +961,16 @@ void loop() {}
 
 #else // !KYNOPLAN_GNSS_STREAM
 
-// Weak references: they resolve to null unless the module objects are linked into this binary.
 #include <unity.h>
-extern "C" int uECC_sign_deterministic() __attribute__((weak));
-namespace kynoplan::crypto
-{
-bool selfTest() __attribute__((weak));
-} // namespace kynoplan::crypto
 
 void setUp(void) {}
 void tearDown(void) {}
 
-// Both the portable layer and the micro-ecc build unit (KpUecc.cpp) must stay out.
+// Both the portable layer and the micro-ecc build unit (KpUecc.cpp) must stay out: the probes resolve to null.
 static void test_crypto_and_micro_ecc_not_linked_without_flag(void)
 {
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::crypto::selfTest == nullptr, "KpCrypto linked into an unflagged build");
-    TEST_ASSERT_TRUE_MESSAGE(&uECC_sign_deterministic == nullptr, "micro-ecc linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeCryptoSelfTest == nullptr, "KpCrypto linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeUeccSignDeterministic == nullptr, "micro-ecc linked into an unflagged build");
 }
 
 void setup()

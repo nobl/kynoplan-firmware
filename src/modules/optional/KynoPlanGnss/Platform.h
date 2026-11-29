@@ -28,9 +28,10 @@ struct Entropy {
 
 struct PhoneTransport {
     virtual ~PhoneTransport() {}
-    virtual bool linkUp() = 0;                                    // BLE PhoneAPI connected and link generation unchanged
-    virtual bool queueEmpty() = 0;                                // service->isToPhoneQueueEmpty()
-    virtual bool sendFrame(const uint8_t *frame, size_t len) = 0; // phone-only path
+    virtual bool linkUp() = 0;     // BLE PhoneAPI connected and link generation unchanged
+    virtual bool queueEmpty() = 0; // service->isToPhoneQueueEmpty()
+    // Phone-only path. True only if the frame is queued for the phone; false otherwise (the sample then stays pending).
+    virtual bool sendFrame(const uint8_t *frame, size_t len) = 0;
     virtual uint32_t nodeNum() = 0;
 };
 

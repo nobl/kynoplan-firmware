@@ -1,5 +1,6 @@
 // Conformance of the KynoPlan GNSS wire codec, transcripts and encrypted channel with the contract fixtures
-// (kynoplan-protocol, tag contract-v0.1): decodeFrame(), decodeSecureMessage(), encodeFrame(), encodeSecureMessage(),
+// (kynoplan-protocol, tag contract-v0.1.3: the contract-v0.1 fixtures unchanged, plus trace_stream_rules.json and
+// stream_rules.json): decodeFrame(), decodeSecureMessage(), encodeFrame(), encodeSecureMessage(),
 // frameFieldLengthsValid(), secureMessageFieldLengthsValid(), errorFieldsValid() and rejectStageName() in
 // src/modules/optional/KynoPlanGnss/FrameCodec.cpp, over the nanopb code generated from the vendored schema
 // (src/modules/optional/KynoPlanGnss/generated/, proto/regen.py); the byte builders of Transcripts.cpp; and SecureChannel,
@@ -32,8 +33,9 @@
 //  - SPEC 8.4 (negative.json secure_receive, all 20): each envelope is refused at its fixture stage or an alt_stage,
 //    the consecutive-failure counter rises by exactly one (zero for session_check), the last accepted and next send
 //    counters do not move, the session survives and its keys still open a valid frame. ciphertext_177 already fails
-//    the Frame decode, before the channel sees it. The sender_padding vector (a 160-byte SecureMessage) cannot be
-//    padded;
+//    the Frame decode, before the channel sees it; its top-level body still reads as `secure`, and counted through
+//    SecureChannel::countUndecodable() it moves the failure counter by exactly one too (what the engine does with a
+//    session live: drop silently, count). The sender_padding vector (a 160-byte SecureMessage) cannot be padded;
 //  - SPEC 7/8.5 through ProtocolEngine (ProtocolEngine.cpp, Handshake.cpp), with an Entropy that plays back the fixture's
 //    session_id, device_nonce and device ephemeral key: for both handshake.json vectors the engine answers the fixture
 //    ClientHello with exactly the fixture DeviceChallenge (the device signature is RFC 6979, so byte-exact via
@@ -58,7 +60,23 @@
 //    of the timeline notes (6990-8100 ms, 9990 ms on). Every device->client frame - SessionEstablished, STARTING with
 //    receiver_state FIX, each sample with its epoch_counter, age_ms and dropped_total (seq 7 superseded, seq 10 handed
 //    off by StopStream with age 305), STOPPED, the identical STOPPED for the retried StopStream, and the received =
-//    false frames - is byte-exact and in order; the KeepAlive while streaming and the busy-queue polls send nothing.
+//    false frames - is byte-exact and in order; the KeepAlive while streaming and the busy-queue polls send nothing;
+//  - SPEC 9.1/9.3 through ProtocolEngine and Stream, trace_stream_rules.json (v0.1.3): all four scenarios replayed with
+//    exactly the stream_model receiver epochs, the main loop polling when poll() asks and after every frame, and the
+//    phone queue drained only at each sample's event instant. RECEIVER_SILENT heartbeats must be produced at the
+//    earliest permitted instant (more than 3000 ms after the stream start, the last epoch - selected or not - or the
+//    last heartbeat; none for a gap of exactly 3000 ms), repeat the last epoch_counter and carry no optional field;
+//    StartStream while streaming (also a retry with the same request_id after a lost STARTING) is a rate update with
+//    the same stream_id and no id draw, an unsupported period is refused with nothing changed, and a rate update does
+//    not restart the heartbeat timer. Every device->client frame is byte-exact and in order, and the replay matches
+//    stream_model (heartbeat instants, selected epochs, periods, start/end) and client_view;
+//  - SPEC 9.5 (stream_rules.json epoch_interval): measured_epoch_interval_ms is the median of the last 15 epochs'
+//    fix time-of-day deltas modulo one day, an even count's middle pair averaged and rounded down, 0 below two epochs;
+//  - SPEC 9.3/9.4 (receiver_silent_view, receiver_silent_accounting): those messages round-trip byte-exact through
+//    the codec, the heartbeat sender rule classifies them as the fixture does, and the client view and interruption
+//    bounds follow from ignoring a heartbeat's fix fields;
+//  - SPEC 9.1/3.6b (stream_control): StartStream from STOPPED while NO_GNSS gets the fixture's encrypted
+//    ERROR_UNAVAILABLE, and with an unsupported period ERROR_RATE_UNSUPPORTED (period checked first), byte for byte.
 //
 // Regressions guarded: a non-canonical encoder (unpacked repeated fields, emitted defaults, dropped empty oneof
 // members, optional zeros omitted); a decoder that rejects valid input or accepts a truncated varint; the 233 limit
@@ -76,14 +94,24 @@
 // Begin, a CONFIRMED push with a request_id, a commitment check that ignores the received label or mode, or a mismatch
 // that leaves the attempt running; a stream that seals at production instead of hand-off (age_ms and counters shift),
 // counts pre-stream epochs, ignores the phone queue, sends a superseded sample, acks a KeepAlive while streaming, or
-// re-measures the STOPPED status on a retry.
+// re-measures the STOPPED status on a retry; a heartbeat timer that is restarted by a rate update, not restarted by
+// an unselected epoch, fires at 3000 ms instead of after it, or is only checked at the 250 ms streaming poll; a
+// heartbeat with fix fields or a fresh epoch_counter; StartStream while streaming drawing a new stream_id or resetting
+// the stream; availability checked before the period; a median that is not modulo one day, rounds up, or spans more or
+// fewer than 15 epochs.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
-// case instead: neither the codec nor the nanopb descriptors must be linked into an unflagged build. That pins the
+// case instead: neither the codec nor the nanopb descriptors must be linked into an unflagged build (probed through
+// named symbols, which the flagged suite proves resolve). That pins the
 // flag-only guards of FrameCodec.cpp and KpProtoPb.cpp; the regression guarded is the module creeping back into every
 // unflagged env. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
+
+// kynoplan::rejectStageName() (FrameCodec.cpp) by its mangled name, and the nanopb Frame descriptor (KpProtoPb.cpp).
+extern "C" void kpProbeRejectStageName() __asm__("_ZN8kynoplan15rejectStageNameENS_11RejectStageE") __attribute__((weak));
+extern "C" const char kpProbeFrameMsg __asm__("kynoplan_gnss_v0_Frame_msg") __attribute__((weak));
+
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "UptimeClock.h"
 #include "modules/optional/KynoPlanGnss/FrameCodec.h"
@@ -801,6 +829,10 @@ static void test_secureReceive_negatives_hit_stage_and_count_exactly(void)
             snprintf(msg, sizeof(msg), "%s: Frame decode %s, want %s", n.name, rejectStageName(why), n.stage);
             TEST_ASSERT_TRUE_MESSAGE(stageIn(why, n.stage, n.altStages, n.altStagesCount), msg);
             TEST_ASSERT_EQUAL_STRING_MESSAGE("ciphertext_177", n.name, msg);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_secure_tag,
+                                             peekFrameBodyTag(n.inputFrame.data, n.inputFrame.size), msg);
+            ch.countUndecodable();
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, ch.consecutiveFailures(), msg);
         } else {
             SecureMessage out;
             TEST_ASSERT_FALSE_MESSAGE(ch.open(f, out, why), n.name);
@@ -932,8 +964,10 @@ struct RecordingTransport : PhoneTransport {
     uint32_t nodeNum() override { return 1; }
 };
 
+// AVAILABLE unless a test sets another value (stream_rules.json stream_control: NO_GNSS).
 struct AvailableStatus : DeviceStatus {
-    Availability availability() override { return kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE; }
+    Availability value = kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
+    Availability availability() override { return value; }
 };
 
 struct NoSignals : SignalOutput {
@@ -1376,9 +1410,13 @@ struct TraceTransport : PhoneTransport {
     std::deque<std::vector<uint8_t>> sent;
     std::vector<BusyWindow> busy;
     uint32_t tMs = 0;
+    bool gated = false; // trace_stream_rules: occupied except while `open` (a sample's hand-off instant)
+    bool open = false;
     bool linkUp() override { return true; }
     bool queueEmpty() override
     {
+        if (gated)
+            return open;
         for (const BusyWindow &w : busy)
             if (tMs >= w.from && tMs < w.to)
                 return false;
@@ -1424,6 +1462,8 @@ struct TraceDevice {
     }
 };
 
+GnssEpoch epochOf(const kynoplan_gnss_v0_StreamSample &s, uint32_t epochCounter, uint32_t deviceMs, int64_t fixUtcMs, bool valid);
+
 // The receiver epoch completed at trace time tMs: the produced sample's fields where the fixture has one (its kind
 // decides valid), otherwise a fix like seq 4's (pre-stream and disconnect epochs), or no fix after the scenario's last
 // sample (only the frozen status may then report FIX).
@@ -1452,15 +1492,22 @@ GnssEpoch traceEpoch(uint32_t scenario, uint32_t tMs, bool afterLastSample)
     }
     TEST_ASSERT_TRUE(s.has_fix_utc_ms);
     TEST_ASSERT_EQUAL_INT64(TRACE_FIX_UTC_AT_0 + tMs, s.fix_utc_ms);
+    return epochOf(s, TRACE_EPOCH_COUNTER_AT_0 + tMs / 1000, deviceMs, s.fix_utc_ms,
+                   s.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX);
+}
+
+// A receiver epoch carrying the fix fields of sample s (its fix kind decided by valid), completed at deviceMs.
+GnssEpoch epochOf(const kynoplan_gnss_v0_StreamSample &s, uint32_t epochCounter, uint32_t deviceMs, int64_t fixUtcMs, bool valid)
+{
     GnssEpoch e = {};
-    e.epochCounter = TRACE_EPOCH_COUNTER_AT_0 + tMs / 1000;
-    e.fixUtcMs = s.fix_utc_ms;
-    e.utcTodMs = (uint32_t)(s.fix_utc_ms % MS_PER_DAY);
+    e.epochCounter = epochCounter;
+    e.fixUtcMs = fixUtcMs;
+    e.utcTodMs = (uint32_t)(fixUtcMs % MS_PER_DAY);
     e.hasDate = true;
     e.deviceMsFirstByte = deviceMs - 120;
     e.deviceMsComplete = deviceMs;
-    e.valid = s.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX;
-    e.hasGga = s.has_gga_quality;
+    e.valid = valid;
+    e.hasGga = e.hasGgaQuality = s.has_gga_quality;
     e.ggaQuality = (uint8_t)s.gga_quality;
     e.hasRmc = true;
     e.rmcStatus = e.valid ? 'A' : 'V';
@@ -1670,6 +1717,545 @@ static void test_engine_trace_scenarios_byteExact(void)
     Time::useRealClock();
 }
 
+// ---- v0.1.3: trace_stream_rules.json and stream_rules.json (Stream.cpp, ProtocolEngine.cpp)
+
+namespace
+{
+constexpr uint32_t STREAM_TRACE_EPOCH_COUNTER_AT_0 = 100; // assembler counter of the epoch before stream epoch_counter 1
+
+const char *sampleKindName(kynoplan_gnss_v0_SampleKind k)
+{
+    switch (k) {
+    case kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX:
+        return "SAMPLE_KIND_NEW_FIX";
+    case kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX:
+        return "SAMPLE_KIND_NO_FIX";
+    case kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT:
+        return "SAMPLE_KIND_RECEIVER_SILENT";
+    default:
+        return "SAMPLE_KIND_UNSPECIFIED";
+    }
+}
+
+Availability availabilityNamed(const char *name)
+{
+    if (strcmp(name, "AVAILABILITY_AVAILABLE") == 0)
+        return kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
+    if (strcmp(name, "AVAILABILITY_NO_GNSS") == 0)
+        return kynoplan_gnss_v0_Availability_AVAILABILITY_NO_GNSS;
+    TEST_FAIL_MESSAGE(name);
+    return kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED;
+}
+
+const char *errorName(kynoplan_gnss_v0_ErrorCode code)
+{
+    switch (code) {
+    case kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE:
+        return "ERROR_UNAVAILABLE";
+    case kynoplan_gnss_v0_ErrorCode_ERROR_RATE_UNSUPPORTED:
+        return "ERROR_RATE_UNSUPPORTED";
+    default:
+        return "other";
+    }
+}
+
+// The fixtures' client_view model (SPEC 9.3): NEW_FIX sets fix state, last fix time and position; NO_FIX only the fix
+// state; RECEIVER_SILENT carries no GNSS data and changes nothing, whatever fix fields it carries.
+struct ClientModel {
+    const char *fixState = nullptr;
+    bool hasLastFix = false;
+    uint64_t lastFix = 0;
+    bool hasPosition = false;
+    int32_t lat = 0;
+    int32_t lon = 0;
+
+    bool apply(const kynoplan_gnss_v0_StreamSample &s) // true = the sample carries GNSS data
+    {
+        if (s.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX) {
+            fixState = "fix";
+            if (s.has_fix_utc_ms) {
+                hasLastFix = true;
+                lastFix = (uint64_t)s.fix_utc_ms;
+            }
+            if (s.has_lat_e7 && s.has_lon_e7) {
+                hasPosition = true;
+                lat = s.lat_e7;
+                lon = s.lon_e7;
+            }
+            return true;
+        }
+        if (s.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX) {
+            fixState = "no_fix";
+            return true;
+        }
+        return false;
+    }
+};
+
+template <typename V>
+void expectClientView(const ClientModel &c, const kynoplan_gnss_v0_StreamSample &s, bool gnss, const V &want)
+{
+    char what[96];
+    snprintf(what, sizeof(what), "client_view vector %u seq %u", (unsigned)want.vector, (unsigned)want.seq);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(want.seq, s.seq, what);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(want.kind, sampleKindName(s.kind), what);
+    TEST_ASSERT_EQUAL_MESSAGE(want.gnssData, gnss, what);
+    if (want.fixState)
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(want.fixState, c.fixState ? c.fixState : "(null)", what);
+    else
+        TEST_ASSERT_NULL_MESSAGE(c.fixState, what);
+    TEST_ASSERT_EQUAL_MESSAGE(want.hasLastFixUtcMs, c.hasLastFix, what);
+    if (want.hasLastFixUtcMs)
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(want.lastFixUtcMs, c.lastFix, what);
+    TEST_ASSERT_EQUAL_MESSAGE(want.hasLatE7, c.hasPosition, what);
+    TEST_ASSERT_EQUAL_MESSAGE(want.hasLonE7, c.hasPosition, what);
+    if (want.hasLatE7) {
+        TEST_ASSERT_EQUAL_INT32_MESSAGE((int32_t)want.latE7, c.lat, what);
+        TEST_ASSERT_EQUAL_INT32_MESSAGE((int32_t)want.lonE7, c.lon, what);
+    }
+}
+
+// fill() encodes to exactly `bytes`, and `bytes` decode and re-encode to themselves (3.6a), through the firmware codec.
+void expectSecureMessageByteExact(KpBytes bytes, void (*fill)(SecureMessage &), const char *what)
+{
+    SecureMessage m;
+    fill(m);
+    uint8_t buf[MAX_SECURE_MESSAGE_BYTES];
+    size_t len = 0;
+    TEST_ASSERT_TRUE_MESSAGE(encodeSecureMessage(m, buf, sizeof(buf), len), what);
+    TEST_ASSERT_TRUE_MESSAGE(sameBytes(buf, len, bytes), what);
+    SecureMessage d;
+    RejectStage why = RejectStage::COUNT;
+    TEST_ASSERT_TRUE_MESSAGE(decodeSecureMessage(bytes.data, bytes.size, d, why), what);
+    len = 0;
+    TEST_ASSERT_TRUE_MESSAGE(encodeSecureMessage(d, buf, sizeof(buf), len), what);
+    TEST_ASSERT_TRUE_MESSAGE(sameBytes(buf, len, bytes), what);
+}
+
+// SPEC 9.3 sender rule for a heartbeat: RECEIVER_SILENT carries no optional field.
+bool senderConforms(const kynoplan_gnss_v0_StreamSample &s)
+{
+    if (s.kind != kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT)
+        return true;
+    return !(s.has_fix_utc_ms || s.has_lat_e7 || s.has_lon_e7 || s.has_alt_msl_cm || s.has_geoid_sep_cm || s.has_speed_mm_s ||
+             s.has_course_cdeg || s.has_hdop_x100 || s.has_sats_used || s.has_gga_quality);
+}
+
+// One trace_stream_rules.json scenario on the test clock (device_ms = 500000 + t). The receiver delivers exactly the
+// stream_model epochs (plus one fix at t = 0 when the STARTING status reports a receiver state, i.e. a pre-stream
+// epoch); the main loop polls when the engine's poll() return says so and right after every frame; the phone queue is
+// occupied except at each sample event's instant, so production time (heartbeat instants, epoch completion) and
+// hand-off time (age_ms) are both the fixture's.
+struct StreamTraceReplay {
+    uint32_t scenario;
+    TraceDevice d;
+    std::vector<const KpStreamTraceEvent *> evs;
+    bool preStreamEpoch = false;
+    kynoplan_gnss_v0_StreamSample firstFix = kynoplan_gnss_v0_StreamSample_init_zero;
+    uint32_t nowT = 0;
+    uint32_t nextPollT = 0;
+    bool started = false;
+    std::vector<kynoplan_gnss_v0_StreamSample> received; // the samples of the d2c events, in order
+    std::vector<KpStreamPeriod> periods;                 // accepted StartStream / SetStreamRate periods
+    uint32_t startT = 0, stopT = 0;
+    char what[112];
+
+    explicit StreamTraceReplay(uint32_t sc) : scenario(sc)
+    {
+        d.transport.gated = true;
+        for (const auto &e : STREAM_TRACE_EVENTS)
+            if (e.scenario == sc)
+                evs.push_back(&e);
+        bool seenStarting = false, seenFix = false;
+        for (const KpStreamTraceEvent *e : evs) {
+            SecureMessage m;
+            e->decrypted(m);
+            if (!seenStarting && m.which_body == kynoplan_gnss_v0_SecureMessage_stream_status_tag &&
+                m.body.stream_status.state == kynoplan_gnss_v0_StreamState_STREAM_STATE_STARTING) {
+                seenStarting = true;
+                preStreamEpoch = m.body.stream_status.receiver_state != kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_UNKNOWN;
+            }
+        }
+        for (const auto &p : STREAM_TRACE_SAMPLES) {
+            if (p.scenario != sc || seenFix)
+                continue;
+            p.sample(firstFix);
+            seenFix = firstFix.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX;
+        }
+        TEST_ASSERT_TRUE_MESSAGE(seenStarting && seenFix, STREAM_TRACE_SCENARIOS[sc].name);
+    }
+
+    // The fix fields of stream epoch ep: its produced sample's where it was selected, otherwise the first fix's.
+    GnssEpoch epochFor(const KpStreamEpoch &ep)
+    {
+        const bool valid = strcmp(ep.kind, "NEW_FIX") == 0;
+        kynoplan_gnss_v0_StreamSample s = firstFix;
+        bool found = false;
+        for (const auto &p : STREAM_TRACE_SAMPLES) {
+            if (p.scenario != scenario)
+                continue;
+            kynoplan_gnss_v0_StreamSample c;
+            p.sample(c);
+            if (c.kind != kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT && c.epoch_counter == ep.epochCounter) {
+                s = c;
+                found = true;
+            }
+        }
+        TEST_ASSERT_EQUAL_MESSAGE(ep.selected, found, "stream_model selected = a sample with that epoch_counter");
+        TEST_ASSERT_TRUE_MESSAGE(valid || found, "an unselected NO_FIX epoch has no fields in the fixture");
+        if (found) {
+            TEST_ASSERT_EQUAL_STRING(ep.kind, sampleKindName(s.kind) + strlen("SAMPLE_KIND_"));
+            TEST_ASSERT_EQUAL_INT64((int64_t)ep.fixUtcMs, s.fix_utc_ms);
+            TEST_ASSERT_EQUAL_UINT32(TRACE_MONO_OFFSET + ep.tMs, s.device_ms);
+        }
+        return epochOf(s, STREAM_TRACE_EPOCH_COUNTER_AT_0 + ep.epochCounter, TRACE_MONO_OFFSET + ep.tMs, (int64_t)ep.fixUtcMs,
+                       valid);
+    }
+
+    // A main-loop poll while the phone queue is occupied: it may produce (heartbeat) but never sends.
+    void pollBusy(uint32_t ms)
+    {
+        const size_t before = d.transport.sent.size();
+        const uint32_t next = d.engine.poll();
+        snprintf(what, sizeof(what), "%s: sent while the phone queue is busy, t=%u", STREAM_TRACE_SCENARIOS[scenario].name,
+                 (unsigned)ms);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(before, d.transport.sent.size(), what);
+        nextPollT = ms + (next ? next : 1);
+    }
+
+    void advanceTo(uint32_t t)
+    {
+        for (uint32_t ms = started ? nowT + 1 : 0; ms <= t; ms++) {
+            setTraceTime(ms);
+            d.transport.tMs = ms;
+            if (ms == 0 && preStreamEpoch)
+                d.engine.onEpoch(epochOf(firstFix, STREAM_TRACE_EPOCH_COUNTER_AT_0, TRACE_MONO_OFFSET, TRACE_FIX_UTC_AT_0, true));
+            for (const auto &ep : STREAM_TRACE_EPOCHS)
+                if (ep.scenario == scenario && ep.tMs == ms)
+                    d.engine.onEpoch(epochFor(ep));
+            if (ms >= nextPollT)
+                pollBusy(ms);
+        }
+        nowT = t;
+        started = true;
+    }
+
+    void handshakeA()
+    {
+        const KpStreamTraceSession *ts = nullptr;
+        for (const auto &s : STREAM_TRACE_SESSIONS)
+            if (s.scenario == scenario && strcmp(s.name, "A") == 0)
+                ts = &s;
+        TEST_ASSERT_NOT_NULL(ts);
+        const uint32_t index = handshakeIndex(ts->handshake);
+        const KpHandshake &v = HANDSHAKES[index];
+        TEST_ASSERT_EQUAL_UINT32(ts->sessionId, v.sessionId);
+        expectBytes(v.kC2d.data, v.kC2d.size, ts->kC2d, "trace session k_c2d = handshake k_c2d");
+        expectBytes(v.kD2c.data, v.kD2c.size, ts->kD2c, "trace session k_d2c = handshake k_d2c");
+        d.entropy.sessionId = v.sessionId;
+        d.entropy.deviceNonce = v.deviceNonce.data;
+        d.entropy.ephemeral = &testKey(v.deviceEphemeralKey);
+        d.engine.setDeviceVersionMaxForTest(v.deviceVersionMax);
+        d.feed(handshakeFrame(index, "client_hello").frame);
+        std::vector<uint8_t> dc = d.take(v.name);
+        expectBytes(dc.data(), dc.size(), handshakeFrame(index, "device_challenge").frame, v.name);
+        d.feed(handshakeFrame(index, "client_auth").frame);
+        TEST_ASSERT_TRUE_MESSAGE(d.engine.sessionLive(), v.name);
+    }
+
+    void expectNext(const KpStreamTraceEvent &ev)
+    {
+        std::vector<uint8_t> got = d.take(what);
+        expectBytes(got.data(), got.size(), ev.frame, what); // received = false frames too: the loss is in transport
+    }
+
+    // A request is handled at its own t_ms (the stream start and a rate update count from there, 9.1/9.3); its
+    // response, the next d2c event with the same request_id, must be the one frame it causes.
+    void request(size_t &i)
+    {
+        const KpStreamTraceEvent &ev = *evs[i];
+        SecureMessage m;
+        ev.decrypted(m);
+        advanceTo(ev.tMs);
+        const KpStreamTraceEvent *resp = nullptr;
+        SecureMessage reply = kynoplan_gnss_v0_SecureMessage_init_zero;
+        if (i + 1 < evs.size() && evs[i + 1]->dir == 2) {
+            evs[i + 1]->decrypted(reply);
+            if (m.request_id != 0 && reply.request_id == m.request_id)
+                resp = evs[i + 1];
+        }
+        const bool start = m.which_body == kynoplan_gnss_v0_SecureMessage_start_stream_tag;
+        const bool fresh = start && !d.engine.wantsReceiverAwake();
+        if (fresh) {
+            TEST_ASSERT_NOT_NULL_MESSAGE(resp, what);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_SecureMessage_stream_status_tag, reply.which_body, what);
+            d.entropy.streamId = reply.body.stream_status.stream_id; // scripted stream_id
+            startT = ev.tMs;
+        }
+        if (m.which_body == kynoplan_gnss_v0_SecureMessage_stop_stream_tag)
+            stopT = ev.tMs;
+        const int draws = d.entropy.streamDraws;
+        d.feed(ev.frame);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(draws + (fresh ? 1 : 0), d.entropy.streamDraws, what); // a rate update draws no id
+        if (resp) {
+            expectNext(*resp);
+            const bool accepted = reply.which_body == kynoplan_gnss_v0_SecureMessage_stream_status_tag;
+            if (accepted && (start || m.which_body == kynoplan_gnss_v0_SecureMessage_set_stream_rate_tag))
+                periods.push_back(
+                    KpStreamPeriod{scenario, ev.tMs,
+                                   start ? m.body.start_stream.requested_period_ms : m.body.set_stream_rate.requested_period_ms});
+            i++;
+        }
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.transport.sent.size(), what); // KeepAlive while streaming: nothing
+        TEST_ASSERT_TRUE_MESSAGE(d.engine.sessionLive(), what);
+        pollBusy(ev.tMs); // the glue polls after every frame
+    }
+
+    void run()
+    {
+        TEST_ASSERT_TRUE(evs.size() > 0);
+        for (size_t i = 0; i < evs.size(); i++) {
+            const KpStreamTraceEvent &ev = *evs[i];
+            SecureMessage m;
+            ev.decrypted(m);
+            snprintf(what, sizeof(what), "%s event %u (t=%u, counter %u)", STREAM_TRACE_SCENARIOS[scenario].name, (unsigned)i,
+                     (unsigned)ev.tMs, (unsigned)ev.counter);
+            if (ev.dir == 1) {
+                request(i);
+                continue;
+            }
+            advanceTo(ev.tMs);
+            if (m.which_body == kynoplan_gnss_v0_SecureMessage_session_established_tag) {
+                handshakeA();
+            } else {
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_SecureMessage_sample_tag, m.which_body, what);
+                d.transport.open = true; // the phone queue drains: the pending sample is sealed now
+                const uint32_t next = d.engine.poll();
+                d.transport.open = false;
+                nextPollT = ev.tMs + (next ? next : 1);
+                received.push_back(m.body.sample);
+            }
+            expectNext(ev);
+        }
+        snprintf(what, sizeof(what), "%s: frames beyond the trace", STREAM_TRACE_SCENARIOS[scenario].name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.transport.sent.size(), what);
+    }
+
+    // stream_model, scenario bounds and client_view against what was replayed.
+    void checkModel()
+    {
+        const KpStreamTraceScenario &s = STREAM_TRACE_SCENARIOS[scenario];
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.startTMs, startT, s.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.endTMs, stopT, s.name);
+        std::vector<uint32_t> heartbeats;
+        for (const auto &r : received) {
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.streamId, r.stream_id, s.name);
+            if (r.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT) {
+                TEST_ASSERT_TRUE_MESSAGE(senderConforms(r), s.name);
+                heartbeats.push_back(r.device_ms - TRACE_MONO_OFFSET);
+            }
+        }
+        size_t h = 0;
+        for (const auto &hb : STREAM_TRACE_HEARTBEATS)
+            if (hb.scenario == scenario) {
+                TEST_ASSERT_TRUE_MESSAGE(h < heartbeats.size(), s.name);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(hb.tMs, heartbeats[h++], s.name);
+            }
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(heartbeats.size(), h, s.name);
+        size_t p = 0;
+        for (const auto &want : STREAM_TRACE_PERIODS)
+            if (want.scenario == scenario) {
+                TEST_ASSERT_TRUE_MESSAGE(p < periods.size(), s.name);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(want.tMs, periods[p].tMs, s.name);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(want.periodMs, periods[p++].periodMs, s.name);
+            }
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(periods.size(), p, s.name);
+        ClientModel c;
+        size_t v = 0;
+        for (const auto &want : STREAM_TRACE_CLIENT_VIEW)
+            if (want.vector == scenario) {
+                TEST_ASSERT_TRUE_MESSAGE(v < received.size(), s.name);
+                const bool gnss = c.apply(received[v]);
+                expectClientView(c, received[v++], gnss, want);
+            }
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(received.size(), v, s.name);
+    }
+};
+} // namespace
+
+// The counts pin that the v0.1.3 exporter emitted every new fixture vector; a short table would let the loops pass.
+static void test_v0_1_3_vector_tables_complete(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(4, countOf(STREAM_TRACE_SCENARIOS));
+    TEST_ASSERT_EQUAL_UINT32(4, countOf(STREAM_TRACE_SESSIONS));
+    TEST_ASSERT_EQUAL_UINT32(63, countOf(STREAM_TRACE_EVENTS));
+    TEST_ASSERT_EQUAL_UINT32(28, countOf(STREAM_TRACE_SAMPLES));
+    TEST_ASSERT_EQUAL_UINT32(7, countOf(STREAM_TRACE_HEARTBEATS));
+    TEST_ASSERT_EQUAL_UINT32(11, countOf(EPOCH_INTERVALS));
+    TEST_ASSERT_EQUAL_UINT32(2, countOf(SILENT_VIEWS));
+    TEST_ASSERT_EQUAL_UINT32(1, countOf(SILENT_ACCOUNTING));
+    TEST_ASSERT_EQUAL_UINT32(1, countOf(SILENT_ACCOUNTING_INTERRUPTIONS));
+    TEST_ASSERT_EQUAL_UINT32(2, countOf(STREAM_CONTROL));
+}
+
+// trace_stream_rules.json, all four scenarios through the engine: RECEIVER_SILENT heartbeats produced at the earliest
+// permitted instants (more than 3000 ms after the stream start, the last epoch selected or not, or the last heartbeat;
+// none for a gap of exactly 3000 ms), each repeating the last epoch_counter and carrying no optional field; StartStream
+// while streaming as a rate update with the same stream_id and no new id draw (also when retried with the same
+// request_id after a lost STARTING), an unsupported period refused with nothing changed, and rate updates that do not
+// restart the heartbeat timer. Every device->client frame is the fixture frame byte for byte and in order; the replayed
+// samples then match stream_model (heartbeat instants, selected epochs, periods, start/end) and client_view.
+static void test_engine_stream_rules_trace_scenarios_byteExact(void)
+{
+    for (uint32_t sc = 0; sc < countOf(STREAM_TRACE_SCENARIOS); sc++) {
+        Time::resetMonotonicForTests();
+        std::unique_ptr<StreamTraceReplay> r(new StreamTraceReplay(sc));
+        r->run();
+        TEST_ASSERT_FALSE_MESSAGE(r->d.engine.wantsReceiverAwake(), STREAM_TRACE_SCENARIOS[sc].name); // ends STOPPED
+        r->checkModel();
+    }
+    Time::useRealClock();
+}
+
+// stream_rules.json epoch_interval (SPEC 9.5): measured_epoch_interval_ms of the live StreamStatus after the stream's
+// epochs - the median of the deltas of the last 15 epochs, each modulo 86 400 000 (midnight), an even count's mean of
+// the middle two rounded down, 0 for fewer than two epochs.
+static void test_stream_epoch_interval_vectors_exact(void)
+{
+    struct OneId : Entropy {
+        bool random(uint8_t *out, size_t n) override
+        {
+            memset(out, 0x5a, n);
+            return true;
+        }
+        bool ephemeralKeyPair(uint8_t *, uint8_t *) override { return false; }
+    } entropy;
+    const Availability avail = kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
+    for (const auto &v : EPOCH_INTERVALS) {
+        std::unique_ptr<kynoplan::Stream> s(new kynoplan::Stream(entropy)); // not Arduino's Stream
+        RejectStage why = RejectStage::NONE;
+        TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_ErrorCode_ERROR_NONE, s->start(1000, avail, 0, why), v.name);
+        for (size_t i = 0; i < v.epochFixTodMsCount; i++) {
+            GnssEpoch e = {};
+            e.epochCounter = (uint32_t)i + 1;
+            e.utcTodMs = v.epochFixTodMs[i];
+            e.deviceMsComplete = 1000 * ((uint32_t)i + 1);
+            s->onEpoch(e, avail);
+        }
+        // The fixture's own window: the last 15 epochs' deltas.
+        const size_t first = v.epochFixTodMsCount > MEDIAN_INTERVAL_EPOCHS ? v.epochFixTodMsCount - MEDIAN_INTERVAL_EPOCHS : 0;
+        const size_t deltas = v.epochFixTodMsCount > first + 1 ? v.epochFixTodMsCount - first - 1 : 0;
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(deltas, v.windowDeltasMsCount, v.name);
+        for (size_t i = 0; i < deltas; i++)
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE((v.epochFixTodMs[first + i + 1] + MS_PER_DAY - v.epochFixTodMs[first + i]) %
+                                                 MS_PER_DAY,
+                                             v.windowDeltasMs[i], v.name);
+        kynoplan_gnss_v0_StreamStatus st;
+        s->fillStatus(1000 * ((uint32_t)v.epochFixTodMsCount + 1), avail, st);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(v.expectedMs, st.measured_epoch_interval_ms, v.name);
+    }
+}
+
+// stream_rules.json receiver_silent_view (SPEC 9.3 receiver rule): every message round-trips byte-exact through the
+// codec; sender_conforms is the heartbeat sender rule (a RECEIVER_SILENT with any optional field does not conform, the
+// device's own heartbeats are checked against it in the trace replay); every message is accepted and the client view
+// after each one is the fixture's, a RECEIVER_SILENT never touching fix state, last fix or position.
+static void test_stream_receiver_silent_view_vectors(void)
+{
+    for (uint32_t vec = 0; vec < countOf(SILENT_VIEWS); vec++) {
+        ClientModel c;
+        std::vector<kynoplan_gnss_v0_StreamSample> msgs;
+        std::vector<bool> gnss;
+        for (const auto &m : SILENT_VIEW_MESSAGES) {
+            if (m.vector != vec)
+                continue;
+            expectSecureMessageByteExact(m.secureMessage, m.decrypted, SILENT_VIEWS[vec].name);
+            SecureMessage sm;
+            m.decrypted(sm);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_SecureMessage_sample_tag, sm.which_body, SILENT_VIEWS[vec].name);
+            TEST_ASSERT_EQUAL_MESSAGE(m.senderConforms, senderConforms(sm.body.sample), SILENT_VIEWS[vec].name);
+            TEST_ASSERT_TRUE_MESSAGE(m.receiverAccepts, SILENT_VIEWS[vec].name);
+            msgs.push_back(sm.body.sample);
+        }
+        size_t i = 0;
+        for (const auto &want : SILENT_VIEW_CLIENT_VIEW)
+            if (want.vector == vec) {
+                TEST_ASSERT_TRUE_MESSAGE(i < msgs.size(), SILENT_VIEWS[vec].name);
+                const bool g = c.apply(msgs[i]);
+                expectClientView(c, msgs[i++], g, want);
+            }
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(msgs.size(), i, SILENT_VIEWS[vec].name);
+    }
+}
+
+// stream_rules.json receiver_silent_accounting (SPEC 9.4): the messages round-trip byte-exact, and the interruption
+// between stream A and B is bounded by receive times because A's last sample is a RECEIVER_SILENT, whose fix_utc_ms is
+// ignored (fix-time bounds need both sides).
+static void test_stream_receiver_silent_accounting_vectors(void)
+{
+    for (uint32_t vec = 0; vec < countOf(SILENT_ACCOUNTING); vec++) {
+        std::vector<KpSilentAccountingInterruption> got;
+        bool havePrev = false, prevFixTime = false;
+        uint32_t prevId = 0;
+        for (const auto &m : SILENT_ACCOUNTING_MESSAGES) {
+            if (m.vector != vec)
+                continue;
+            expectSecureMessageByteExact(m.secureMessage, m.decrypted, SILENT_ACCOUNTING[vec].name);
+            SecureMessage sm;
+            m.decrypted(sm);
+            const kynoplan_gnss_v0_StreamSample &s = sm.body.sample;
+            const bool fixTime = s.kind != kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT && s.has_fix_utc_ms;
+            if (havePrev && s.stream_id != prevId)
+                got.push_back(KpSilentAccountingInterruption{vec, prevId, s.stream_id, !(prevFixTime && fixTime)});
+            havePrev = true;
+            prevId = s.stream_id;
+            prevFixTime = fixTime;
+        }
+        size_t i = 0;
+        for (const auto &want : SILENT_ACCOUNTING_INTERRUPTIONS)
+            if (want.vector == vec) {
+                TEST_ASSERT_TRUE_MESSAGE(i < got.size(), SILENT_ACCOUNTING[vec].name);
+                TEST_ASSERT_EQUAL_UINT32(want.afterStreamId, got[i].afterStreamId);
+                TEST_ASSERT_EQUAL_UINT32(want.beforeStreamId, got[i].beforeStreamId);
+                TEST_ASSERT_EQUAL(want.receiveTime, got[i++].receiveTime);
+            }
+        TEST_ASSERT_EQUAL_UINT32(got.size(), i);
+        TEST_ASSERT_EQUAL_STRING(got.empty() ? "complete" : "complete_with_interruptions", SILENT_ACCOUNTING[vec].classification);
+    }
+}
+
+// stream_rules.json stream_control (SPEC 9.1, 3.6b) through the engine, in the envelopes.json session: StartStream from
+// STOPPED while NO_GNSS gets the fixture's encrypted ERROR_UNAVAILABLE, and with an unsupported period
+// ERROR_RATE_UNSUPPORTED (the period is checked before availability), byte for byte at d2c counter 2; no stream starts.
+static void test_engine_stream_control_vectors_byteExact(void)
+{
+    for (const auto &v : STREAM_CONTROL) {
+        Device d;
+        runHandshake(d, 0);
+        d.transport.sent = 0;
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, v.requestCounter, v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, v.responseCounter, v.name);
+        expectSecureMessageByteExact(v.requestSecureMessage, v.requestDecrypted, v.name);
+        expectSecureMessageByteExact(v.responseSecureMessage, v.responseDecrypted, v.name);
+        SecureMessage resp;
+        v.responseDecrypted(resp);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_SecureMessage_error_tag, resp.which_body, v.name);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(v.expectedError, errorName(resp.body.error.code), v.name);
+        d.status.value = availabilityNamed(v.availability);
+        d.feed(v.requestFrame);
+        expectSent(d, v.responseFrame, v.name);
+        TEST_ASSERT_FALSE_MESSAGE(d.engine.wantsReceiverAwake(), v.name);
+        TEST_ASSERT_TRUE_MESSAGE(d.engine.sessionLive(), v.name);
+    }
+}
+
+// The flagged half of the unflagged probe: the names it checks are the real symbols.
+static void test_unflagged_probe_symbols_resolve_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeRejectStageName != nullptr);
+    TEST_ASSERT_TRUE(&kpProbeFrameMsg != nullptr);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1706,6 +2292,13 @@ void setup()
     RUN_TEST(test_engine_enrollment_flows_byteExact);
     RUN_TEST(test_engine_commitment_mismatch_negatives_abort);
     RUN_TEST(test_engine_trace_scenarios_byteExact);
+    RUN_TEST(test_v0_1_3_vector_tables_complete);
+    RUN_TEST(test_engine_stream_rules_trace_scenarios_byteExact);
+    RUN_TEST(test_stream_epoch_interval_vectors_exact);
+    RUN_TEST(test_stream_receiver_silent_view_vectors);
+    RUN_TEST(test_stream_receiver_silent_accounting_vectors);
+    RUN_TEST(test_engine_stream_control_vectors_byteExact);
+    RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }
 
@@ -1713,25 +2306,16 @@ void loop() {}
 
 #else // !KYNOPLAN_GNSS_STREAM
 
-// Weak references: they resolve to null unless the module objects are linked into this binary.
-#include <stdint.h>
 #include <unity.h>
-namespace kynoplan
-{
-enum class RejectStage : uint8_t;
-const char *rejectStageName(RejectStage stage) __attribute__((weak));
-} // namespace kynoplan
-struct pb_msgdesc_s;
-extern "C" const pb_msgdesc_s kynoplan_gnss_v0_Frame_msg __attribute__((weak));
 
 void setUp(void) {}
 void tearDown(void) {}
 
-// rejectStageName() lives in FrameCodec.cpp and the Frame descriptor in KpProtoPb.cpp.
+// rejectStageName() lives in FrameCodec.cpp and the Frame descriptor in KpProtoPb.cpp: the probes resolve to null.
 static void test_frame_codec_not_linked_without_flag(void)
 {
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::rejectStageName == nullptr, "FrameCodec linked into an unflagged build");
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan_gnss_v0_Frame_msg == nullptr, "nanopb descriptors linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeRejectStageName == nullptr, "FrameCodec linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeFrameMsg == nullptr, "nanopb descriptors linked into an unflagged build");
 }
 
 void setup()

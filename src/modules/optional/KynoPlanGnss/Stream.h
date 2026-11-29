@@ -12,11 +12,8 @@
 namespace kynoplan
 {
 
-// SPEC 9: the stream of one session - state, sample production from epochs, the one pending sample (9.6), the
-// statistics of StreamStatus and the status frozen at StopStream (9.1). Main loop only; all times are monotonic ms
-// (Clock::monotonicMs(), the device_ms basis). The engine owns sealing and sending: it takes the pending sample when
-// the phone queue is empty. Entropy draw order per new stream: random(4) stream_id (big-endian; redrawn while 0 or
-// equal to the previous stream's id).
+// SPEC 9: one session's stream - samples from epochs, the one pending sample, StreamStatus; main loop, monotonic ms.
+// Draws per new stream: random(4) stream_id (big-endian, redrawn while 0 or equal to the previous stream's id).
 class Stream
 {
   public:
@@ -42,6 +39,9 @@ class Stream
     // Hand-off: fills `out` (age_ms and dropped_total at this moment) or drops an expired sample.
     Take takePending(uint32_t nowMs, kynoplan_gnss_v0_StreamSample &out);
     void sampleSent();
+    // A pending sample past its 9.3 expiry is dropped and counted now; ms until it expires (0 = due), while pending.
+    void dropExpired(uint32_t nowMs);
+    uint32_t msUntilExpiry(uint32_t nowMs) const;
     // StopStream while running, after the engine handed off the pending sample (9.6): a sample still pending counts as
     // dropped, then the status is frozen with state STOPPED.
     void stop(uint32_t nowMs, Availability availability);

@@ -14,8 +14,18 @@
 //    UNSUPPORTED_MESSAGE, a received Error gets nothing; a secure frame without a session is dropped silently; nothing
 //    is ever sent unprompted outside a session (no expiry or timeout message). Unhealthy (begin() failed or never ran)
 //    or REBROADCAST_MODE refuse Hello, Auth and enrollment with ERROR_UNAVAILABLE; NO_GNSS still allows a session;
-//  - SPEC 7.1 / 7.4 handshake throttles, per BLE connection: a malformed Hello (missing field, invalid point) changes
-//    nothing, not even the 2 s spacing; a second Hello within 2 s gets RATE_LIMITED with the exact remaining wait and
+//  - SPEC 8.4 / negative.json ciphertext_177: a secure frame too large for the Frame decode is, with a session live,
+//    dropped silently and counted towards the 3-failure limit (the third ends the session); without one it is an
+//    undecodable frame (MALFORMED, request_id 0). SPEC 3.6 / 6.2: a RevealEnrollment or CompleteEnrollment refused at
+//    decode (a field over its nanopb buffer), for its protocol_version or for availability is a failed step - the
+//    attempt ends as ABORTED and the failure is counted; with no attempt pending nothing is counted;
+//  - poll() asks for 10 s when nothing is due (the EnrollmentStore tick step, no 1 Hz idle wake), otherwise the nearest
+//    handshake or session deadline;
+//  - SPEC 7.1 / 7.4 handshake throttles, per BLE connection: the rate limits are checked before the point validation, so
+//    an invalid-point Hello inside the spacing or after three failures is RATE_LIMITED unvalidated; the 2 s spacing is
+//    measured from the last answered Hello, so no idle time (2^31 ms and more) leaves it stuck; a malformed Hello
+//    (missing field, invalid point) changes nothing, not even the 2 s spacing; a second Hello within 2 s gets
+//    RATE_LIMITED with the exact remaining wait and
 //    leaves the pending handshake alone; a new Hello replaces the pending one without counting a failure; three
 //    failures (bad signature, unknown key, no or other pending handshake, 10 s expiry) make every further Hello
 //    RATE_LIMITED with no retry_after_ms until the connection closes - a config restart (onLinkEvent(false)) keeps
@@ -49,14 +59,24 @@
 // skipping the verification (a timing oracle for enrollment) or trusting its result; the 10 s or 30 s boundary off by
 // one or not wrap-safe; a session that survives its 3rd failure or counter exhaustion with its keys; a retransmitted
 // Revoke/Rotate executed twice; the retransmit cache, the failure count or old keys surviving into the next session; a
-// session or stream that keeps serving after a factory reset, or a reset wiping RAM on the BLE task (a data race).
+// session or stream that keeps serving after a factory reset, or a reset wiping RAM on the BLE task (a data race); an
+// oversize secure frame answered with a plaintext MALFORMED inside a session (an oracle) or not counted; an oversize,
+// version-refused or availability-refused Reveal/Complete leaving the attempt open for another try; the Hello spacing
+// stored as a deadline (refusing Hellos for ~24.8 days after a long idle); point validation run before the throttles;
+// the 1 Hz idle wake.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
-// case instead: ProtocolEngine and Handshake must not be linked into an unflagged build. That pins their flag-only
-// guards; the regression guarded is the module creeping back into every unflagged env. The full suite runs in
-// [env:coverage-kynoplan].
+// case instead: ProtocolEngine and Handshake must not be linked into an unflagged build (probed through mangled
+// symbols, which the flagged suite proves resolve). That pins their flag-only guards; the regression guarded is the
+// module creeping back into every unflagged env. The full suite runs in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
+
+// Mangled names of kynoplan::fillCapabilities() (ProtocolEngine.cpp) and kynoplan::deriveSessionKeys() (Handshake.cpp).
+extern "C" void kpProbeFillCapabilities() __asm__(
+    "_ZN8kynoplan16fillCapabilitiesE30_kynoplan_gnss_v0_AvailabilityR30_kynoplan_gnss_v0_Capabilities") __attribute__((weak));
+extern "C" void kpProbeDeriveSessionKeys() __asm__("_ZN8kynoplan17deriveSessionKeysEPKhS1_S1_S1_PhS2_") __attribute__((weak));
+
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
 #include <cstdlib>
@@ -77,6 +97,7 @@ typedef std::vector<uint8_t> Bytes;
 
 constexpr uint32_t T0 = 0xFFFFF000u; // every timer test crosses the 32-bit wrap
 constexpr uint32_t CONN = 7;
+constexpr uint32_t POLL_IDLE = 10000; // poll() with nothing due: EnrollmentStore::tick()'s 10 s retry step
 
 class MemStorage : public EnrollmentStorage
 {
@@ -541,6 +562,112 @@ void advance(uint32_t ms)
 {
     rig->clock.ms += ms;
 }
+
+// Hand-written protobuf, so a bytes field can exceed its nanopb max_size (what a hostile client can send).
+void putVarint(Bytes &b, uint64_t v)
+{
+    while (v >= 0x80) {
+        b.push_back((uint8_t)(v | 0x80));
+        v >>= 7;
+    }
+    b.push_back((uint8_t)v);
+}
+
+void putVarintField(Bytes &b, uint32_t field, uint64_t v)
+{
+    putVarint(b, (uint64_t)field << 3);
+    putVarint(b, v);
+}
+
+void putBytesField(Bytes &b, uint32_t field, const Bytes &v)
+{
+    putVarint(b, (uint64_t)field << 3 | 2);
+    putVarint(b, v.size());
+    b.insert(b.end(), v.begin(), v.end());
+}
+
+// A Frame {protocol_version, request_id, body} around an already encoded body submessage.
+Bytes rawFrame(pb_size_t bodyTag, uint32_t rid, const Bytes &body, uint32_t version = PROTOCOL_VERSION)
+{
+    Bytes f;
+    putVarintField(f, kynoplan_gnss_v0_Frame_protocol_version_tag, version);
+    putVarintField(f, kynoplan_gnss_v0_Frame_request_id_tag, rid);
+    putBytesField(f, bodyTag, body);
+    return f;
+}
+
+// A sealed 199-byte secure frame with one byte appended to its ciphertext: 177 bytes, over the 176-byte nanopb buffer, so
+// the Frame decode fails (negative.json ciphertext_177). The layout is fixed: every field present, fixed-width ids.
+Bytes oversizeCiphertext(Bytes f)
+{
+    TEST_ASSERT_EQUAL_UINT32(SECURE_FRAME_BYTES, f.size());
+    const uint8_t header[] = {0x08, 0x01, 0xf2, 0x01, 0xc1, 0x01, 0x0d};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(header, f.data(), sizeof(header));
+    TEST_ASSERT_EQUAL_HEX8(0x1a, f[20]);
+    TEST_ASSERT_EQUAL_HEX8(0xb0, f[21]);
+    TEST_ASSERT_EQUAL_HEX8(0x01, f[22]);
+    f[4] = 0xc2;  // SecureEnvelope length 193 -> 194
+    f[21] = 0xb1; // ciphertext length 176 -> 177
+    f.push_back(0x5a);
+    return f;
+}
+
+// One HOLD (released 1500 ms after the press, sampled every 10 ms like ButtonThread): arms a normal enrollment.
+void holdToArm()
+{
+    rig->engine.onButton(true, rig->clock.ms);
+    for (int i = 0; i < 150; i++) {
+        advance(10);
+        rig->engine.onButton(true, rig->clock.ms);
+        rig->engine.poll();
+    }
+    rig->engine.onButton(false, rig->clock.ms);
+    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, rig->engine.enrollment().state());
+}
+
+// Arms, sends BeginEnrollment and returns the enrollment_id of the attempt now waiting for RevealEnrollment.
+uint32_t beginAttempt()
+{
+    holdToArm();
+    Frame f = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 200);
+    f.body.begin_enrollment.client_commitment.size = 32;
+    memset(f.body.begin_enrollment.client_commitment.bytes, 0x33, 32);
+    feed(encode(f));
+    Frame p = take();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_enrollment_pending_tag, p.which_body);
+    expectNothingSent();
+    TEST_ASSERT_TRUE(rig->engine.enrollment().attemptPending());
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store.failureCount());
+    return p.body.enrollment_pending.enrollment_id;
+}
+
+Bytes revealBody(uint32_t enrollmentId, size_t keyLen, size_t nonceLen)
+{
+    Bytes key(keyLen, 0x11), nonce(nonceLen, 0x22), body;
+    key[0] = 0x04;
+    putVarintField(body, kynoplan_gnss_v0_RevealEnrollment_enrollment_id_tag, enrollmentId);
+    putBytesField(body, kynoplan_gnss_v0_RevealEnrollment_client_public_key_tag, key);
+    putBytesField(body, kynoplan_gnss_v0_RevealEnrollment_client_sas_nonce_tag, nonce);
+    return body;
+}
+
+Bytes completeBody(uint32_t enrollmentId, size_t sigLen)
+{
+    Bytes body;
+    putVarintField(body, kynoplan_gnss_v0_CompleteEnrollment_enrollment_id_tag, enrollmentId);
+    putBytesField(body, kynoplan_gnss_v0_CompleteEnrollment_client_signature_tag, Bytes(sigLen, 0x44));
+    return body;
+}
+
+// The attempt ended as a failed step: no attempt left, ABORTED reported, one failure counted.
+void expectAttemptAborted()
+{
+    TEST_ASSERT_FALSE(rig->engine.enrollment().attemptPending());
+    TEST_ASSERT_EQUAL_UINT32(1, rig->store.failureCount());
+    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_authorization_status_tag, 98)));
+    Frame f = take();
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, f.body.authorization_status.enrollment_state);
+}
 } // namespace
 
 void setUp(void)
@@ -929,7 +1056,7 @@ static void test_handshake_expires_at_10000_and_expiry_counts_as_failure(void)
             feed(authFrame(cl, 140)); // late ClientAuth
             expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, 140);
         } else {
-            TEST_ASSERT_EQUAL_UINT32(1000, rig->engine.poll());
+            TEST_ASSERT_EQUAL_UINT32(POLL_IDLE, rig->engine.poll());
         }
         TEST_ASSERT_FALSE(rig->engine.handshakePending());
     }
@@ -1060,9 +1187,12 @@ static void test_session_ends_30s_after_last_valid_envelope(void)
     TEST_ASSERT_FALSE(engineHolds(cl.kD2c, 16));
 }
 
-static void test_poll_returns_nearest_deadline_capped_at_1000(void)
+// Idle, poll() asks for the 10 s store tick and nothing sooner (no 1 Hz wake); otherwise the nearest deadline.
+static void test_poll_returns_nearest_deadline_idle_10000(void)
 {
-    TEST_ASSERT_EQUAL_UINT32(1000, rig->engine.poll());
+    TEST_ASSERT_EQUAL_UINT32(POLL_IDLE, rig->engine.poll());
+    advance(0x80000000u);
+    TEST_ASSERT_EQUAL_UINT32(POLL_IDLE, rig->engine.poll());
     PeerClient cl;
     enroll(cl.key);
     connect(cl);
@@ -1074,7 +1204,7 @@ static void test_poll_returns_nearest_deadline_capped_at_1000(void)
     hello(b);
     TEST_ASSERT_EQUAL_UINT32(399, rig->engine.poll());
     advance(399);
-    TEST_ASSERT_EQUAL_UINT32(1000, rig->engine.poll()); // session gone, handshake 9601 ms away
+    TEST_ASSERT_EQUAL_UINT32(9601, rig->engine.poll()); // session gone, handshake 9601 ms away
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
     TEST_ASSERT_TRUE(rig->engine.handshakePending());
 }
@@ -1342,6 +1472,167 @@ static void test_retransmit_cache_repeats_revoke_and_rotate_without_reexecuting(
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_enrollments_tag, list.which_body);
 }
 
+// ---- review remediation: undecodable steps and secure frames, throttle order and wrap
+
+// SPEC 8.4 / negative.json ciphertext_177: an oversize secure frame fails the Frame decode, so it never reaches the
+// channel. With a session live it is still a secure frame: dropped silently, counted towards the 3-failure limit, and
+// the third ends the session. Without a session it is an undecodable pre-session frame: Error{MALFORMED}, request_id 0.
+static void test_oversize_secure_frame_in_session_dropped_silently_and_counted(void)
+{
+    PeerClient none;
+    uint8_t k[16] = {1};
+    TEST_ASSERT_TRUE(none.ch.begin(0x1234, 1, k, k, SecureChannel::Role::CLIENT));
+    feed(oversizeCiphertext(sealed(none, keepAlive(1))));
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 0);
+    TEST_ASSERT_EQUAL_STRING("decode", stage());
+
+    PeerClient cl;
+    enroll(cl.key);
+    connect(cl);
+    for (uint32_t i = 1; i <= 2; i++) {
+        feed(oversizeCiphertext(sealed(cl, keepAlive(30 + i))));
+        expectNothingSent();
+        TEST_ASSERT_EQUAL_STRING("decode", stage());
+        TEST_ASSERT_EQUAL_UINT32(i, rig->engine.channelForTest().consecutiveFailures());
+        TEST_ASSERT_TRUE(rig->engine.sessionLive());
+    }
+    expectAck(request(cl, keepAlive(33))); // a valid envelope resets the count
+    TEST_ASSERT_EQUAL_UINT32(0, rig->engine.channelForTest().consecutiveFailures());
+    for (int i = 0; i < 3; i++) {
+        feed(oversizeCiphertext(sealed(cl, keepAlive(40 + i))));
+        expectNothingSent();
+    }
+    TEST_ASSERT_FALSE(rig->engine.sessionLive());
+    TEST_ASSERT_FALSE(engineHolds(cl.kD2c, 16));
+}
+
+// SPEC 3.6 / 6.2: a RevealEnrollment or CompleteEnrollment the codec refuses is a failed step, also when a field exceeds
+// the nanopb buffer (decode, not field_length): 67-byte key, 17-byte nonce, 65-byte signature. The attempt ends as
+// ABORTED and the failure is counted; the answer is Error{MALFORMED} with request_id 0 (undecodable). A 66-byte key
+// still fits the padded nanopb struct (PB_BYTES_ARRAY_T(65) is 68 bytes), so it is refused at field_length with its
+// request_id echoed - and ends the attempt the same way.
+static void test_oversize_reveal_or_complete_ends_attempt_and_counts(void)
+{
+    struct Case {
+        pb_size_t tag;
+        size_t keyLen, nonceLen, sigLen;
+        const char *stage;
+        uint32_t rid;
+    };
+    const Case cases[] = {{kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 66, 16, 0, "field_length", 201},
+                          {kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 67, 16, 0, "decode", 0},
+                          {kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 65, 17, 0, "decode", 0},
+                          {kynoplan_gnss_v0_Frame_complete_enrollment_tag, 0, 0, 65, "decode", 0}};
+    for (const Case &c : cases) {
+        freshRig();
+        const uint32_t id = beginAttempt();
+        const Bytes body = c.tag == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ? revealBody(id, c.keyLen, c.nonceLen)
+                                                                                 : completeBody(id, c.sigLen);
+        feed(rawFrame(c.tag, 201, body));
+        TEST_ASSERT_EQUAL_STRING(c.stage, stage());
+        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, c.rid);
+        expectAttemptAborted();
+    }
+    // With no attempt pending the same frame changes nothing (an unauthenticated frame never moves the counter).
+    freshRig();
+    feed(rawFrame(kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 202, revealBody(1, 67, 16)));
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 0);
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store.failureCount());
+}
+
+// SPEC 6.2: a Reveal or Complete refused for its protocol_version or because the device became unavailable is a failed
+// step too; a refused BeginEnrollment is not a step of the pending attempt.
+static void test_reveal_or_complete_refused_for_version_or_availability_ends_attempt(void)
+{
+    const pb_size_t steps[] = {kynoplan_gnss_v0_Frame_reveal_enrollment_tag, kynoplan_gnss_v0_Frame_complete_enrollment_tag};
+    for (pb_size_t tag : steps) {
+        freshRig();
+        const uint32_t id = beginAttempt();
+        const Bytes body = tag == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ? revealBody(id, 65, 16) : completeBody(id, 64);
+        feed(rawFrame(tag, 210, body, 2));
+        Frame f = take();
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, f.which_body);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED, f.body.error.code);
+        expectAttemptAborted();
+
+        freshRig();
+        const uint32_t id2 = beginAttempt();
+        rig->status.value = kynoplan_gnss_v0_Availability_AVAILABILITY_REBROADCAST_MODE;
+        const Bytes body2 = tag == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ? revealBody(id2, 65, 16) : completeBody(id2, 64);
+        feed(rawFrame(tag, 211, body2));
+        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 211);
+        TEST_ASSERT_EQUAL_STRING("availability", stage());
+        rig->status.value = kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
+        expectAttemptAborted();
+    }
+    freshRig();
+    beginAttempt();
+    Frame b = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 212, 2);
+    b.body.begin_enrollment.client_commitment.size = 32;
+    feed(encode(b));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED, take().body.error.code);
+    TEST_ASSERT_TRUE(rig->engine.enrollment().attemptPending());
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store.failureCount());
+}
+
+// SPEC 7.4 spacing measured from the last answered Hello, not as a stored deadline: 2^31 + 1 ms after the 2 s window
+// closed a deadline compare would read the window as still ahead (the far side of the 32-bit wrap) and refuse the
+// Hello for another ~24.8 days. No poll() runs in between, as on an idle link.
+static void test_hello_spacing_not_stuck_after_2_31_ms_idle(void)
+{
+    PeerClient cl;
+    enroll(cl.key);
+    hello(cl, 1);
+    advance(HELLO_MIN_INTERVAL_MS + 0x80000000u + 1);
+    hello(cl, 2);
+    advance(1); // the new Hello started a new window
+    feed(helloFrame(cl, 3));
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 3, HELLO_MIN_INTERVAL_MS - 1);
+}
+
+// SPEC 7.4/7.5: the Hello rate limits come before the point validation, so a client cannot make the device validate a
+// curve point more often than the limits allow: inside the 2 s spacing and after three failures an invalid-point Hello
+// gets RATE_LIMITED (stage rate_limit), exactly as a valid one would, and changes nothing.
+static void test_hello_rate_limits_checked_before_point_validation(void)
+{
+    PeerClient cl, bad;
+    enroll(cl.key);
+    Bytes b = helloFrame(bad, 7);
+    Frame f;
+    RejectStage why;
+    TEST_ASSERT_TRUE(decodeFrame(b.data(), b.size(), f, why));
+    f.body.client_hello.client_ephemeral_key.bytes[64] ^= 0x01;
+    const Bytes offCurve = encode(f);
+
+    hello(cl, 1);
+    advance(1);
+    feed(offCurve);
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 7, HELLO_MIN_INTERVAL_MS - 1);
+    TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
+    TEST_ASSERT_TRUE(rig->engine.handshakePending());
+
+    advance(HELLO_MIN_INTERVAL_MS);
+    feed(offCurve); // outside the limits the point is validated
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 7);
+    TEST_ASSERT_EQUAL_STRING("validate_point", stage());
+    for (int i = 0; i < 3; i++) {
+        hello(cl, 10 + i);
+        failOnce(cl, 20 + i);
+        advance(HELLO_MIN_INTERVAL_MS);
+    }
+    feed(offCurve);
+    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 7, 0);
+    TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
+}
+
+// The flagged half of the unflagged probe: the mangled names it checks are the real symbols, so a signature change
+// cannot turn the unflagged case into a probe of a name that never exists.
+static void test_unflagged_probe_symbols_resolve_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeFillCapabilities != nullptr);
+    TEST_ASSERT_TRUE(&kpProbeDeriveSessionKeys != nullptr);
+}
+
 static void test_retransmit_cache_holds_last_4_and_idempotent_requests_reexecute(void)
 {
     PeerClient cl;
@@ -1390,7 +1681,7 @@ void setup()
     RUN_TEST(test_session_established_and_ephemeral_private_key_wiped);
     RUN_TEST(test_keepAlive_acked_and_unknown_body_encrypted_unsupported);
     RUN_TEST(test_session_ends_30s_after_last_valid_envelope);
-    RUN_TEST(test_poll_returns_nearest_deadline_capped_at_1000);
+    RUN_TEST(test_poll_returns_nearest_deadline_idle_10000);
     RUN_TEST(test_endSession_acks_first_then_tears_down_and_wipes);
     RUN_TEST(test_link_events_end_session_and_pending_handshake);
     RUN_TEST(test_three_consecutive_envelope_failures_end_session);
@@ -1404,6 +1695,12 @@ void setup()
     RUN_TEST(test_rotate_accepted_updates_caller_refuses_bad_signature_point_and_collision);
     RUN_TEST(test_retransmit_cache_repeats_revoke_and_rotate_without_reexecuting);
     RUN_TEST(test_retransmit_cache_holds_last_4_and_idempotent_requests_reexecute);
+    RUN_TEST(test_oversize_secure_frame_in_session_dropped_silently_and_counted);
+    RUN_TEST(test_oversize_reveal_or_complete_ends_attempt_and_counts);
+    RUN_TEST(test_reveal_or_complete_refused_for_version_or_availability_ends_attempt);
+    RUN_TEST(test_hello_spacing_not_stuck_after_2_31_ms_idle);
+    RUN_TEST(test_hello_rate_limits_checked_before_point_validation);
+    RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }
 
@@ -1411,27 +1708,16 @@ void loop() {}
 
 #else // !KYNOPLAN_GNSS_STREAM
 
-// Weak references: they resolve to null unless the module objects are linked into this binary.
-#include <stddef.h>
-#include <stdint.h>
 #include <unity.h>
-enum _kynoplan_gnss_v0_Availability : int;
-struct _kynoplan_gnss_v0_Capabilities;
-namespace kynoplan
-{
-void fillCapabilities(_kynoplan_gnss_v0_Availability availability, _kynoplan_gnss_v0_Capabilities &out) __attribute__((weak));
-bool deriveSessionKeys(const uint8_t *z, const uint8_t *clientNonce, const uint8_t *deviceNonce, const uint8_t *th, uint8_t *kC2d,
-                       uint8_t *kD2c) __attribute__((weak));
-} // namespace kynoplan
 
 void setUp(void) {}
 void tearDown(void) {}
 
-// fillCapabilities() lives in ProtocolEngine.cpp and deriveSessionKeys() in Handshake.cpp.
+// The probes resolve to null unless the module objects are linked into this binary.
 static void test_protocol_engine_not_linked_without_flag(void)
 {
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::fillCapabilities == nullptr, "ProtocolEngine linked into an unflagged build");
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::deriveSessionKeys == nullptr, "Handshake linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeFillCapabilities == nullptr, "ProtocolEngine linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeDeriveSessionKeys == nullptr, "Handshake linked into an unflagged build");
 }
 
 void setup()
