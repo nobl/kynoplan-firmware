@@ -35,6 +35,8 @@ bool generateKeyPair(uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN]
 bool verifyDigest(const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN], const uint8_t sig[P256_SIG_LEN]);
 // The hardware RNG (portduino: OpenSSL RAND_bytes), used for micro-ecc blinding.
 bool blindingRandom(uint8_t *dest, unsigned size);
+// blindingRandom for callers outside a backend session: takes its own (CC310: cryptLock and begin(), never end()).
+bool randomBytes(uint8_t *dest, unsigned size);
 // uecc::signDigest(priv, digest, rng), then this backend verifies the result against pub before returning it.
 bool signDigest(const uint8_t priv[P256_SCALAR_LEN], const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN],
                 uecc::RngFn rng, uint8_t sig[P256_SIG_LEN]);
@@ -66,7 +68,7 @@ namespace testing
 using CcmDecryptFn = bool (*)(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aadLen, const uint8_t *ct,
                               size_t ctLen, const uint8_t *tag, uint8_t *pt);
 extern CcmDecryptFn ccmDecryptOverride;
-// When set, ecdsaSign() blinds with this instead of backend::blindingRandom.
+// When set, ecdsaSign() blinds with this instead of backend::blindingRandom, and randomBytes() fills from it.
 extern uecc::RngFn blindingRngOverride;
 // Blinding requests micro-ecc made (one per signing attempt that reached a scalar multiplication), counted from 0.
 extern unsigned ueccBlindingCalls;

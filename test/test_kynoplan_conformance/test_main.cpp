@@ -1,9 +1,10 @@
-// Conformance of the KynoPlan GNSS wire codec with the contract fixtures (kynoplan-protocol, tag contract-v0.1):
-// decodeFrame(), decodeSecureMessage(), encodeFrame(), encodeSecureMessage(), frameFieldLengthsValid(),
-// secureMessageFieldLengthsValid(), errorFieldsValid() and rejectStageName() in
+// Conformance of the KynoPlan GNSS wire codec, transcripts and encrypted channel with the contract fixtures
+// (kynoplan-protocol, tag contract-v0.1): decodeFrame(), decodeSecureMessage(), encodeFrame(), encodeSecureMessage(),
+// frameFieldLengthsValid(), secureMessageFieldLengthsValid(), errorFieldsValid() and rejectStageName() in
 // src/modules/optional/KynoPlanGnss/FrameCodec.cpp, over the nanopb code generated from the vendored schema
-// (src/modules/optional/KynoPlanGnss/generated/, proto/regen.py). The vectors are KpProtocolVectors.h, exported from
-// the tag by kynoplan-protocol/tools/export_c_protocol_vectors.py; regenerate, never edit.
+// (src/modules/optional/KynoPlanGnss/generated/, proto/regen.py); the byte builders of Transcripts.cpp; and SecureChannel,
+// padMessage() and unpadMessage() in SecureChannel.cpp. The vectors are KpProtocolVectors.h, exported from the tag by
+// kynoplan-protocol/tools/export_c_protocol_vectors.py; regenerate, never edit.
 //
 // Contract pinned here:
 //  - SPEC 3.6a: every protobuf.json vector (30 Frame, 35 SecureMessage, 2 StreamSample) encodes from its field values
@@ -20,14 +21,29 @@
 //    VERSION_UNSUPPORTED. The two encoding_only fixtures carry all fields and must fail that check (they exist to pin
 //    the encoding, not as frames a device may send), every other Error fixture must pass it;
 //  - every pre_session_decode vector of negative.json is refused at its fixture stage or one of its alt_stages, and
-//    every device-side stage name in negative.json is a RejectStage name, so later stages report the fixture names.
+//    every device-side stage name in negative.json is a RejectStage name, so later stages report the fixture names;
+//  - SPEC 6.3/6.4 (enrollment.json): the client commitment, the comparison code (all 16 comparison_codes vectors
+//    plus the three flows), the transcript E and both enrollment signed messages are byte-exact;
+//  - SPEC 7.2/7.3/6.5 (handshake.json): H, C, both auth signed messages, TH and the rotate signed message are
+//    byte-exact. These are the bytes the device signs and verifies, so any difference fails every handshake;
+//  - SPEC 8.1/8.6 (envelopes.json): nonce, AAD and padded plaintext of all 8 envelopes are byte-exact, SecureChannel
+//    seals each fixture SecureMessage under its counter to exactly the 199-byte fixture frame and opens each frame
+//    back to the fixture SecureMessage in the other role, including counter 2^31 - 1;
+//  - SPEC 8.4 (negative.json secure_receive, all 20): each envelope is refused at its fixture stage or an alt_stage,
+//    the consecutive-failure counter rises by exactly one (zero for session_check), the last accepted and next send
+//    counters do not move, the session survives and its keys still open a valid frame. ciphertext_177 already fails
+//    the Frame decode, before the channel sees it. The sender_padding vector (a 160-byte SecureMessage) cannot be
+//    padded.
 //
 // Regressions guarded: a non-canonical encoder (unpacked repeated fields, emitted defaults, dropped empty oneof
 // members, optional zeros omitted); a decoder that rejects valid input or accepts a truncated varint; the 233 limit
 // off by one; a short key, nonce or signature accepted; a length check on the ciphertext that moves the 8.4 stage
 // order (ciphertext_175 would be reported as field_length instead of ciphertext_length); invalid UTF-8 labels
 // accepted; an Error with fields the contract forbids passing the sender check; stage names drifting from the fixture
-// names.
+// names; a transcript field missing, swapped, little-endian or hashed where the contract wants raw bytes (or the
+// reverse); a label without its 0x00 byte; the comparison code taken from the wrong hash bytes; the AAD built from the
+// received Frame.protocol_version instead of the negotiated one; a receive order that checks the session or counter
+// after decrypting; a rejected envelope that advances the replay window or ends the session early.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: neither the codec nor the nanopb descriptors must be linked into an unflagged build. That pins the
@@ -38,6 +54,8 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/FrameCodec.h"
 #include "modules/optional/KynoPlanGnss/ProtocolConstants.h"
+#include "modules/optional/KynoPlanGnss/SecureChannel.h"
+#include "modules/optional/KynoPlanGnss/Transcripts.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -179,6 +197,64 @@ RejectStage roundTripMessage(const SecureMessage &m)
     RejectStage why = RejectStage::COUNT;
     decodeSecureMessage(buf, len, out, why);
     return why;
+}
+
+const KpTestKey &testKey(const char *name)
+{
+    for (const auto &k : TEST_KEYS)
+        if (strcmp(k.name, name) == 0)
+            return k;
+    TEST_FAIL_MESSAGE(name);
+    return TEST_KEYS[0];
+}
+
+const uint8_t *pubOf(const char *name)
+{
+    const KpTestKey &k = testKey(name);
+    TEST_ASSERT_EQUAL_UINT32(PUBLIC_KEY_BYTES, k.publicKey.size);
+    return k.publicKey.data;
+}
+
+const KpHandshake &handshake(const char *name)
+{
+    for (const auto &h : HANDSHAKES)
+        if (strcmp(h.name, name) == 0)
+            return h;
+    TEST_FAIL_MESSAGE(name);
+    return HANDSHAKES[0];
+}
+
+const KpEnvelope &envelope(const char *name)
+{
+    for (const auto &e : ENVELOPES)
+        if (strcmp(e.name, name) == 0)
+            return e;
+    TEST_FAIL_MESSAGE(name);
+    return ENVELOPES[0];
+}
+
+void expectBytes(const uint8_t *got, size_t gotLen, KpBytes want, const char *what)
+{
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(want.size, gotLen, what);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(want.data, got, want.size, what);
+}
+
+// The role whose channel seals in the envelope's direction (dir 2 = device->client).
+SecureChannel::Role senderRole(uint32_t dirByte)
+{
+    return dirByte == (uint32_t)Direction::D2C ? SecureChannel::Role::DEVICE : SecureChannel::Role::CLIENT;
+}
+
+SecureChannel::Role receiverRole(uint32_t dirByte)
+{
+    return dirByte == (uint32_t)Direction::D2C ? SecureChannel::Role::CLIENT : SecureChannel::Role::DEVICE;
+}
+
+bool beginSession(SecureChannel &ch, const KpSession &s, SecureChannel::Role role, uint32_t sessionId, uint32_t version)
+{
+    TEST_ASSERT_EQUAL_UINT32(16, s.kC2d.size);
+    TEST_ASSERT_EQUAL_UINT32(16, s.kD2c.size);
+    return ch.begin(sessionId, version, s.kC2d.data, s.kD2c.data, role);
 }
 } // namespace
 
@@ -502,6 +578,232 @@ static void test_secureFrame_ciphertextLength_left_to_8_4_order(void)
     TEST_ASSERT_TRUE(stageIn(why, longCt->stage, longCt->altStages, longCt->altStagesCount));
 }
 
+// The counts pin that the exporter emitted every S2 vector; a short table would let the loops below pass.
+static void test_s2_vector_tables_complete(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(3, countOf(ENROLLMENTS));
+    TEST_ASSERT_EQUAL_UINT32(16, countOf(COMPARISON_CODES));
+    TEST_ASSERT_EQUAL_UINT32(2, countOf(HANDSHAKES));
+    TEST_ASSERT_EQUAL_UINT32(1, countOf(ROTATIONS));
+    TEST_ASSERT_EQUAL_UINT32(8, countOf(ENVELOPES));
+    size_t secureReceive = 0, senderPadding = 0;
+    for (const auto &n : NEGATIVES) {
+        secureReceive += strcmp(n.category, "secure_receive") == 0;
+        senderPadding += strcmp(n.category, "sender_padding") == 0;
+    }
+    TEST_ASSERT_EQUAL_UINT32(20, secureReceive);
+    TEST_ASSERT_EQUAL_UINT32(1, senderPadding);
+}
+
+static void test_enrollment_commitment_code_E_and_signed_messages_byteExact(void)
+{
+    for (const auto &v : ENROLLMENTS) {
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(PUBLIC_KEY_BYTES, v.clientPublicKey.size, v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(PUBLIC_KEY_BYTES, v.deviceIdentityKey.size, v.name);
+        uint8_t commitment[COMMITMENT_BYTES];
+        TEST_ASSERT_TRUE_MESSAGE(enrollCommitment(v.clientPublicKey.data, v.clientSasNonce.data, v.labelUtf8.data,
+                                                  v.labelUtf8.size, v.replaceAll, commitment),
+                                 v.name);
+        expectBytes(commitment, sizeof(commitment), v.clientCommitment, v.name);
+
+        ComparisonCode code = comparisonCode(v.clientPublicKey.data, v.deviceIdentityKey.data, v.clientSasNonce.data,
+                                             v.deviceNonce.data, v.replaceAll);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(v.sas, code.sas, v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(v.sasFirstBlinks, code.first, v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(v.sasSecondBlinks, code.second, v.name);
+
+        uint8_t e[ENROLL_TRANSCRIPT_MAX];
+        size_t eLen = enrollmentTranscript(v.protocolVersion, v.enrollmentId, v.deviceIdentityKey.data, v.deviceNonce.data,
+                                           v.clientPublicKey.data, v.clientSasNonce.data, v.clientCommitment.data,
+                                           v.labelUtf8.data, v.labelUtf8.size, v.replaceAll, e);
+        expectBytes(e, eLen, v.transcriptE, v.name);
+
+        uint8_t client[ENROLL_CLIENT_MESSAGE_MAX], device[ENROLL_DEVICE_MESSAGE_MAX];
+        expectBytes(client, enrollClientMessage(e, eLen, client), v.clientSignedMessage, v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(SIGNATURE_BYTES, v.clientSignature.size, v.name);
+        expectBytes(device, enrollDeviceMessage(e, eLen, v.clientSignature.data, device), v.deviceSignedMessage, v.name);
+    }
+    // A label above 16 bytes (3.6) is refused by both builders rather than hashed.
+    const KpEnrollment &v = ENROLLMENTS[0];
+    uint8_t label[LABEL_MAX_BYTES + 1], commitment[COMMITMENT_BYTES], e[ENROLL_TRANSCRIPT_MAX];
+    memset(label, 'L', sizeof(label));
+    TEST_ASSERT_FALSE(enrollCommitment(v.clientPublicKey.data, v.clientSasNonce.data, label, sizeof(label), false, commitment));
+    TEST_ASSERT_EQUAL_UINT32(0, enrollmentTranscript(1, 1, v.deviceIdentityKey.data, v.deviceNonce.data, v.clientPublicKey.data,
+                                                     v.clientSasNonce.data, v.clientCommitment.data, label, sizeof(label), false,
+                                                     e));
+    TEST_ASSERT_TRUE(enrollCommitment(v.clientPublicKey.data, v.clientSasNonce.data, label, LABEL_MAX_BYTES, false, commitment));
+}
+
+static void test_comparison_codes_all_16_byteExact(void)
+{
+    bool seen[16] = {};
+    for (const auto &c : COMPARISON_CODES) {
+        ComparisonCode code = comparisonCode(c.clientPublicKey.data, c.deviceIdentityKey.data, c.clientSasNonce.data,
+                                             c.deviceNonce.data, c.replaceAll);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "sas %u", (unsigned)c.sas);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(c.sas, code.sas, msg);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(c.first, code.first, msg);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(c.second, code.second, msg);
+        TEST_ASSERT_TRUE(c.sas < 16);
+        seen[c.sas] = true;
+    }
+    for (bool s : seen)
+        TEST_ASSERT_TRUE_MESSAGE(s, "every code 0..15 has a vector");
+}
+
+static void test_handshake_H_C_signed_messages_and_TH_byteExact(void)
+{
+    for (const auto &v : HANDSHAKES) {
+        uint8_t h[HELLO_TRANSCRIPT_BYTES], c[CHALLENGE_TRANSCRIPT_BYTES];
+        helloTranscript(v.keyId.data, pubOf(v.clientEphemeralKey), v.clientNonce.data, v.clientVersionMax, h);
+        expectBytes(h, sizeof(h), v.H, v.name);
+        challengeTranscript(v.sessionId, pubOf(v.deviceEphemeralKey), v.deviceNonce.data, v.selectedVersion, v.deviceVersionMax,
+                            (uint8_t)v.cryptoSuite, c);
+        expectBytes(c, sizeof(c), v.C, v.name);
+
+        uint8_t dev[AUTH_DEVICE_MESSAGE_BYTES], cli[AUTH_CLIENT_MESSAGE_BYTES];
+        authDeviceMessage(pubOf(v.deviceKey), h, c, dev);
+        expectBytes(dev, sizeof(dev), v.deviceSignedMessage, v.name);
+        authClientMessage(pubOf(v.deviceKey), pubOf(v.clientKey), h, c, v.deviceSignature.data, cli);
+        expectBytes(cli, sizeof(cli), v.clientSignedMessage, v.name);
+
+        uint8_t th[crypto::SHA256_LEN];
+        transcriptHash(pubOf(v.deviceKey), pubOf(v.clientKey), h, c, v.deviceSignature.data, v.clientSignature.data, th);
+        expectBytes(th, sizeof(th), v.TH, v.name);
+    }
+}
+
+static void test_rotation_signed_message_byteExact(void)
+{
+    for (const auto &r : ROTATIONS) {
+        const KpHandshake &hs = handshake(r.session);
+        uint8_t msg[ROTATE_MESSAGE_BYTES];
+        rotateMessage(pubOf(hs.deviceKey), pubOf(r.oldClientKey), pubOf(r.newClientKey), hs.TH.data, msg);
+        expectBytes(msg, sizeof(msg), r.signedMessage, r.name);
+    }
+}
+
+static void test_envelopes_nonce_aad_and_padding_byteExact(void)
+{
+    for (const auto &v : ENVELOPES) {
+        Direction dir = (Direction)v.dirByte;
+        uint8_t nonce[CCM_NONCE_BYTES], aad[ENVELOPE_AAD_BYTES], padded[PLAINTEXT_BYTES];
+        envelopeNonce(dir, ENVELOPE_SESSION.sessionId, v.counter, nonce);
+        expectBytes(nonce, sizeof(nonce), v.nonce, v.name);
+        envelopeAad(ENVELOPE_SESSION.negotiatedVersion, dir, ENVELOPE_SESSION.sessionId, v.counter, aad);
+        expectBytes(aad, sizeof(aad), v.aad, v.name);
+        TEST_ASSERT_TRUE_MESSAGE(padMessage(v.secureMessage.data, v.secureMessage.size, padded), v.name);
+        expectBytes(padded, sizeof(padded), v.paddedPlaintext, v.name);
+        size_t len = 0;
+        TEST_ASSERT_TRUE_MESSAGE(unpadMessage(padded, len), v.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(v.secureMessage.size, len, v.name);
+    }
+}
+
+static void test_envelopes_seal_byteExact(void)
+{
+    for (const auto &v : ENVELOPES) {
+        SecureChannel ch;
+        TEST_ASSERT_TRUE(beginSession(ch, ENVELOPE_SESSION, senderRole(v.dirByte), ENVELOPE_SESSION.sessionId,
+                                      ENVELOPE_SESSION.negotiatedVersion));
+        ch.setCountersForTest(v.counter, 0);
+        SecureMessage m;
+        v.decrypted(m);
+        uint8_t frame[SECURE_FRAME_BYTES];
+        TEST_ASSERT_TRUE_MESSAGE(ch.seal(m, frame), v.name);
+        expectBytes(frame, sizeof(frame), v.frame, v.name);
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE((uint64_t)v.counter + 1, ch.nextSendCounter(), v.name);
+    }
+}
+
+static void test_envelopes_open_byteExact(void)
+{
+    for (const auto &v : ENVELOPES) {
+        SecureChannel ch;
+        TEST_ASSERT_TRUE(beginSession(ch, ENVELOPE_SESSION, receiverRole(v.dirByte), ENVELOPE_SESSION.sessionId,
+                                      ENVELOPE_SESSION.negotiatedVersion));
+        Frame f;
+        RejectStage why = RejectStage::COUNT;
+        TEST_ASSERT_TRUE_MESSAGE(decodeFrame(v.frame.data, v.frame.size, f, why), v.name);
+        SecureMessage out;
+        TEST_ASSERT_TRUE_MESSAGE(ch.open(f, out, why), v.name);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE("none", rejectStageName(why), v.name);
+        uint8_t buf[MAX_SECURE_MESSAGE_BYTES];
+        size_t len = 0;
+        TEST_ASSERT_TRUE_MESSAGE(encodeSecureMessage(out, buf, sizeof(buf), len), v.name);
+        expectBytes(buf, len, v.secureMessage, v.name);
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(v.counter, ch.lastAcceptedCounter(), v.name);
+    }
+}
+
+static void test_secureReceive_negatives_hit_stage_and_count_exactly(void)
+{
+    size_t checked = 0;
+    for (const auto &n : NEGATIVES) {
+        if (strcmp(n.category, "secure_receive") != 0)
+            continue;
+        checked++;
+        TEST_ASSERT_TRUE_MESSAGE(n.hasReceiver && !n.accept, n.name);
+        bool d2c = strcmp(n.receiverDirection, "d2c") == 0;
+        TEST_ASSERT_TRUE_MESSAGE(d2c || strcmp(n.receiverDirection, "c2d") == 0, n.name);
+        SecureChannel ch;
+        TEST_ASSERT_TRUE_MESSAGE(beginSession(ch, NEGATIVE_SESSION,
+                                              d2c ? SecureChannel::Role::CLIENT : SecureChannel::Role::DEVICE,
+                                              n.receiverSessionId, n.receiverNegotiatedVersion),
+                                 n.name);
+        uint64_t last = n.hasReceiverLastAcceptedCounter ? n.receiverLastAcceptedCounter : 0;
+        ch.setCountersForTest(1, last);
+
+        char msg[96];
+        Frame f;
+        RejectStage why = RejectStage::NONE;
+        if (!decodeFrame(n.inputFrame.data, n.inputFrame.size, f, why)) {
+            // Refused by the Frame decode, before the channel: only ciphertext_177 (oversize buffer) is expected here.
+            snprintf(msg, sizeof(msg), "%s: Frame decode %s, want %s", n.name, rejectStageName(why), n.stage);
+            TEST_ASSERT_TRUE_MESSAGE(stageIn(why, n.stage, n.altStages, n.altStagesCount), msg);
+            TEST_ASSERT_EQUAL_STRING_MESSAGE("ciphertext_177", n.name, msg);
+        } else {
+            SecureMessage out;
+            TEST_ASSERT_FALSE_MESSAGE(ch.open(f, out, why), n.name);
+            snprintf(msg, sizeof(msg), "%s: got %s, want %s", n.name, rejectStageName(why), n.stage);
+            TEST_ASSERT_TRUE_MESSAGE(stageIn(why, n.stage, n.altStages, n.altStagesCount), msg);
+            uint32_t counted = why == RejectStage::SESSION_CHECK ? 0 : 1;
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(counted, ch.consecutiveFailures(), msg);
+            TEST_ASSERT_EQUAL(0, out.which_body);
+        }
+        TEST_ASSERT_TRUE_MESSAGE(ch.active(), n.name);
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(last, ch.lastAcceptedCounter(), n.name);
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(1, ch.nextSendCounter(), n.name);
+
+        // No other state changed: the same keys and window still accept a valid envelope.
+        const KpEnvelope &valid = envelope(d2c ? "sample_all_fields_d2c_5" : "keep_alive_c2d_max_counter");
+        TEST_ASSERT_TRUE(valid.counter > last);
+        TEST_ASSERT_TRUE(decodeFrame(valid.frame.data, valid.frame.size, f, why));
+        SecureMessage out;
+        TEST_ASSERT_TRUE_MESSAGE(ch.open(f, out, why), n.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, ch.consecutiveFailures(), n.name);
+    }
+    TEST_ASSERT_EQUAL_UINT32(20, checked);
+}
+
+static void test_senderPadding_negative_refused(void)
+{
+    size_t checked = 0;
+    for (const auto &n : NEGATIVES) {
+        if (strcmp(n.category, "sender_padding") != 0)
+            continue;
+        checked++;
+        TEST_ASSERT_EQUAL_STRING("padding", n.stage);
+        TEST_ASSERT_EQUAL_UINT32(PLAINTEXT_BYTES, n.secureMessage.size);
+        uint8_t out[PLAINTEXT_BYTES];
+        TEST_ASSERT_FALSE_MESSAGE(padMessage(n.secureMessage.data, n.secureMessage.size, out), n.name);
+        // One byte shorter is the largest message a sender may pad.
+        TEST_ASSERT_TRUE(padMessage(n.secureMessage.data, n.secureMessage.size - 1, out));
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, checked);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -520,6 +822,16 @@ void setup()
     RUN_TEST(test_fieldLength_maxima_checked_by_codec_not_only_nanopb);
     RUN_TEST(test_label_invalid_utf8_rejected_at_decode);
     RUN_TEST(test_secureFrame_ciphertextLength_left_to_8_4_order);
+    RUN_TEST(test_s2_vector_tables_complete);
+    RUN_TEST(test_enrollment_commitment_code_E_and_signed_messages_byteExact);
+    RUN_TEST(test_comparison_codes_all_16_byteExact);
+    RUN_TEST(test_handshake_H_C_signed_messages_and_TH_byteExact);
+    RUN_TEST(test_rotation_signed_message_byteExact);
+    RUN_TEST(test_envelopes_nonce_aad_and_padding_byteExact);
+    RUN_TEST(test_envelopes_seal_byteExact);
+    RUN_TEST(test_envelopes_open_byteExact);
+    RUN_TEST(test_secureReceive_negatives_hit_stage_and_count_exactly);
+    RUN_TEST(test_senderPadding_negative_refused);
     exit(UNITY_END());
 }
 

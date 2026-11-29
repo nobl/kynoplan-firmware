@@ -201,6 +201,13 @@ bool blindingRandom(uint8_t *dest, unsigned size)
     return size <= CRYS_MAX_LEN && nRFCrypto.Random.generate(dest, (uint16_t)size);
 }
 
+// Not HardwareRNG::fill(): its end() would stop the library under the CcmStream and LESC users (RISK-004).
+bool randomBytes(uint8_t *dest, unsigned size)
+{
+    Cc310Session cc(true);
+    return cc.ok() && blindingRandom(dest, size);
+}
+
 bool signDigest(const uint8_t priv[P256_SCALAR_LEN], const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN],
                 uecc::RngFn rng, uint8_t sig[P256_SIG_LEN])
 {

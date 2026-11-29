@@ -28,6 +28,8 @@
 //  - the blinding RNG is probed before signing and a failure is latched: a dead RNG costs no scalar multiplication, a
 //    failure mid-signature costs one (not uECC_RNG_MAX_TRIES = 64 under cryptLock), and a transient failure never
 //    releases the next RFC 6979 candidate's valid but non-canonical signature;
+//  - randomBytes() (the module's nonces and ids) fills from the backend RNG - the same blinding RNG, not
+//    HardwareRNG::fill(), whose end() would stop the CC310 under the stream - and fails closed with its output wiped;
 //  - selfTest(), the known-answer test the module runs at start on the device, passes on a correct build and fails
 //    when signing fails;
 //  - CcmStream (the 1 Hz path's fixed-buffer CCM) reproduces the envelopes, rejects oversize input and wipes outputs;
@@ -41,8 +43,8 @@
 // chaining errors; swapped ECDH/HKDF inputs; accepting an all-zero shared secret; accepting compressed, off-curve or
 // out-of-range points; accepting r = 0 / s = n; random-nonce signing; CCM AAD truncation (the in-tree aes-ccm.cpp caps
 // AAD at 30 bytes); plaintext of a forged envelope left in the caller's buffer; a signature released unverified or after
-// an RNG failure; 64 scalar multiplications under cryptLock on a dead RNG; a word-size-dependent RFC 6979 bug that only
-// the 32-bit device build would show.
+// an RNG failure; RNG leftovers released after a failed fill; 64 scalar multiplications under cryptLock on a dead RNG;
+// a word-size-dependent RFC 6979 bug that only the 32-bit device build would show.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: KpCrypto (kynoplan::crypto) or the vendored micro-ecc must not be linked into an unflagged build. That
@@ -485,6 +487,39 @@ static void test_self_test_passes_and_fails_closed_on_rng_failure(void)
     TEST_ASSERT_TRUE(selfTest());
 }
 
+static bool garbageThenFailRng(uint8_t *dest, unsigned size)
+{
+    memset(dest, 0x5A, size);
+    return false;
+}
+
+// The module's nonces, session and stream ids come from randomBytes(): a real fill from the backend RNG, nothing for
+// n = 0, and on failure false with the partial output wiped, so a caller ignoring the result cannot send RNG leftovers.
+static void test_randomBytes_fills_from_backend_and_fails_closed(void)
+{
+    uint8_t a[32] = {}, b[32] = {};
+    TEST_ASSERT_TRUE(randomBytes(a, sizeof(a)));
+    TEST_ASSERT_TRUE(randomBytes(b, sizeof(b)));
+    TEST_ASSERT_FALSE(allZero(a, sizeof(a)));
+    TEST_ASSERT_TRUE(memcmp(a, b, sizeof(a)) != 0);
+    TEST_ASSERT_TRUE(randomBytes(nullptr, 0));
+    TEST_ASSERT_FALSE(randomBytes(nullptr, 1));
+
+    scriptRng(0, 0);
+    testing::blindingRngOverride = &scriptedRng;
+    bool ok = randomBytes(a, sizeof(a));
+    testing::blindingRngOverride = nullptr;
+    TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1, rngCalls, "randomBytes() draws from the blinding RNG");
+    TEST_ASSERT_EACH_EQUAL_HEX8(0x3C, a, sizeof(a));
+
+    testing::blindingRngOverride = &garbageThenFailRng;
+    ok = randomBytes(a, sizeof(a));
+    testing::blindingRngOverride = nullptr;
+    TEST_ASSERT_FALSE(ok);
+    TEST_ASSERT_TRUE(allZero(a, sizeof(a)));
+}
+
 // --- AES-128-CCM ---
 
 static std::vector<uint8_t> envelopeKey(const EnvelopeVector &v)
@@ -891,6 +926,7 @@ void setup()
     RUN_TEST(test_uecc_signer_aborts_after_one_attempt_when_blinding_rng_fails);
     RUN_TEST(test_uecc_signer_transient_rng_failure_releases_no_signature);
     RUN_TEST(test_self_test_passes_and_fails_closed_on_rng_failure);
+    RUN_TEST(test_randomBytes_fills_from_backend_and_fails_closed);
     RUN_TEST(test_ccm_reproduces_envelopes);
     RUN_TEST(test_ccm_rejects_tampering_and_wipes_output);
     RUN_TEST(test_ccm_decrypt_failure_wipes_output_whatever_the_backend);

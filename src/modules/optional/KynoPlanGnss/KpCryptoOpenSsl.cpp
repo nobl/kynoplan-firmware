@@ -135,6 +135,11 @@ bool blindingRandom(uint8_t *dest, unsigned size)
     return size <= INT_MAX && RAND_bytes(dest, (int)size) == 1;
 }
 
+bool randomBytes(uint8_t *dest, unsigned size)
+{
+    return blindingRandom(dest, size);
+}
+
 // Same signer as the device (vendored micro-ecc); OpenSSL verifying against the caller's public key is the independent check.
 bool signDigest(const uint8_t priv[P256_SCALAR_LEN], const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN],
                 uecc::RngFn rng, uint8_t sig[P256_SIG_LEN])

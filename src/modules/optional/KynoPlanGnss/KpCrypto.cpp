@@ -6,6 +6,7 @@
 #include "KpUeccConfig.h"
 #include "security/SecureZero.h"
 #include <SHA256.h>
+#include <limits.h>
 #include <new>
 #include <string.h>
 
@@ -162,6 +163,24 @@ bool p256PublicKeyValid(const uint8_t *pub, size_t pubLen)
 bool p256PrivateKeyValid(const uint8_t priv[P256_SCALAR_LEN])
 {
     return priv && inScalarRange(priv);
+}
+
+bool randomBytes(uint8_t *out, size_t n)
+{
+    if (n == 0)
+        return true;
+    if (!out)
+        return false;
+    bool ok = n <= UINT_MAX;
+#if defined(PIO_UNIT_TESTING)
+    if (ok && testing::blindingRngOverride)
+        ok = testing::blindingRngOverride(out, (unsigned)n);
+    else
+#endif
+        ok = ok && backend::randomBytes(out, (unsigned)n);
+    if (!ok)
+        secureWipe(out, n);
+    return ok;
 }
 
 bool p256GenerateKeyPair(uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN])

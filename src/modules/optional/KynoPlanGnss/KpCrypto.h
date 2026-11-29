@@ -56,6 +56,8 @@ bool p256PointEncodingValid(const uint8_t *pub, size_t pubLen);
 bool p256SignatureScalarsValid(const uint8_t sig[P256_SIG_LEN]);
 // Private scalar in [1, n-1].
 bool p256PrivateKeyValid(const uint8_t priv[P256_SCALAR_LEN]);
+// n bytes from the hardware RNG (portduino: OS CSPRNG); takes cryptLock and never ends the CC310 library. False: out wiped.
+bool randomBytes(uint8_t *out, size_t n);
 // Fresh key pair from the hardware RNG (portduino: OS CSPRNG). False if the RNG cannot be used.
 bool p256GenerateKeyPair(uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN]);
 
