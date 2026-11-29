@@ -543,11 +543,30 @@ static void hold()
     kynoplanGnssOnButton(false, t + 1500);
 }
 
-/// 6.2 steps 0-3 through the button tap and BLE: armed, Begin, Reveal; the code is showing, a HOLD would confirm.
+/// Runs the module in 50 ms steps until `done()` holds (at most `maxMs`), so the signal player and timers advance.
+template <typename Pred> static void runModuleUntil(Pred done, uint32_t maxMs)
+{
+    for (uint32_t t = 0; !done() && t < maxMs; t += 50) {
+        Time::advanceTestMillis(50);
+        runModule();
+    }
+    TEST_ASSERT_TRUE_MESSAGE(done(), "condition not reached while running the module");
+}
+
+/// DEF-001: a confirming HOLD counts only when pressed after the code has been shown in full once.
+static void runUntilCodeShown()
+{
+    runModuleUntil([] { return kpModule->engineForTest().enrollment().codeShown(); }, 30000);
+}
+
+/// 6.2 steps 0-3 through the button tap and BLE: armed, Begin, Reveal; the code is showing. A normal arming takes
+/// Begin only HOLD_TWICE_WINDOW_MS after its HOLD (DEF-001), so the client waits that long first, as the app retries.
 static void enrollUntilWaitingForConfirmation(KpClient &cl)
 {
     hold();
     TEST_ASSERT_EQUAL(Enrollment::State::ARMED, kpModule->engineForTest().enrollment().state());
+    const uint32_t armedAt = Time::getMillis(); // hold() hands the release to the tap without advancing the clock
+    runModuleUntil([armedAt] { return Time::getMillis() - armedAt >= HOLD_TWICE_WINDOW_MS; }, HOLD_TWICE_WINDOW_MS + 100);
     uint8_t sasNonce[16];
     for (int i = 0; i < 16; i++)
         sasNonce[i] = (uint8_t)(0x30 + i);
@@ -577,6 +596,7 @@ void test_confirmed_push_after_an_unseen_config_restart_is_dropped(void)
 {
     client.reset(new KpClient(deviceSend, deviceRecv));
     enrollUntilWaitingForConfirmation(*client);
+    runUntilCodeShown();
     wantConfig(*ble); // the BLE task bumped the generation; runOnce() has not run
     hold();
     TEST_ASSERT_EQUAL(Enrollment::State::CONFIRMED, kpModule->engineForTest().enrollment().state());
@@ -587,6 +607,7 @@ void test_confirmed_push_after_an_unseen_config_restart_is_dropped(void)
 
     Time::advanceTestMillis(ENDED_STATUS_SHOWN_MS + 1);
     enrollUntilWaitingForConfirmation(*client);
+    runUntilCodeShown();
     hold();
     kptest::Frame push = decode(deviceRecv());
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_authorization_status_tag, push.which_body, "control: pushed");
