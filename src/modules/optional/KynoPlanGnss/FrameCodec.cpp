@@ -54,6 +54,7 @@ const char *const STAGE_NAMES[] = {
     "enrollment_state",
     "slots_full",
     "key_id_collision",
+    "link_down",
 };
 static_assert(sizeof(STAGE_NAMES) / sizeof(STAGE_NAMES[0]) == (size_t)RejectStage::COUNT, "one name per stage");
 

@@ -207,13 +207,17 @@ bool isMeasuredMode(char mode)
 }
 } // namespace
 
+int64_t epochUtcSecond(const GnssEpoch &epoch)
+{
+    return epoch.hasDate ? epoch.fixUtcMs / MS_PER_S : (int64_t)(epoch.utcTodMs / MS_PER_S);
+}
+
 bool selectForPeriod(const GnssEpoch &epoch, uint32_t periodMs)
 {
     uint32_t periodS = (periodMs + MS_PER_S / 2) / MS_PER_S;
     if (periodS == 0)
         periodS = 1;
-    const int64_t secs = epoch.hasDate ? epoch.fixUtcMs / MS_PER_S : (int64_t)(epoch.utcTodMs / MS_PER_S);
-    return secs % periodS == 0;
+    return epochUtcSecond(epoch) % periodS == 0;
 }
 
 NmeaEpochAssembler::NmeaEpochAssembler(uint32_t epochTimeoutMs) : timeoutMs(epochTimeoutMs) {}

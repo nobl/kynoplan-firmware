@@ -36,9 +36,9 @@ class ProtocolEngine
     bool begin();
     // One received frame of the BLE connection connGen; a new connGen is a new connection (throttles reset).
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen);
-    // Config restart (false) or disconnect (true): ends the session and the pending handshake; a close also resets
-    // the per-connection Hello throttles.
-    void onLinkEvent(bool connectionClosed);
+    // A link event ends the session and the pending handshake; newConnection (a new physical BLE connection, not a
+    // config restart or a ToRadio disconnect) also resets the per-connection Hello throttles (7.4).
+    void onLinkEvent(bool newConnection);
     // One button sample (ButtonThread, main loop); true = the enrollment owns the button and nothing else may act on it.
     bool onButton(bool pressed, uint32_t nowMs);
     // One assembled epoch (GPS drain, main loop): produces or replaces the pending sample only; poll() hands it off.

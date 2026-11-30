@@ -12,6 +12,9 @@
 #include <InternalFileSystem.h>
 #include <bluefruit.h>
 #include <utility/bonding.h>
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
+#endif
 static BLEService meshBleService = BLEService(BLEUuid(MESH_SERVICE_UUID_16));
 static BLECharacteristic fromNum = BLECharacteristic(BLEUuid(FROMNUM_UUID_16));
 static BLECharacteristic fromRadio = BLECharacteristic(BLEUuid(FROMRADIO_UUID_16));
@@ -174,6 +177,9 @@ void onConnect(uint16_t conn_handle)
     if (bluetoothPhoneAPI) {
         bluetoothPhoneAPI->setAdminAuthorized(false);
     }
+#endif
+#if defined(KYNOPLAN_GNSS_STREAM)
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED); // a new physical link: fresh KynoPlan Hello throttles
 #endif
 
     // Notify UI (or any other interested firmware components)

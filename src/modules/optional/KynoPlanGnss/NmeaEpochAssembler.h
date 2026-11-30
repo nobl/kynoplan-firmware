@@ -54,8 +54,11 @@ struct NmeaEpochStats {
     uint32_t queueOverflows;   // epochs dropped (oldest first) because the output queue was full
 };
 
+// The epoch's whole UTC second: Unix seconds with a date, else seconds of the day.
+int64_t epochUtcSecond(const GnssEpoch &epoch);
 // Epochs on a UTC-second grid (1000 = every, 2000 = even seconds); periodMs rounds to whole seconds, minimum 1.
-// The fix time's fraction is ignored, so above 1 Hz every epoch within a selected second passes.
+// The fix time's fraction is ignored, so above 1 Hz every epoch within a selected second passes (Stream keeps only the
+// first of each second).
 bool selectForPeriod(const GnssEpoch &epoch, uint32_t periodMs);
 
 // Byte-fed NMEA parser for GGA/RMC (any talker) that emits one GnssEpoch per receiver fix time.

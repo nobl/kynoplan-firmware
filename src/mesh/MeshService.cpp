@@ -33,6 +33,7 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "Default.h"
 #include "Throttle.h"
+#include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssPort.h"
 const uint32_t kynoplanLocalOnlyGuardInstalled = 1;
 static constexpr uint32_t KYNOPLAN_GNSS_DROP_WARN_INTERVAL_MS = ONE_MINUTE_MS;
@@ -316,6 +317,9 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
         (void)sendQueueStatusToPhone(router->getQueueStatus(), meshtastic_Routing_Error_NOT_AUTHORIZED, p.id);
         return;
     }
+    // The module takes its copy here, stamped with this moment's BLE link; the packet then goes on as before
+    if (kynoplanGnssPortPacket(p))
+        kynoplanGnssOnClientFrame(p.decoded.payload.bytes, p.decoded.payload.size);
 #endif
     // Transparent mode: encrypted frames go to the radio as built. Decoded packets are only for this node (admin).
     if (config.lora.transparent_mode) {
@@ -603,6 +607,20 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
     }
     fromNum++;
 }
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+bool MeshService::trySendToPhone(meshtastic_MeshPacket *p)
+{
+    // The enqueue's own result, not an earlier numFree() look another producer may have overtaken. Port 300 is opaque
+    // here, so sendToPhone()'s decode, user-id and payload checks have nothing to do.
+    if (!toPhoneQueue.enqueue(p, 0)) {
+        releaseToPool(p);
+        return false;
+    }
+    fromNum++;
+    return true;
+}
+#endif
 
 void MeshService::sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage *m)
 {

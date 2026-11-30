@@ -1221,6 +1221,9 @@ bool GPS::setup()
             _serial_gps->write("$PAIR062,4,1*3B\r\n"); // RMC ON
             _serial_gps->write("$PAIR062,5,0*3B\r\n"); // VTG OFF
             _serial_gps->write("$PAIR062,6,0*38\r\n"); // ZDA ON
+#if defined(KYNOPLAN_GNSS_STREAM)
+            _serial_gps->write("$PAIR050,1000*12\r\n"); // 1 Hz fix rate: KynoPlan selects epochs by UTC second (SPEC 9.2)
+#endif
 
             delay(250);
             _serial_gps->write("$PAIR513*3D\r\n"); // save configuration

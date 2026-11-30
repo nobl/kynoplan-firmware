@@ -35,6 +35,7 @@ enum class RejectStage : uint8_t {
     ENROLLMENT_STATE, // 6.2: no attempt, another enrollment_id or a step out of order
     SLOTS_FULL,       // 6.2
     KEY_COLLISION,    // 6.2 step 3, 6.5
+    LINK_DOWN,        // device-local: a ClientHello no answer could reach (no crypto, no throttle state)
     COUNT,
 };
 

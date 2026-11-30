@@ -1,21 +1,33 @@
 // KynoPlan GNSS module glue, end to end through the real BLE PhoneAPI -> MeshService -> Router -> module path.
 //
 // Under test:
-//   - KynoPlanGnssModule (src/modules/optional/KynoPlanGnss/KynoPlanGnssModule.cpp): handleReceived() as the BLE task
-//     runs it (copy into IngressMailbox only), runOnce() (link generations, one frame per run, ProtocolEngine::poll()),
-//     the platform adapters (linkUp/queueEmpty/sendFrame over MeshService::sendToPhone, availability, clock), the
-//     wantsReceiverAwake mirror with its kynoplanGnssKick() edge, the GPS and button taps, the link-marker check.
+//   - KynoPlanGnssModule (src/modules/optional/KynoPlanGnss/KynoPlanGnssModule.cpp): onClientFrame() as the BLE task
+//     runs it from MeshService::handleToRadio() (copy into IngressMailbox only, stamped at ingress), handleReceived()
+//     (consumes the routed copy), runOnce() (link generations, one frame per run, ProtocolEngine::poll(), the cross-task
+//     wake kept through OSThread::run()), the platform adapters (linkUp/queueEmpty/sendFrame over
+//     MeshService::trySendToPhone, availability, clock), the wantsReceiverAwake mirror with its kynoplanGnssKick() edge,
+//     the GPS and button taps, the link-marker check, setupKynoPlanGnss() (the registration Modules.cpp calls).
 //   - The shared-file hooks it relies on, all behind KYNOPLAN_GNSS_STREAM: PhoneAPI::handleStartConfig() and
-//     PhoneAPI::close() (src/mesh/PhoneAPI.cpp, TYPE_BLE only) -> kynoplanGnssOnBleLinkEvent(); the ButtonThread::runOnce()
-//     ownership return (src/input/ButtonThread.cpp); the Q1 port-300 exemption from CORE_PORTNUMS_ONLY for RX_SRC_USER in
-//     Router::dispatchReceived() (src/mesh/Router.cpp; the port-scope cases live in test_rebroadcast_mode).
+//     PhoneAPI::close() (src/mesh/PhoneAPI.cpp, TYPE_BLE only) -> kynoplanGnssOnBleLinkEvent(); the client-frame hook and
+//     trySendToPhone() in src/mesh/MeshService.cpp; the ButtonThread::runOnce() ownership return
+//     (src/input/ButtonThread.cpp). The CONNECTED event comes from NRF52Bluetooth.cpp onConnect, which native builds do
+//     not compile: the suite reports it through kynoplanGnssOnBleLinkEvent() exactly as onConnect does.
+//   - The suite's module order is production's (Modules.cpp: the optional modules, RoutingModule last).
 //
 // Why (kynoplan-protocol tag contract-v0.1, v0.1.2 editorial wording; firmware module design 1.2, 2.4, 3 row S6, 4):
 //   - RISK-001 / design 1.2: the BLE task only copies; decode, crypto and the store run on the main loop.
 //   - SPEC 3.4: only the BLE PhoneAPI's client packets reach the engine (serial and every other source are refused).
-//   - SPEC 3.10 / 5: a want_config restart ends the session but keeps the per-connection Hello throttle (7.4); a close
-//     ends it and resets the throttle; a frame stamped before a link event is discarded, and nothing the engine sends
-//     after a link event it has not yet seen reaches the phone.
+//   - SPEC 3.10 / 5 / 7.4 (review DEF-101): a want_config restart and a ToRadio disconnect end the session but keep the
+//     per-connection Hello throttles (the 3-failure lock and the 2 s spacing), as the BLE connection stays up; only a
+//     new physical connection resets them; a ClientHello no answer could reach costs no crypto; a frame stamped before
+//     a link event is discarded, also when the Router delivers it late (DEF-105), and nothing the engine sends after a
+//     link event it has not yet seen reaches the phone; frames after a close and before want_config are dropped.
+//   - Review DEF-102: a wake() from another task while runOnce() runs is never overwritten by its return.
+//   - Review DEF-104: a frame that does not fit the phone queue at the enqueue is reported unsent, even when the queue
+//     filled after linkUp(); nothing queued is displaced.
+//   - Review DEF-106: under KNOWN_ONLY the client's GetCapabilities is answered (the copy is taken at BLE ingress).
+//   - Review DEF-103 (pinned bound, see the contract note): what the client left unread at a close reaches the next
+//     client - at most the phone queue's capacity, and nothing is queued after the close.
 //   - SPEC 3.8: a stock client that never sends port 300 never receives a port-300 frame.
 //   - SPEC 9.6 / 14.6: a sample waits while mesh packets occupy the phone queue, never displaces one, at most one is
 //     pending, and dropped_total counts exactly the superseded ones.
@@ -37,16 +49,19 @@
 //     ignored (no push, not counted) even when released after it; a HOLD pressed afterwards confirms.
 //
 // Regressions guarded: a decode or reply on the BLE task; a serial, mesh or loopback packet reaching the engine; the
-// want_config or close hook removed, swapped or applied to non-BLE transports; a config restart that resets the Hello
-// throttle, or a close that does not; stale frames processed; the link-generation check dropped from linkUp(); a module
+// want_config or close hook removed, swapped or applied to non-BLE transports; a config restart or ToRadio disconnect
+// that resets the Hello throttles, or a new connection that does not; Hello crypto for an unreachable answer; a lost
+// cross-task wake; a frame stamped at delivery instead of ingress; a send reported done that was not queued; the
+// mailbox overflow not counted; stale frames processed; the link-generation check dropped from linkUp(); a module
 // that sends unsolicited port-300 frames; a sample sent into an occupied phone queue or displacing a mesh packet;
 // dropped_total off by one; a frame "sent" into a full queue (lost uncounted, counter spent); the link tied to the global
 // api_state; the store not registered as the factory-reset target; any mesh-side effect of a stream; the
-// wantsAwake mirror not cleared on teardown; the kick lost; the ButtonThread hook not returning while owned; the Q1
-// exemption missing; an early press confirming (or counted) on the module path.
+// wantsAwake mirror not cleared on teardown; the kick lost; the ButtonThread hook not returning while owned; a
+// rebroadcast mode silencing the module; an early press confirming (or counted) on the module path.
 //
-// Known limitation, pinned so a change is noticed: the phone queue is shared and close() does not flush it, so a
-// response still unread at a close reaches whichever client reads the queue next.
+// Known limitation, pinned so a change is noticed: the phone queue is shared and close() does not flush it (a purge
+// would race the BLE task's unlocked dequeue, review RISK-102), so a response still unread at a close reaches
+// whichever client reads the queue next.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled: the suite checks that it is not
 // linked and runs the flag-independent stock-client control, so its persisted-state footprint (state-manifest.tsv) is the
@@ -214,6 +229,7 @@ static void stockClientControl(void (*whileConnected)())
 #include "GpioLogic.h"
 #include "gps/GPS.h"
 #include "input/ButtonThread.h"
+#include "modules/optional/KynoPlanGnss/KynoPlanGnss.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
 #include "support/FakeGpsSerial.h"
 #include "support/KynoPlanTestClient.h"
@@ -281,6 +297,22 @@ static FakeGpsSerial gpsSerial;
 static GpioVirtPin gpsEnablePin;
 static std::unique_ptr<KpClient> client;
 static uint32_t utcSecond = 0;
+static ButtonThread *savedUserButton = nullptr; // set while a case replaced UserButtonThread; tearDown restores it
+static ButtonThread *testButton = nullptr;
+static bool removeDefaultStore = false; // a case wrote the default enrollment file; tearDown deletes it
+
+/// Modules.cpp order: the optional modules (setupKynoPlanGnss()) before RoutingModule, which is created last.
+static void routingModuleLast()
+{
+    delete pipelineRouting;
+    routingModule = pipelineRouting = new AuthPipelineRoutingModule();
+}
+
+/// What NRF52Bluetooth onConnect reports for a new physical BLE connection (not compiled on native).
+static void physicalConnect()
+{
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED);
+}
 
 /// What the scheduler does once the BLE task woke the module: run until the mailbox is empty.
 static void runModule()
@@ -375,7 +407,9 @@ void setUp(void)
     storage = new MemStorage();
     kpModule = new KynoPlanGnssModule(*storage);
     TEST_ASSERT_TRUE_MESSAGE(kpModule->start(), "the module must start healthy");
+    routingModuleLast();
     ble = new TestPhone(true);
+    physicalConnect();
     connectPhone(*ble);
     kynoFrames.clear();
     meshFrames.clear();
@@ -383,6 +417,14 @@ void setUp(void)
 
 void tearDown(void)
 {
+    KynoPlanGnssModule::runPointForTest_ = nullptr;
+    KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
+    if (savedUserButton) {
+        UserButtonThread = savedUserButton;
+        savedUserButton = nullptr;
+    }
+    delete testButton;
+    testButton = nullptr;
     client.reset();
     deleteExtraPhone();
     kynoplan::EnrollmentStore::clearFactoryResetLatchForTest();
@@ -390,6 +432,10 @@ void tearDown(void)
     ble = nullptr;
     delete kpModule;
     kpModule = nullptr;
+    if (removeDefaultStore) {
+        kynoplan::defaultEnrollmentStorage().remove();
+        removeDefaultStore = false;
+    }
     delete storage;
     storage = nullptr;
     gps.release();
@@ -434,8 +480,10 @@ void test_ble_task_path_only_fills_the_mailbox(void)
     TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
 }
 
-// SPEC 3.4: a serial PhoneAPI's frame is refused before the module, and the module itself takes only client packets
-// (RX_SRC_USER, from 0, to us): a mesh or loopback packet on port 300 handed to module dispatch never reaches the mailbox.
+// SPEC 3.4: a serial PhoneAPI's frame is refused before the module, and the mailbox takes only what the BLE ingress
+// hook hands it: a client, mesh or loopback packet on port 300 handed to module dispatch never reaches it. In
+// production order (review TEST-101) the module consumes every port-300 packet before RoutingModule, so not even the
+// mesh sender's copy reaches the phone.
 void test_non_ble_transports_and_non_client_sources_are_refused(void)
 {
     const Bytes caps = encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 12));
@@ -452,15 +500,16 @@ void test_non_ble_transports_and_non_client_sources_are_refused(void)
     meshtastic_MeshPacket broadcast = port300Packet(caps);
     broadcast.to = NODENUM_BROADCAST;
     MeshModule::callModules(broadcast, RX_SRC_USER);
+    MeshModule::callModules(port300Packet(caps), RX_SRC_USER); // even the client shape: only ingress fills the mailbox
     TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
     runModule();
     pump(serial);
     pump(*ble);
-    kynoFrames.clear(); // the harness's RoutingModule runs before the module and hands the mesh sender's copy to the phone
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "the module, ahead of RoutingModule, consumed every port-300 packet");
 
     deleteExtraPhone();
-    connectPhone(*ble);                                        // the serial client completed config last: BLE again
-    MeshModule::callModules(port300Packet(caps), RX_SRC_USER); // control: the client shape is taken
+    connectPhone(*ble);                     // the serial client completed config last: BLE again
+    writePacket(*ble, port300Packet(caps)); // control: the BLE client's frame is taken
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
     runModule();
     pump(*ble);
@@ -511,18 +560,95 @@ void test_want_config_ends_the_session_and_keeps_the_throttle(void)
     expectHelloRateLimited("a config restart is not a new connection");
 }
 
-// SPEC 5 / 7.4: a close ends the session and, being the end of the connection, resets the failure throttle.
-void test_close_ends_the_session_and_resets_the_throttle(void)
+/// A well-formed ClientHello of `cl`, sent without waiting for an answer.
+static void sendHelloOnly(KpClient &cl)
+{
+    kptest::KeyPair eph;
+    eph.generate();
+    kptest::Frame f = frameOf(kynoplan_gnss_v0_Frame_client_hello_tag, ++cl.rid);
+    auto &h = f.body.client_hello;
+    h.key_id.size = 8;
+    memcpy(h.key_id.bytes, cl.key.keyId, 8);
+    h.client_ephemeral_key.size = 65;
+    memcpy(h.client_ephemeral_key.bytes, eph.pub, 65);
+    h.client_nonce.size = 16;
+    memset(h.client_nonce.bytes, 0x5A, 16);
+    h.client_version_max = 1;
+    writePacket(*ble, port300Packet(encode(f)));
+}
+
+// Review DEF-101, SPEC 5 / 7.1 / 7.4: a ToRadio disconnect ends the session, but the BLE connection stays up, so it is
+// no reconnect: the 3-failure lock (RATE_LIMITED without retry_after_ms) holds across it and a following want_config,
+// and so does the 2 s spacing of a Hello answered just before it (RATE_LIMITED with the remaining wait). Before the
+// fix every ToRadio disconnect cleared both, giving a public-PIN client unbounded device signs.
+void test_todisconnect_ends_the_session_and_keeps_the_throttles(void)
 {
     enrolledClient();
     exhaustHelloThrottle();
     expectHelloRateLimited("3 failures on this connection");
     disconnectPhone(*ble);
     runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "a ToRadio disconnect must end the session");
+    connectPhone(*ble);
+    kptest::Frame r = client->hello();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the lock survives it");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, r.body.error.retry_after_ms, "still 'reconnect required'");
+
+    physicalConnect(); // a real reconnect clears the lock; then the spacing alone
+    connectPhone(*ble);
+    kptest::Frame dc = client->hello();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body);
+    Time::advanceTestMillis(500);
+    disconnectPhone(*ble);
+    connectPhone(*ble);
+    r = client->hello();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the spacing survives it");
+    TEST_ASSERT_EQUAL_UINT32(HELLO_MIN_INTERVAL_MS - 500, r.body.error.retry_after_ms);
+}
+
+// SPEC 5 / 7.4: a physical drop (PhoneAPI::close() from onDisconnect, then onConnect's CONNECTED for the next link)
+// ends the session and starts the next connection with fresh throttles: its Hello is answered at once.
+void test_physical_reconnect_resets_the_throttles(void)
+{
+    enrolledClient();
+    exhaustHelloThrottle();
+    expectHelloRateLimited("3 failures on this connection");
+    ble->close(); // what onDisconnect calls
+    runModule();
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "a close must end the session");
+    physicalConnect();
     connectPhone(*ble);
     client->connect(kpModule->storeForTest().identityPublic()); // a fresh connection: the Hello is answered again
     TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
+}
+
+// Review DEF-101 defence in depth: a ClientHello whose challenge could not be queued (the phone queue is full, so
+// linkUp() is false) gets no point validation, key generation or sign, and no pending handshake or spacing. Frames that
+// arrive after a ToRadio disconnect, before the next want_config (the PhoneAPI then delivers nothing), are dropped at
+// ingress and change nothing. Control: with room again the same client's Hello is answered.
+void test_no_hello_crypto_while_the_link_is_down(void)
+{
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    for (PacketId id = 0x6300; id < 0x6300 + PHONE_QUEUE_SLOTS; id++)
+        pipelineService->sendToPhone(meshPacketForPhone(id));
+    sendHelloOnly(*client);
+    runModule();
+    TEST_ASSERT_EQUAL(RejectStage::LINK_DOWN, kpModule->engineForTest().lastRejectStage());
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().handshakePending(), "no challenge was built");
+    pump(*ble);
+    TEST_ASSERT_EQUAL(0, kynoFrames.size());
+
+    disconnectPhone(*ble);
+    sendHelloOnly(*client);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "dropped at ingress after the close");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
+
+    connectPhone(*ble);
+    kptest::Frame dc = client->hello();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body,
+                                     "control: no spacing was started by the unanswerable Hello");
 }
 
 // SPEC 3.10: a frame that arrived before a link event is discarded, not answered on the new link.
@@ -932,48 +1058,52 @@ struct EventCounter {
     }
 };
 
-/// A real click on the simulated user-button pin, with the real OneButton timing (milliseconds of wall clock).
+/// Polls `bt` until Arduino millis() (OneButton's only clock, which the test clock does not drive) has advanced by
+/// `ms`, or until `stop()` holds. No fixed sleeps: each phase lasts just the time OneButton needs.
+template <typename Stop> static void pollButtonFor(ButtonThread &bt, uint32_t ms, Stop stop)
+{
+    const unsigned long t0 = millis();
+    while (millis() - t0 < ms && !stop())
+        bt.runOnce();
+}
+
+/// A click on the simulated user-button pin with the real OneButton logic: held past its 1 ms debounce, released, then
+/// polled until an event arrives or the click window (20 ms without a screen, BUTTON_CLICK_MS with one) has clearly
+/// passed. A press stalled by a loaded host stays far below the 60 s long-press time configured below.
 static int clickUserButton(ButtonThread &bt, uint8_t pin)
 {
     EventCounter counter;
     CallbackObserver<EventCounter, const InputEvent *> obs(&counter, &EventCounter::onEvent);
     obs.observe(&bt);
     digitalWrite(pin, HIGH);
-    for (int i = 0; i < 20; i++) {
-        bt.runOnce();
-        delay(2);
-    }
+    pollButtonFor(bt, 5, [] { return false; });
     digitalWrite(pin, LOW);
-    for (int i = 0; i < 200; i++) {
-        bt.runOnce();
-        delay(2);
-    }
+    pollButtonFor(bt, BUTTON_CLICK_MS + 200, [&counter] { return counter.events > 0; });
     obs.unobserve(&bt);
     return counter.events;
 }
 
 // SPEC 6.2 / design 4: while the enrollment owns the user button, ButtonThread::runOnce() returns before OneButton's
 // events reach anything (SEND_PING, GPS toggle, shutdown, ...). Control: the same click with nothing armed is an event.
+// UserButtonThread and the test's ButtonThread are put back in tearDown, also after a failed assertion (review TEST-104).
 void test_enrollment_owns_the_user_button(void)
 {
     constexpr uint8_t PIN = 40;
-    ButtonThread *bt = new ButtonThread("UserButton");
-    ButtonThread *savedUser = UserButtonThread;
-    UserButtonThread = bt;
+    testButton = new ButtonThread("UserButton");
+    savedUserButton = UserButtonThread;
+    UserButtonThread = testButton;
     ButtonConfig cfg(PIN);
     cfg.activeLow = false;
     cfg.activePullup = false;
     cfg.singlePress = INPUT_BROKER_USER_PRESS;
-    bt->initButton(cfg);
+    cfg.longPressTime = 60000;
+    testButton->initButton(cfg);
     digitalWrite(PIN, LOW);
 
-    TEST_ASSERT_EQUAL_MESSAGE(1, clickUserButton(*bt, PIN), "control: an unowned click is an input event");
+    TEST_ASSERT_EQUAL_MESSAGE(1, clickUserButton(*testButton, PIN), "control: an unowned click is an input event");
     hold();
     TEST_ASSERT_EQUAL(Enrollment::State::ARMED, kpModule->engineForTest().enrollment().state());
-    TEST_ASSERT_EQUAL_MESSAGE(0, clickUserButton(*bt, PIN), "an owned button produces no input event");
-
-    UserButtonThread = savedUser;
-    delete bt;
+    TEST_ASSERT_EQUAL_MESSAGE(0, clickUserButton(*testButton, PIN), "an owned button produces no input event");
 }
 
 // Q1: under CORE_PORTNUMS_ONLY the BLE client's request still reaches the module, which reports REBROADCAST_MODE and
@@ -988,6 +1118,261 @@ void test_core_portnums_only_answers_rebroadcast_mode(void)
     kptest::Frame r = client->hello();
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, r.which_body);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, r.body.error.code);
+}
+
+// Review DEF-106: under KNOWN_ONLY the Router drops the client's packet (from 0 is no known node) in perhapsDecode(),
+// but the module took its copy at BLE ingress, so GetCapabilities is answered (AVAILABLE) and a session can start.
+void test_known_only_answers_capabilities_and_handshake(void)
+{
+    config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
+    enrolledClient(false);
+    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 42));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, caps.which_body);
+    TEST_ASSERT_EQUAL_UINT32(42, caps.request_id);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
+    client->connect(kpModule->storeForTest().identityPublic());
+    TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
+}
+
+/// Sends the client's frame from inside the Router's dispatch of a heard mesh packet (handleDepth 1), as the BLE task
+/// does while the main loop routes: the loopback delivery is deferred until that dispatch unwinds. The phone then
+/// restarts its config before the deferred copy is delivered.
+class DeferralProbe : public MeshModule
+{
+  public:
+    DeferralProbe() : MeshModule("kynoplanDeferralProbe") {}
+    bool wantPacket(const meshtastic_MeshPacket *p) override
+    {
+        return p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP && p->from == REMOTE_NODE;
+    }
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &) override
+    {
+        if (fired)
+            return ProcessMessage::CONTINUE;
+        fired = true;
+        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 61))));
+        deferred = pipelineRouter->deferredLocalPending();
+        wantConfig(*ble);
+        return ProcessMessage::CONTINUE;
+    }
+    bool fired = false;
+    uint8_t deferred = 0;
+};
+
+// Review DEF-105: a frame whose Router delivery is deferred (handleDepth > 0, shared by the BLE and loop tasks) past a
+// want_config keeps the link generation of its BLE ingress, so it is dropped as stale and never answered on the new
+// link. Before the fix the copy was taken at delivery, stamped with the new generation, and answered.
+void test_deferred_delivery_keeps_the_ingress_link_generation(void)
+{
+    std::unique_ptr<DeferralProbe> probe(new DeferralProbe());
+    meshtastic_MeshPacket heard = makeDecoded(REMOTE_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    heard.id = 0x7701;
+    heard.hop_limit = heard.hop_start = 3;
+    heard.decoded.has_bitfield = true;
+    heard.decoded.bitfield = BITFIELD_OK_TO_MQTT_MASK;
+    heard.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    runPipelineIngress(channelEncode(heard));
+    TEST_ASSERT_TRUE_MESSAGE(probe->fired, "test premise: the probe ran inside the dispatch");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, probe->deferred, "test premise: the client frame's delivery was deferred");
+    TEST_ASSERT_EQUAL_UINT8(0, pipelineRouter->deferredLocalPending());
+    TEST_ASSERT_TRUE(pump(*ble));
+    kynoFrames.clear();
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->staleDropsForTest());
+    expectNoKynoFrame("a frame of the old link is not answered on the new one");
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 62))));
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(62, decode(deviceRecv()).request_id, "control: the new link's frame is answered");
+}
+
+static KynoPlanGnssModule::RunPoint injectAt;
+static void (*injectWork)() = nullptr;
+
+static void injectAtRunPoint(KynoPlanGnssModule::RunPoint point)
+{
+    if (point != injectAt || !injectWork)
+        return;
+    injectWork();
+    injectWork = nullptr; // once
+}
+
+/// One scheduler run of the idle module with `work` done by "another task" at `point`; true if it is due again at once.
+static bool dueAfterRunWith(KynoPlanGnssModule::RunPoint point, void (*work)())
+{
+    kpModule->runThreadForTest();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->dueInForTest() > 1000, "test premise: an idle module sleeps (10 s poll)");
+    injectAt = point;
+    injectWork = work;
+    KynoPlanGnssModule::runPointForTest_ = injectAtRunPoint;
+    kpModule->runThreadForTest();
+    KynoPlanGnssModule::runPointForTest_ = nullptr;
+    TEST_ASSERT_NULL_MESSAGE(injectWork, "test premise: the injection ran");
+    const bool due = kpModule->dueInForTest() <= 0;
+    runModule();
+    pump(*ble);
+    kynoFrames.clear();
+    return due;
+}
+
+static void bleFrameArrives()
+{
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 71))));
+}
+
+static void bleConfigRestarts()
+{
+    wantConfig(*ble);
+}
+
+// Review DEF-102 (TEST-103): a BLE-task frame or link event lands while runOnce() runs, either before it sets its next
+// due time (the wake's interval 0 is then overwritten, so runOnce() must see the work itself) or after its last look
+// (run() must keep the wake's interval 0: runOnce() returns RUN_SAME). In every case the module is due at once, never
+// left on its 10 s idle poll (beyond the 2 s request timeout). Driven through OSThread::run(), as the scheduler does.
+void test_cross_task_wake_during_run_is_never_lost(void)
+{
+    using RP = KynoPlanGnssModule::RunPoint;
+    TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::BEFORE_SCHEDULE, bleFrameArrives), "frame before the schedule");
+    TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::BEFORE_SCHEDULE, bleConfigRestarts), "link event before the schedule");
+    TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::AFTER_RECHECK, bleFrameArrives), "frame after the last look");
+    TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::AFTER_RECHECK, bleConfigRestarts), "link event after the last look");
+}
+
+static void meshPacketTakesTheLastSlot()
+{
+    pipelineService->sendToPhone(meshPacketForPhone(0x64FF));
+}
+
+// Review DEF-104 (TEST-103): StopStream hands the pending sample off whatever the queue holds; linkUp() sees one free
+// slot, then another task's producer takes it before the enqueue. trySendToPhone() reports the frame unsent (released,
+// nothing displaced), so the sample is counted as dropped and the frozen STOPPED status agrees with the seq gap; every
+// mesh packet arrives in order. Before the fix sendToPhone() dropped it silently while sendFrame() returned true: the
+// sample was lost uncounted.
+void test_queue_filled_after_link_check_reports_the_frame_unsent(void)
+{
+    enrolledClient();
+    startStream();
+    for (PacketId id = 0x6400; id < 0x6400 + PHONE_QUEUE_SLOTS - 1; id++)
+        pipelineService->sendToPhone(meshPacketForPhone(id));
+    feedEpoch();
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().stream().hasPending(), "test premise: held back by the queue");
+    KynoPlanGnssModule::beforeEnqueueForTest_ = meshPacketTakesTheLastSlot;
+    client->sendSecure(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
+    KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
+    pump(*ble);
+    TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS, meshFrames.size());
+    for (size_t i = 0; i + 1 < meshFrames.size(); i++)
+        TEST_ASSERT_EQUAL_HEX32(0x6400 + i, meshFrames[i].id);
+    TEST_ASSERT_EQUAL_HEX32(0x64FF, meshFrames.back().id);
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "neither the sample nor the status was queued");
+
+    client->lastCounter++; // the sample was sealed under the next counter before its enqueue failed (8.2: gaps allowed)
+    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
+    TEST_ASSERT_EQUAL_UINT32(1, st.body.stream_status.last_seq);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, st.body.stream_status.dropped_total, "the unqueued sample is counted");
+}
+
+// MeshService::trySendToPhone() itself: into a full queue it returns false (the packet is released) and leaves every
+// queued packet in place, unlike sendToPhone(), which displaces the oldest for text; with room it queues and returns
+// true.
+void test_try_send_to_phone_never_displaces(void)
+{
+    for (PacketId id = 0x6500; id < 0x6500 + PHONE_QUEUE_SLOTS; id++)
+        pipelineService->sendToPhone(meshPacketForPhone(id));
+    TEST_ASSERT_FALSE(pipelineService->trySendToPhone(meshPacketForPhone(0x65FF)));
+    pump(*ble);
+    TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS, meshFrames.size());
+    for (size_t i = 0; i < meshFrames.size(); i++)
+        TEST_ASSERT_EQUAL_HEX32(0x6500 + i, meshFrames[i].id);
+    TEST_ASSERT_TRUE(pipelineService->trySendToPhone(meshPacketForPhone(0x6600)));
+    pump(*ble);
+    TEST_ASSERT_EQUAL_HEX32(0x6600, meshFrames.back().id);
+}
+
+// Review DEF-103, pinned bound (the contract's "at most one queued encrypted frame" does not hold; see the contract
+// note): a close does not flush the shared phone queue, so whatever the client left unread reaches the next client. A
+// StopStream right after a handed-off sample leaves two encrypted frames; pipelined pre-session requests fill the queue
+// up to its capacity and no further (linkUp() refuses a frame that does not fit), so the bound is the phone queue's
+// capacity; after the close nothing more is queued.
+void test_unread_frames_at_a_close_are_bounded_by_the_phone_queue(void)
+{
+    enrolledClient();
+    startStream();
+    feedEpoch();
+    runModule(); // the sample is queued, unread
+    client->sendSecure(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
+    disconnectPhone(*ble);
+    TestPhone &next = newExtraPhone(true);
+    connectPhone(next);
+    TEST_ASSERT_EQUAL_MESSAGE(2, kynoFrames.size(), "the sample and STOPPED reach the next client");
+    for (const Bytes &f : kynoFrames)
+        TEST_ASSERT_EQUAL_UINT32(SECURE_FRAME_BYTES, f.size());
+    kynoFrames.clear();
+    deleteExtraPhone();
+
+    connectPhone(*ble);
+    uint32_t rid = 80;
+    for (int batch = 0; batch < 3; batch++) { // 12 requests, 4 at a time (the mailbox)
+        for (size_t i = 0; i < INGRESS_MAILBOX_SLOTS; i++)
+            writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, ++rid))));
+        runModule();
+    }
+    disconnectPhone(*ble);
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, ++rid))));
+    runModule();
+    TestPhone &third = newExtraPhone(true);
+    connectPhone(third);
+    TEST_ASSERT_EQUAL_MESSAGE(PHONE_QUEUE_SLOTS, kynoFrames.size(), "bounded by the phone queue's capacity");
+}
+
+// Review TEST-102: the mailbox refuses an oversized frame and a fifth frame while four wait; through the module the
+// fifth is counted in fullDrops and never answered, the four are.
+void test_mailbox_full_and_oversize(void)
+{
+    IngressMailbox box;
+    uint8_t big[MAX_FRAME_BYTES + 1] = {};
+    TEST_ASSERT_FALSE_MESSAGE(box.push(big, sizeof(big), 1, 1), "oversized");
+    for (size_t i = 0; i < INGRESS_MAILBOX_SLOTS; i++)
+        TEST_ASSERT_TRUE(box.push(big, MAX_FRAME_BYTES, 1, 1));
+    TEST_ASSERT_FALSE_MESSAGE(box.push(big, 1, 1, 1), "full");
+    TEST_ASSERT_EQUAL_UINT32(INGRESS_MAILBOX_SLOTS, box.size());
+    IngressMailbox::Frame f;
+    TEST_ASSERT_TRUE(box.pop(f));
+    TEST_ASSERT_EQUAL_UINT8(MAX_FRAME_BYTES, f.len);
+    TEST_ASSERT_TRUE(box.push(big, 1, 1, 1)); // room again
+
+    for (uint32_t i = 0; i <= INGRESS_MAILBOX_SLOTS; i++)
+        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 90 + i))));
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->fullDropsForTest());
+    runModule();
+    pump(*ble);
+    TEST_ASSERT_EQUAL(INGRESS_MAILBOX_SLOTS, kynoFrames.size());
+    for (size_t i = 0; i < kynoFrames.size(); i++)
+        TEST_ASSERT_EQUAL_UINT32(90 + i, decode(kynoFrames[i]).request_id);
+}
+
+// Review TEST-101: setupKynoPlanGnss(), as Modules.cpp calls it, creates one healthy module on the default storage
+// (an identity generated into the sandbox's /prefs) and is a no-op when called again; with RoutingModule created after
+// it, as Modules.cpp does, the BLE client's GetCapabilities is answered AVAILABLE.
+void test_setup_registers_one_healthy_module(void)
+{
+    delete kpModule; // the suite's own instance
+    kpModule = nullptr;
+    removeDefaultStore = true;
+    setupKynoPlanGnss();
+    TEST_ASSERT_NOT_NULL(kynoplanGnssModule);
+    kpModule = kynoplanGnssModule;
+    setupKynoPlanGnss();
+    TEST_ASSERT_EQUAL_PTR_MESSAGE(kpModule, kynoplanGnssModule, "a second call creates nothing");
+    TEST_ASSERT_TRUE(kpModule->markersOkForTest());
+    TEST_ASSERT_TRUE(kpModule->storeForTest().hasIdentity());
+    routingModuleLast();
+    physicalConnect();
+    connectPhone(*ble);
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 43));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
 }
 
 #elif defined(KYNOPLAN_HARNESS)
@@ -1046,7 +1431,9 @@ void setup()
     RUN_TEST(test_ble_task_path_only_fills_the_mailbox);
     RUN_TEST(test_non_ble_transports_and_non_client_sources_are_refused);
     RUN_TEST(test_want_config_ends_the_session_and_keeps_the_throttle);
-    RUN_TEST(test_close_ends_the_session_and_resets_the_throttle);
+    RUN_TEST(test_todisconnect_ends_the_session_and_keeps_the_throttles);
+    RUN_TEST(test_physical_reconnect_resets_the_throttles);
+    RUN_TEST(test_no_hello_crypto_while_the_link_is_down);
     RUN_TEST(test_frame_from_an_old_link_generation_is_dropped);
     RUN_TEST(test_confirmed_push_after_an_unseen_config_restart_is_dropped);
     RUN_TEST(test_early_press_through_the_button_tap_confirms_nothing_a_later_one_confirms);
@@ -1061,6 +1448,14 @@ void setup()
     RUN_TEST(test_stream_start_kicks_the_sleeping_gps_thread);
     RUN_TEST(test_enrollment_owns_the_user_button);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
+    RUN_TEST(test_known_only_answers_capabilities_and_handshake);
+    RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);
+    RUN_TEST(test_cross_task_wake_during_run_is_never_lost);
+    RUN_TEST(test_queue_filled_after_link_check_reports_the_frame_unsent);
+    RUN_TEST(test_try_send_to_phone_never_displaces);
+    RUN_TEST(test_unread_frames_at_a_close_are_bounded_by_the_phone_queue);
+    RUN_TEST(test_mailbox_full_and_oversize);
+    RUN_TEST(test_setup_registers_one_healthy_module);
 #endif
 #if defined(KYNOPLAN_HARNESS)
     const int result = UNITY_END();

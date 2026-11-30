@@ -17,11 +17,10 @@
 //                      and on an upgraded copy. Re-encoding the decoded copy instead drops any field
 //                      this build does not know and changes the frame on the air, so the frames here
 //                      carry one: a relay that re-encodes fails on size and bytes.
-//   KynoPlan Q1        with KYNOPLAN_GNSS_STREAM only ([env:coverage-kynoplan]): the CORE_PORTNUMS_ONLY port filter in
-//                      Router::dispatchReceived() lets the BLE client's own port-300 request (RX_SRC_USER) reach modules,
-//                      so the KynoPlan module can answer REBROADCAST_MODE, and nothing else: the client's port 301 and
-//                      both ports off the air are filtered as before. Exempting every client port, or dropping the
-//                      exemption, fails it.
+//   KynoPlan port 300  with KYNOPLAN_GNSS_STREAM only ([env:coverage-kynoplan]): the CORE_PORTNUMS_ONLY port filter in
+//                      Router::dispatchReceived() treats port 300 like any private port, from the client too (the
+//                      KynoPlan module takes the client's frame at BLE ingress, test_kynoplan_module); off the air
+//                      port 300 never reaches modules (local-only guard). A Router exemption creeping back fails it.
 //
 // The harness builds real PKI frames, so the suite runs only where PKI is compiled in.
 
@@ -422,11 +421,11 @@ class KynoPlanPortProbe : public MeshModule
 };
 static KynoPlanPortProbe *kynoplanProbe = nullptr;
 
-// Design Q1: CORE_PORTNUMS_ONLY keeps ignoring non-core ports, except a client's own KynoPlan request (port 300 from
-// RX_SRC_USER), which must reach the module so it can answer REBROADCAST_MODE. The adjacent port from the same client,
-// and both ports off the air, are handled exactly as before: under CORE_PORTNUMS_ONLY only the client's port 300 gets
-// through, under ALL every packet but the mesh port 300 (the local-only guard) does.
-void test_core_portnums_only_exempts_only_client_port300(void)
+// The port filter has no KynoPlan exemption (the module takes the client's frame at BLE ingress in MeshService, so Q1
+// and KNOWN_ONLY need nothing from the Router): under CORE_PORTNUMS_ONLY no port-300 or port-301 packet reaches module
+// dispatch, from the client or off the air, exactly as for any private port; under ALL every packet but the mesh port
+// 300 (the local-only guard) does. A Router exemption creeping back fails it.
+void test_core_portnums_only_filters_port300_like_any_private_port(void)
 {
     const uint32_t ports[] = {KYNOPLAN_GNSS_PORTNUM, KYNOPLAN_GNSS_PORTNUM + 1};
     PacketId id = 0xADB00001;
@@ -446,8 +445,11 @@ void test_core_portnums_only_exempts_only_client_port300(void)
             runPipelineIngress(channelEncode(heard));
         }
         drainPhoneQueue();
-        const size_t expected = core ? 1 : 3;
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "nothing here is relayed: all of it is to us");
+        const size_t expected = core ? 0 : 3;
         TEST_ASSERT_EQUAL_MESSAGE(expected, kynoplanProbe->seen.size(), modeName(mode));
+        if (core)
+            continue;
         TEST_ASSERT_EQUAL_UINT32(KYNOPLAN_GNSS_PORTNUM, kynoplanProbe->seen[0].port);
         TEST_ASSERT_EQUAL(RX_SRC_USER, kynoplanProbe->seen[0].src);
         for (size_t i = 1; i < kynoplanProbe->seen.size(); i++)
@@ -479,7 +481,7 @@ void setup()
     RUN_TEST(test_readable_frame_is_relayed_with_its_received_ciphertext);
     RUN_TEST(test_upgraded_copy_is_relayed_with_its_received_ciphertext);
 #if defined(KYNOPLAN_GNSS_STREAM)
-    RUN_TEST(test_core_portnums_only_exempts_only_client_port300);
+    RUN_TEST(test_core_portnums_only_filters_port300_like_any_private_port);
 #endif
     const int result = UNITY_END();
     pipelineHarnessDestroy();

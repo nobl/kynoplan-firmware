@@ -149,9 +149,6 @@ class RetainedFlag
     virtual void clear() = 0;
 };
 
-// "A factory reset has not yet deleted the file": GPREGRET2 on nRF52, RAM elsewhere (a restart there is a power cycle).
-RetainedFlag &resetPendingFlag();
-
 // Not thread-safe: every call but onFactoryReset() and factoryResetLatched() must run on the main loop thread.
 class EnrollmentStore
 {
@@ -207,9 +204,10 @@ class EnrollmentStore
     // resetPendingFlag(), then deletes the file and its temporary copy (no RAM touched). True once both are durably gone.
     static bool onFactoryReset();
     static bool factoryResetLatched() { return factoryResetLatched_.load(); }
-    // Main loop: once latched, empties RAM (first call, which returns true) and retries the delete until it holds.
-    bool applyFactoryReset();
+    // Main loop: once latched, empties RAM (first call) and retries the delete until it holds.
+    void applyFactoryReset();
 #if defined(PIO_UNIT_TESTING)
+    static bool resetPendingForTest() { return resetPendingFlag().isSet(); }
     // A power cycle: the latch and the reset-pending flag are both gone.
     static void clearFactoryResetLatchForTest()
     {
@@ -229,6 +227,10 @@ class EnrollmentStore
     static bool isProtectedPath(const char *path);
 
   private:
+    // "A factory reset has not yet deleted the file", owned here alone: onFactoryReset() sets it, load() clears it once
+    // the delete held. GPREGRET2 on nRF52, RAM elsewhere (a restart there is a power cycle).
+    static RetainedFlag &resetPendingFlag();
+
     struct State {
         uint8_t hasIdentity;
         uint8_t failureCount;

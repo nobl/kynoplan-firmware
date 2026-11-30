@@ -52,11 +52,12 @@ void Enrollment::arm(uint32_t nowMs, bool replaceAll)
     player_.play(replaceAll ? Signal::ARMED_REPLACE_ALL : Signal::ARMED, nowMs);
 }
 
-void Enrollment::endAttempt(kynoplan_gnss_v0_EnrollmentState shown, uint32_t nowMs)
+void Enrollment::endAttempt(kynoplan_gnss_v0_EnrollmentState shown, uint32_t nowMs, bool counted)
 {
     if (state_ == State::IDLE)
         return; // nothing armed: an unauthenticated frame never moves the counter
-    store_.recordFailure(clock_.uptimeS());
+    if (counted)
+        store_.recordFailure(clock_.uptimeS());
     attemptGen_++;
     state_ = State::IDLE;
     replaceAll_ = false;
@@ -227,9 +228,12 @@ kynoplan_gnss_v0_ErrorCode Enrollment::reveal(const kynoplan_gnss_v0_RevealEnrol
     }
     uint8_t keyId[KEY_ID_BYTES];
     shortKeyId(req.client_public_key.bytes, keyId);
-    if (store_.find(keyId)) {
+    if (const EnrollmentSlot *enrolled = store_.find(keyId)) {
         why = RejectStage::KEY_COLLISION;
-        endAttempt(aborted, now);
+        // The very key already enrolled (an app re-enrolling itself) shows no code, so it is no SAS guess: the attempt
+        // ends visibly as any refused Reveal, but it is not counted toward the lockout (7.4). Another key is counted.
+        const bool sameKey = memcmp(enrolled->clientPublicKey, req.client_public_key.bytes, PUBLIC_KEY_BYTES) == 0;
+        endAttempt(aborted, now, !sameKey);
         return kynoplan_gnss_v0_ErrorCode_ERROR_KEY_ID_COLLISION;
     }
 

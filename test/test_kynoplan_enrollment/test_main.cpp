@@ -941,10 +941,14 @@ static void test_abort_reveal_invalid_point(void)
     expectAborted(0, t0);
 }
 
+// SPEC 6.2 step 3 with a different key under an enrolled key_id: refused (KEY_ID_COLLISION), the attempt ends and is
+// counted like every other failed Reveal.
 static void test_abort_reveal_enrolled_key_id_collision(void)
 {
     Phone cl;
-    enrollSlot(cl.key);
+    KeyPair other = cl.key;
+    other.pub[1] ^= 1; // another key filed under cl's key_id (a truncated-hash collision)
+    enrollSlot(other);
     arm();
     beginOk(cl);
     feed(revealFrame(cl));
@@ -952,6 +956,35 @@ static void test_abort_reveal_enrolled_key_id_collision(void)
     expectError(kynoplan_gnss_v0_ErrorCode_ERROR_KEY_ID_COLLISION, 12);
     TEST_ASSERT_EQUAL_STRING("key_id_collision", stage());
     expectAborted(0, t0);
+}
+
+// First-flash blocker (hardware plan): an app that re-enrolls the key it already has enrolled - same key, same key_id -
+// gets KEY_ID_COLLISION and the attempt ends visibly (failure signal, ABORTED, disarmed, button released, slot
+// unchanged), but it is not counted toward the 7.4 lockout: no code was shown, so nothing was guessed. Five such
+// Reveals in a row (past the 3-failure lockout) leave the failure counter at 0, no lockout, and the device still arms.
+// Guards the old behaviour, where repeated enrollment tests of one phone locked the device for 10 min and more.
+static void test_reveal_of_the_already_enrolled_key_ends_the_attempt_uncounted(void)
+{
+    Phone cl;
+    enrollSlot(cl.key);
+    for (int i = 0; i < 5; i++) {
+        arm();
+        beginOk(cl);
+        feed(revealFrame(cl));
+        const uint32_t t0 = now();
+        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_KEY_ID_COLLISION, 12);
+        TEST_ASSERT_EQUAL_STRING("key_id_collision", stage());
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, failures(), "the enrolled key's own Reveal is not a failure");
+        TEST_ASSERT_EQUAL(Enrollment::State::IDLE, state());
+        expectFailureSignalFrom(t0);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, status().enrollment_state);
+        TEST_ASSERT_FALSE_MESSAGE(button(true), "button released after the end");
+        TEST_ASSERT_FALSE(button(false));
+        expectNothingSent();
+        TEST_ASSERT_EQUAL_UINT32(1, rig->store.slotsUsed());
+        TEST_ASSERT_EQUAL_UINT32(0, rig->store.lockoutRemainingS(rig->clock.uptime));
+        runFor(ENDED_STATUS_SHOWN_MS + 1);
+    }
 }
 
 static void test_abort_confirmation_timeout_44999_45000(void)
@@ -1879,6 +1912,7 @@ void setup()
     RUN_TEST(test_abort_reveal_commitment_over_begin_label_and_mode);
     RUN_TEST(test_abort_reveal_invalid_point);
     RUN_TEST(test_abort_reveal_enrolled_key_id_collision);
+    RUN_TEST(test_reveal_of_the_already_enrolled_key_ends_the_attempt_uncounted);
     RUN_TEST(test_abort_confirmation_timeout_44999_45000);
     RUN_TEST(test_abort_complete_premature_not_confirmed);
     RUN_TEST(test_abort_complete_other_enrollment_id);

@@ -10,7 +10,8 @@ namespace
 KynoplanGnssByteFn tapOnByte = nullptr;
 KynoplanGnssAwakeFn tapWantsAwake = nullptr;
 KynoplanGnssDrainEndFn tapOnDrainEnd = nullptr;
-std::atomic<KynoplanLinkFn> tapOnLink{nullptr}; // read from the BLE task
+std::atomic<KynoplanLinkFn> tapOnLink{nullptr};               // read from the BLE task
+std::atomic<KynoplanClientFrameFn> tapOnClientFrame{nullptr}; // read from the BLE task
 KynoplanButtonFn tapOnButton = nullptr;
 } // namespace
 
@@ -23,6 +24,17 @@ void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev)
 {
     if (KynoplanLinkFn fn = tapOnLink.load())
         fn(ev);
+}
+
+void kynoplanGnssSetClientFrameTap(KynoplanClientFrameFn fn)
+{
+    tapOnClientFrame = fn;
+}
+
+void kynoplanGnssOnClientFrame(const uint8_t *data, size_t len)
+{
+    if (KynoplanClientFrameFn fn = tapOnClientFrame.load())
+        fn(data, len);
 }
 
 void kynoplanGnssSetButtonTap(KynoplanButtonFn fn)

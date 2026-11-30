@@ -822,6 +822,52 @@ static void test_midnight_grid_counters_and_interval(void)
     TEST_ASSERT_EQUAL_UINT32(1000, stopStream().measured_epoch_interval_ms);
 }
 
+// 9.2 above 1 Hz (coordinator item 10; the X1 init now sets 1 Hz with PAIR050, this pins what a receiver that still
+// ran faster would do): epochs at 10 Hz (x.000 .. x.900) with period 1000 give exactly one sample per UTC second, the
+// first epoch of it (x.000); the other nine are decimated, not superseded, so dropped_total stays 0 with a free queue,
+// and with the queue held for 3 s only the 2 samples of earlier seconds count as dropped (not 29). epochs_total counts
+// every epoch. Guards selection by whole second alone, which hands every epoch of a selected second to the one-pending
+// slot.
+static void test_ten_hz_epochs_give_one_sample_per_selected_second(void)
+{
+    startStream(1000);
+    std::vector<Sample> v;
+    for (int s = 1; s <= 3; s++) {
+        for (int t = 0; t < 10; t++) {
+            advance(100);
+            feedEpoch(fixEpoch(NOON_MS + s * 1000LL + t * 100LL));
+            rig->engine.poll();
+            while (sentCount() > 0)
+                v.push_back(takeSample());
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(3, v.size());
+    for (uint32_t i = 0; i < 3; i++) {
+        TEST_ASSERT_EQUAL_UINT32(i + 1, v[i].seq);
+        TEST_ASSERT_EQUAL_INT64(NOON_MS + 1000LL * (i + 1), v[i].fix_utc_ms);
+        TEST_ASSERT_EQUAL_UINT32(10 * i + 1, v[i].epoch_counter);
+        TEST_ASSERT_EQUAL_UINT32(0, v[i].dropped_total);
+    }
+    rig->transport.queueFree = false;
+    for (int s = 4; s <= 6; s++) {
+        for (int t = 0; t < 10; t++) {
+            advance(100);
+            feedEpoch(fixEpoch(NOON_MS + s * 1000LL + t * 100LL));
+            rig->engine.poll();
+        }
+    }
+    expectNothingSent();
+    rig->transport.queueFree = true;
+    Sample last = {};
+    Status st = stopStream(true, &last); // second 6's sample, 900 ms old, is handed off before STOPPED
+    TEST_ASSERT_EQUAL_UINT32(6, last.seq);
+    TEST_ASSERT_EQUAL_INT64(NOON_MS + 6000, last.fix_utc_ms);
+    TEST_ASSERT_EQUAL_UINT32(6, st.last_seq);
+    TEST_ASSERT_EQUAL_UINT32(6, st.produced_total);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, st.dropped_total, "seconds 4 and 5 superseded, never 29");
+    TEST_ASSERT_EQUAL_UINT32(60, st.epochs_total);
+}
+
 // ---- 9.3 kinds and fields
 
 // NEW_FIX carries lat/lon always, fix_utc_ms only with a date and every other field only when the receiver gave it.
@@ -1743,6 +1789,7 @@ void setup()
     RUN_TEST(test_set_rate_stopped_refused_running_applies_next_epoch);
     RUN_TEST(test_epoch_counter_starts_at_1_after_pre_stream_epochs);
     RUN_TEST(test_decimation_2000_and_5000_by_utc_second);
+    RUN_TEST(test_ten_hz_epochs_give_one_sample_per_selected_second);
     RUN_TEST(test_midnight_grid_counters_and_interval);
     RUN_TEST(test_new_fix_fields_follow_receiver_presence);
     RUN_TEST(test_no_fix_fields_never_position_altitude_speed_course);

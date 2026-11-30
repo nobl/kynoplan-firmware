@@ -57,17 +57,19 @@ class Enrollment
     State state() const { return state_; }
     bool attemptPending() const { return state_ != State::IDLE && state_ != State::ARMED; }
     bool armedForReplaceAll() const { return replaceAll_; }
+#if defined(PIO_UNIT_TESTING)
     // The pending attempt's code has been shown in full once: from here a new press can confirm it.
     bool codeShown() const
     {
         uint32_t at;
         return state_ == State::WAIT_CONFIRM && player_.codeShown(attemptGen_, at);
     }
+#endif
 
   private:
     void arm(uint32_t nowMs, bool replaceAll);
-    // Every end without success: failure counted, failure signal, disarmed (6.2).
-    void endAttempt(kynoplan_gnss_v0_EnrollmentState shown, uint32_t nowMs);
+    // Every end without success: failure counted (except a Reveal of the key already enrolled), failure signal, disarmed (6.2).
+    void endAttempt(kynoplan_gnss_v0_EnrollmentState shown, uint32_t nowMs, bool counted = true);
     void wipeAttempt();
     // The current press began in this attempt, at or after its code was shown in full (SPEC 6.2 step 4).
     bool pressConfirms() const;

@@ -1726,11 +1726,6 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 #if USERPREFS_EVENT_MODE
         shouldIgnoreNonstandardPorts = true;
 #endif
-#if defined(KYNOPLAN_GNSS_STREAM)
-        // The BLE client's own KynoPlan request still reaches the module, which answers REBROADCAST_MODE (SPEC 4.2)
-        if (src == RX_SRC_USER && kynoplanGnssPortPacket(*p))
-            shouldIgnoreNonstandardPorts = false;
-#endif
         if (shouldIgnoreNonstandardPorts && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
             !IS_ONE_OF(p->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP,
                        meshtastic_PortNum_POSITION_APP, meshtastic_PortNum_NODEINFO_APP, meshtastic_PortNum_ROUTING_APP,

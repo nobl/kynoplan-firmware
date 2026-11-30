@@ -190,7 +190,7 @@ EnrollmentStorage &defaultEnrollmentStorage()
     return fsStorage; // namespace scope: built before any task runs, so onFactoryReset() may use it from any task
 }
 
-RetainedFlag &resetPendingFlag()
+RetainedFlag &EnrollmentStore::resetPendingFlag()
 {
     return resetPending;
 }
@@ -599,18 +599,17 @@ bool EnrollmentStore::onFactoryReset()
     return gone;
 }
 
-bool EnrollmentStore::applyFactoryReset()
+void EnrollmentStore::applyFactoryReset()
 {
     if (!factoryResetLatched_.load())
-        return false;
+        return;
     if (!resetDurable_)
         resetDurable_ = storage_.remove(); // normally already done by onFactoryReset(); retried until it holds
     if (resetApplied_)
-        return false;
+        return;
     resetApplied_ = true;
     clearState();
     loadStatus_ = LoadStatus::MISSING;
-    return true;
 }
 
 bool EnrollmentStore::isProtectedPath(const char *path)

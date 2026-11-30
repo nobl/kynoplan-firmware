@@ -78,6 +78,8 @@ class Stream
     uint32_t epochBase_ = 0; // epoch_counter = epochCounter - epochBase_
     bool baseKnown_ = false; // false: no epoch before StartStream, the first one sets the base
     uint32_t streamEpochCounter_ = 0;
+    bool haveSelectedSecond_ = false; // a sample came from selectedSecond_ (above 1 Hz the rest of it is decimated)
+    int64_t selectedSecond_ = 0;
     uint32_t silenceRefMs_ = 0; // StartStream, the last epoch of the stream or the last heartbeat
     uint32_t seq_ = 0;          // last seq produced = produced_total
     uint32_t dropped_ = 0;

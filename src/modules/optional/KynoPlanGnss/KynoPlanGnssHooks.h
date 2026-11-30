@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include <stddef.h>
 #include <stdint.h>
 
 // GPS.cpp calls the sink a module registers; every callback runs on the GPS OSThread (main loop, never ISR/BLE task).
@@ -26,13 +27,21 @@ bool kynoplanGnssWantsReceiverAwake();
 // Main-loop context only. Implemented in GPS.cpp; does nothing while the receiver is already searching.
 void kynoplanGnssKick();
 
-// PhoneAPI.cpp, TYPE_BLE only: a want_config restart or a close ends the session (SPEC 3.10, 5).
-enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED };
+// PhoneAPI.cpp, TYPE_BLE only: a want_config restart (CONFIG_START) or a close (CLOSED, also a ToRadio disconnect) ends
+// the session (SPEC 3.10, 5). NRF52Bluetooth.cpp onConnect: a new physical BLE connection (CONNECTED), the only event
+// that resets the per-connection Hello throttles (7.4).
+enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED, CONNECTED };
 using KynoplanLinkFn = void (*)(KynoplanBleLinkEvent ev);
 // Register the link sink once, before BLE runs; nullptr detaches.
 void kynoplanGnssSetLinkTap(KynoplanLinkFn fn);
 // Any task (BLE callbacks, main loop): the sink only bumps atomics and wakes the module.
 void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev);
+
+// MeshService::handleToRadio(), BLE PhoneAPI task: the payload of a port-300 packet it accepted (SPEC 3.4), at ingress,
+// before any routing, so the module stamps it with the link generation it arrived on. The sink copies only.
+using KynoplanClientFrameFn = void (*)(const uint8_t *data, size_t len);
+void kynoplanGnssSetClientFrameTap(KynoplanClientFrameFn fn);
+void kynoplanGnssOnClientFrame(const uint8_t *data, size_t len);
 
 // ButtonThread.cpp, user button, main loop: every sample; true = the module owns the button (no other action).
 using KynoplanButtonFn = bool (*)(bool pressed, uint32_t nowMs);

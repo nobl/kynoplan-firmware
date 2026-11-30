@@ -36,8 +36,8 @@ inline bool kynoplanGnssClientPacketAllowed(const meshtastic_MeshPacket &p, Node
     return transport == KynoplanToRadioTransport::BLE && kynoplanGnssPacketAllowedFromPhone(p, ourNode);
 }
 
-// Link markers, one per guard, defined in the guarded translation unit under KYNOPLAN_GNSS_STREAM. The future
-// KynoPlan module must reference all of them so a build without a guard fails to link; today only the tests do.
+// Link markers, one per guard, defined in the guarded translation unit under KYNOPLAN_GNSS_STREAM. KynoPlanGnssModule
+// reads all of them at start(), so a build without a guard fails to link (SPEC 14.2).
 extern const uint32_t kynoplanLocalOnlyGuardInstalled; // MeshService.cpp: client packets (handleToRadio)
 extern const uint32_t kynoplanIngressGuardInstalled;   // Router.cpp: LoRa/MQTT/UDP ingress, local loopback, Router::send
 extern const uint32_t kynoplanDuplicateGuardInstalled; // FloodingRouter.cpp: duplicate relay/ACK (reprocessPacket)

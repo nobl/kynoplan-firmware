@@ -15,11 +15,22 @@
 #include "gps/GPS.h"
 #endif
 
+// Only NRF52Bluetooth.cpp reports CONNECTED, the one event that resets the per-connection Hello throttles (SPEC 7.4):
+// another BLE stack would keep them until reboot. Native builds have no BLE stack (the suites inject the events).
+#if !defined(ARCH_NRF52) && !defined(ARCH_PORTDUINO)
+#error "KynoPlan GNSS: KynoplanBleLinkEvent::CONNECTED is reported by NRF52Bluetooth only"
+#endif
+
 KynoPlanGnssModule *kynoplanGnssModule = nullptr;
 KynoPlanGnssModule *KynoPlanGnssModule::instance = nullptr;
+#if defined(PIO_UNIT_TESTING)
+void (*KynoPlanGnssModule::runPointForTest_)(RunPoint point) = nullptr;
+void (*KynoPlanGnssModule::beforeEnqueueForTest_)() = nullptr;
+#endif
 
 namespace
 {
+#if KYNOPLAN_GNSS_DIAG
 constexpr uint32_t DROP_LOG_INTERVAL_MS = 60 * 1000;
 constexpr uint32_t STACK_LOG_INTERVAL_MS = 60 * 1000;
 constexpr uint32_t SLOW_FRAME_LOG_MS = 20; // a frame that held the main loop this long is logged (handshake crypto)
@@ -32,6 +43,7 @@ void *currentTask()
     return nullptr;
 #endif
 }
+#endif
 
 // DRV2605 library 1 effects; starting values, to be tuned on hardware.
 #ifdef HAS_DRV2605
@@ -65,6 +77,7 @@ KynoPlanGnssModule::KynoPlanGnssModule(kynoplan::EnrollmentStorage &storage)
 KynoPlanGnssModule::~KynoPlanGnssModule()
 {
     if (instance == this) {
+        kynoplanGnssSetClientFrameTap(nullptr);
         kynoplanGnssSetLinkTap(nullptr);
         kynoplanGnssSetButtonTap(nullptr);
         kynoplanGnssSetTap(nullptr, nullptr, nullptr);
@@ -86,53 +99,69 @@ bool KynoPlanGnssModule::start()
     const bool healthy = markersOk && engine.begin();
     if (markersOk && !healthy)
         LOG_ERROR("KynoPlan GNSS: self-test, enrollment store or identity failed, module disabled");
+#if KYNOPLAN_GNSS_DIAG
     else if (healthy)
         LOG_DEBUG("KynoPlan GNSS: device identity %s, %u enrolled",
                   store.lastLoadStatus() == kynoplan::LoadStatus::MISSING ? "generated" : "loaded", (unsigned)store.slotsUsed());
+#endif
     instance = this;
     kynoplanGnssSetTap(tapByte, tapWantsAwake, tapDrainEnd);
     kynoplanGnssSetButtonTap(tapButton);
     kynoplanGnssSetLinkTap(tapLink);
+    kynoplanGnssSetClientFrameTap(tapClientFrame);
     LOG_INFO("KynoPlan GNSS module started, availability %d", (int)engine.availability());
     return healthy;
 }
 
-// BLE task (or the main loop on portduino): checks and a copy only, never a decode (RISK-001). No logging here.
-ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &mp)
+// The client-frame tap already took the frame at ingress; this copy only must not reach another module or a NAK.
+ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
 {
-    ignoreRequest = true; // the engine answers every frame itself; never a want_response NAK
-    if (currentRequestSource == RX_SRC_USER && mp.from == 0 && nodeDB &&
-        kynoplanGnssPacketAllowedFromPhone(mp, nodeDB->getNodeNum())) {
-        const uint32_t link = linkGen.load(); // link before conn: see onBleLinkEvent()
-        const uint32_t conn = connGen.load();
-        bleUp = true; // MeshService admits port 300 from the BLE PhoneAPI only: its link is up
-        if (mailbox.push(mp.decoded.payload.bytes, mp.decoded.payload.size, link, conn))
-            wake();
-        else
-            fullDrops++;
-        void *task = currentTask();
-        if (task != loopTask)
-            bleTask = task; // for logStacks(); the BLE task on nRF52
-    }
+    ignoreRequest = true;
     return ProcessMessage::STOP;
+}
+
+// BLE task (or the main loop on portduino): a copy only, never a decode (RISK-001). No logging here. Stamped at ingress,
+// so a frame the Router delivers late (deferred local delivery) is still recognised as stale after a link event.
+void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
+{
+    const uint32_t link = linkGen.load(); // link before bleUp and conn: see onBleLinkEvent()
+    if (!bleUp.load()) {
+        linkDownDrops++; // no want_config since the close: nothing could reach the client, so nothing may change
+        return;
+    }
+    const uint32_t conn = connGen.load();
+    if (mailbox.push(data, len, link, conn))
+        wake();
+    else
+        fullDrops++;
+#if KYNOPLAN_GNSS_DIAG
+    void *task = currentTask();
+    if (task != loopTask)
+        bleTask = task; // for logStacks(); the BLE task on nRF52
+#endif
 }
 
 void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev)
 {
-    // conn before link, so a reader that sees the new link generation also sees the new connection
-    if (ev == KynoplanBleLinkEvent::CLOSED)
+    // bleUp and conn before link, so a reader that sees the new link generation also sees both
+    bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
+    if (ev == KynoplanBleLinkEvent::CONNECTED)
         connGen++;
     linkGen++;
-    bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
     wake();
 }
 
-// Cross-task wake, as NotifiedWorkerThread::notifyCommon() does it.
+// Cross-task wake, as NotifiedWorkerThread::notifyCommon() does it; runOnce() never overwrites it (DEF-102).
 void KynoPlanGnssModule::wake()
 {
     setInterval(0);
     runASAP = true;
     concurrency::mainDelay.interrupt();
+}
+
+bool KynoPlanGnssModule::workPending()
+{
+    return mailbox.size() || linkGen.load() != processedLinkGen || connGen.load() != processedConnGen;
 }
 
 void KynoPlanGnssModule::syncLink()
@@ -161,17 +190,23 @@ void KynoPlanGnssModule::syncAwake()
 
 int32_t KynoPlanGnssModule::runOnce()
 {
+#if KYNOPLAN_GNSS_DIAG
     loopTask = currentTask();
+#endif
     syncLink();
     if (mailbox.pop(rxFrame)) {
         syncLink(); // a link event after the pop's frame was stamped makes it stale
         if (rxFrame.linkGen == processedLinkGen) {
+#if KYNOPLAN_GNSS_DIAG
             const uint32_t startMs = Time::getMillis();
+#endif
             engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen);
+#if KYNOPLAN_GNSS_DIAG
             const uint32_t heldMs = Time::getMillis() - startMs;
             if (heldMs >= SLOW_FRAME_LOG_MS)
                 LOG_DEBUG("KynoPlan GNSS: frame held the main loop %u ms (handshake %d, session %d)", (unsigned)heldMs,
                           (int)engine.handshakePending(), (int)engine.sessionLive());
+#endif
         } else {
             staleDrops++;
         }
@@ -182,12 +217,26 @@ int32_t KynoPlanGnssModule::runOnce()
     syncAwake();
     logDrops();
     logStacks();
-    return mailbox.size() ? 0 : (int32_t)next; // one frame per run: a handshake frame can hold the loop for a while
+#if defined(PIO_UNIT_TESTING)
+    if (runPointForTest_)
+        runPointForTest_(RunPoint::BEFORE_SCHEDULE);
+#endif
+    // Due time first, then the look for work: a wake() before the look is seen by it (and overwritten by nothing after
+    // it, as RUN_SAME keeps the interval); one after it has set interval 0 itself, which run() keeps.
+    setIntervalFromNow(next);
+    if (workPending())
+        return 0; // one frame per run: a handshake frame can hold the loop for a while
+#if defined(PIO_UNIT_TESTING)
+    if (runPointForTest_)
+        runPointForTest_(RunPoint::AFTER_RECHECK);
+#endif
+    return RUN_SAME;
 }
 
 // One line per change of the enrollment, handshake, session and stream state; never keys, codes or coordinates.
 void KynoPlanGnssModule::logTransitions()
 {
+#if KYNOPLAN_GNSS_DIAG
     const uint8_t enrollment = (uint8_t)engine.enrollment().state();
     if (enrollment != loggedEnrollment) {
         LOG_DEBUG("KynoPlan GNSS: enrollment state %u -> %u", (unsigned)loggedEnrollment, (unsigned)enrollment);
@@ -206,12 +255,13 @@ void KynoPlanGnssModule::logTransitions()
         LOG_DEBUG("KynoPlan GNSS: stream state %u -> %u", (unsigned)loggedStream, (unsigned)stream);
         loggedStream = stream;
     }
+#endif
 }
 
 // Stack high-water marks of the loop and BLE tasks, every 60 s, for sizing them on the first hardware image.
 void KynoPlanGnssModule::logStacks()
 {
-#ifdef ARCH_NRF52
+#if KYNOPLAN_GNSS_DIAG && defined(ARCH_NRF52)
     if (!Throttle::hasElapsed(lastStackLogMs, STACK_LOG_INTERVAL_MS))
         return;
     lastStackLogMs = Time::getMillis();
@@ -223,17 +273,20 @@ void KynoPlanGnssModule::logStacks()
 
 void KynoPlanGnssModule::logDrops()
 {
-    const uint32_t drops = fullDrops.load() + staleDrops;
+#if KYNOPLAN_GNSS_DIAG
+    const uint32_t drops = fullDrops.load() + linkDownDrops.load() + staleDrops;
     if (drops != loggedDrops && Throttle::hasElapsed(lastDropLogMs, DROP_LOG_INTERVAL_MS)) {
-        LOG_DEBUG("KynoPlan GNSS: %u frames dropped (mailbox full %u, stale link %u)", (unsigned)drops,
-                  (unsigned)fullDrops.load(), (unsigned)staleDrops);
+        LOG_DEBUG("KynoPlan GNSS: %u frames dropped (mailbox full %u, link down %u, stale link %u)", (unsigned)drops,
+                  (unsigned)fullDrops.load(), (unsigned)linkDownDrops.load(), (unsigned)staleDrops);
         loggedDrops = drops;
         lastDropLogMs = Time::getMillis();
     }
+#endif
 }
 
 bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
 {
+#if KYNOPLAN_GNSS_DIAG
     switch (logGesture.sample(pressed, nowMs)) {
     case kynoplan::Gesture::Event::HOLD:
         LOG_DEBUG("KynoPlan GNSS: gesture HOLD");
@@ -247,6 +300,7 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
     default:
         break;
     }
+#endif
     const bool owned = engine.onButton(pressed, nowMs);
     if (owned || pressed != lastPressed)
         wake(); // an arming, a signal or the CONFIRMED push: poll() schedules the LED from here
@@ -293,6 +347,12 @@ void KynoPlanGnssModule::tapLink(KynoplanBleLinkEvent ev)
         m->onBleLinkEvent(ev);
 }
 
+void KynoPlanGnssModule::tapClientFrame(const uint8_t *data, size_t len)
+{
+    if (KynoPlanGnssModule *m = instance)
+        m->onClientFrame(data, len);
+}
+
 uint32_t KynoPlanGnssModule::Adapters::nowMs()
 {
     return Time::getMillis();
@@ -323,8 +383,8 @@ bool KynoPlanGnssModule::Adapters::ephemeralKeyPair(uint8_t priv[32], uint8_t pu
     return kynoplan::crypto::p256GenerateKeyPair(priv, pub);
 }
 
-// BLE link up, no link event the engine has not seen (SPEC 3.10, 5), and phone queue room, which sendToPhone() lacks:
-// it would drop the frame unseen. Down: nothing sealed, a pending sample stays (counted as dropped at StopStream).
+// BLE link up, no link event the engine has not seen (SPEC 3.10, 5), and phone queue room, so nothing is sealed for a
+// frame that cannot be queued. Down: nothing sealed, a pending sample stays (counted as dropped at StopStream).
 bool KynoPlanGnssModule::Adapters::linkUp()
 {
     return service && module.bleUp.load() && module.linkGen.load() == module.processedLinkGen && service->hasToPhoneQueueSpace();
@@ -335,8 +395,8 @@ bool KynoPlanGnssModule::Adapters::queueEmpty()
     return service && service->isToPhoneQueueEmpty();
 }
 
-// Phone only: never sendToMesh() or Router::send() (SPEC 3.4, 11). False unless the frame is really queued: no link,
-// a full phone queue or no packet available (fails closed).
+// Phone only: never sendToMesh() or Router::send() (SPEC 3.4, 11). True only if the frame is really queued: no link, a
+// full phone queue (also one another task filled after linkUp()) or no packet available is false (fails closed).
 bool KynoPlanGnssModule::Adapters::sendFrame(const uint8_t *frame, size_t len)
 {
     if (len > kynoplan::MAX_FRAME_BYTES || !linkUp() || !router || !nodeDB)
@@ -349,8 +409,11 @@ bool KynoPlanGnssModule::Adapters::sendFrame(const uint8_t *frame, size_t len)
     p->decoded.portnum = (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM;
     p->decoded.payload.size = len;
     memcpy(p->decoded.payload.bytes, frame, len);
-    service->sendToPhone(p);
-    return true;
+#if defined(PIO_UNIT_TESTING)
+    if (beforeEnqueueForTest_)
+        beforeEnqueueForTest_(); // another task's producer taking the last slot after linkUp()
+#endif
+    return service->trySendToPhone(p);
 }
 
 uint32_t KynoPlanGnssModule::Adapters::nodeNum()
@@ -359,6 +422,8 @@ uint32_t KynoPlanGnssModule::Adapters::nodeNum()
 }
 
 // SPEC 4.2: unhealthy first (the engine adds self-test, store and identity), then the rebroadcast mode, then the receiver.
+// Frames reach the module at BLE ingress in every rebroadcast mode; CORE_PORTNUMS_ONLY and event mode (which drop
+// private ports on the mesh side) report REBROADCAST_MODE by decision Q1.
 kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 {
     if (!module.markersOk)

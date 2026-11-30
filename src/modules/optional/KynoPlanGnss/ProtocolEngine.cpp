@@ -144,12 +144,12 @@ void ProtocolEngine::newConnection(uint32_t connGen)
     haveConnGen_ = true;
 }
 
-void ProtocolEngine::onLinkEvent(bool connectionClosed)
+void ProtocolEngine::onLinkEvent(bool newConnection)
 {
     teardownSession();
     discardPending();
     enrollment_.onLinkChange(); // the attempt is bound to the link it began on (SPEC 6.2)
-    if (connectionClosed) {
+    if (newConnection) {
         helloFailures_ = 0;
         helloSpaced_ = false;
         haveConnGen_ = false;
@@ -410,6 +410,10 @@ void ProtocolEngine::handleHello(uint32_t now)
     if (helloSpaced_) { // expireTimers() just cleared it if the spacing has passed
         stage_ = RejectStage::RATE_LIMIT;
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, HELLO_MIN_INTERVAL_MS - (now - helloAtMs_));
+        return;
+    }
+    if (!transport_.linkUp()) { // the challenge could not be sent: no point validation, key generation or sign for it
+        stage_ = RejectStage::LINK_DOWN;
         return;
     }
     if (!crypto::p256PublicKeyValid(hello.client_ephemeral_key.bytes, PUBLIC_KEY_BYTES)) {

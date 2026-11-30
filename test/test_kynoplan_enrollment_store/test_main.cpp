@@ -794,7 +794,7 @@ static void failedReset(AtomicFileStorage &storage, const std::map<std::string, 
     flagAtFirstOp = false;
     flash.onOp = [](int k) {
         if (k == 0)
-            flagAtFirstOp = resetPendingFlag().isSet();
+            flagAtFirstOp = EnrollmentStore::resetPendingForTest();
     };
     TEST_ASSERT_FALSE(EnrollmentStore::onFactoryReset());
     flash.onOp = nullptr;
@@ -830,7 +830,7 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
         uint8_t priv[ENROLL_PRIVKEY_LEN] = {1}, pub[ENROLL_PUBKEY_LEN];
         fillKey(pub, sizeof(pub), 0x73);
         TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, b.setIdentity(priv, pub));
-        TEST_ASSERT_TRUE_MESSAGE(resetPendingFlag().isSet(), "flag cleared although the delete failed");
+        TEST_ASSERT_TRUE_MESSAGE(EnrollmentStore::resetPendingForTest(), "flag cleared although the delete failed");
         TEST_ASSERT_TRUE(flash.files == seeded);
     }
     flash.failRemove = false; // the retried load finishes the reset
@@ -839,7 +839,7 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
     TEST_ASSERT_TRUE(c.available());
     TEST_ASSERT_FALSE(c.hasIdentity());
     TEST_ASSERT_TRUE(flash.files.empty());
-    TEST_ASSERT_FALSE(resetPendingFlag().isSet());
+    TEST_ASSERT_FALSE(EnrollmentStore::resetPendingForTest());
     setIdentityOn(c, 0x55);
     EnrollmentStore::softRebootForTest();
     EnrollmentStore d(storage);
@@ -852,7 +852,7 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
     EnrollmentStore e(storage);
     TEST_ASSERT_EQUAL(LoadStatus::MISSING, e.load(0));
     TEST_ASSERT_TRUE(flash.files.empty());
-    TEST_ASSERT_FALSE(resetPendingFlag().isSet());
+    TEST_ASSERT_FALSE(EnrollmentStore::resetPendingForTest());
 
     int n;
     {

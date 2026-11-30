@@ -65,6 +65,13 @@ void Stream::onEpoch(const GnssEpoch &e, Availability availability)
         todCount_++;
     if (!selectForPeriod(e, periodMs_))
         return; // 9.2: decimated, neither loss nor drop
+    // 9.2 selects by UTC second: a receiver running above 1 Hz gives one sample per selected second (its first epoch),
+    // the rest are decimated like unselected seconds, not superseded samples.
+    const int64_t second = epochUtcSecond(e);
+    if (haveSelectedSecond_ && second == selectedSecond_)
+        return;
+    haveSelectedSecond_ = true;
+    selectedSecond_ = second;
 
     kynoplan_gnss_v0_StreamSample s = kynoplan_gnss_v0_StreamSample_init_zero;
     s.epoch_counter = counter;
@@ -157,6 +164,7 @@ kynoplan_gnss_v0_ErrorCode Stream::start(uint32_t periodMs, Availability availab
     periodMs_ = periodMs;
     epochBase_ = lastEpochCounter_;
     baseKnown_ = haveEpoch_;
+    haveSelectedSecond_ = false;
     silenceRefMs_ = nowMs;
     state_ = kynoplan_gnss_v0_StreamState_STREAM_STATE_STARTING;
     return kynoplan_gnss_v0_ErrorCode_ERROR_NONE;
