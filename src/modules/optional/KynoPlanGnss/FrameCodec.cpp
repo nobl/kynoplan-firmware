@@ -11,17 +11,17 @@ namespace kynoplan
 {
 
 // The generated buffers must hold exactly the 3.6 maxima, and the largest message must fit its carrier.
-static_assert(sizeof(kynoplan_gnss_v0_BeginEnrollment::label) == LABEL_MAX_BYTES + 1, "label buffer");
-static_assert(sizeof(kynoplan_gnss_v0_EnrollmentInfo::label) == LABEL_MAX_BYTES + 1, "label buffer");
-static_assert(sizeof(kynoplan_gnss_v0_Capabilities::device_model) == DEVICE_MODEL_MAX_BYTES + 1, "model buffer");
-static_assert(sizeof(kynoplan_gnss_v0_Capabilities::firmware_version) == FIRMWARE_VERSION_MAX_BYTES + 1, "fw buffer");
-static_assert(sizeof(kynoplan_gnss_v0_Capabilities::supported_period_ms) / sizeof(uint32_t) == SUPPORTED_PERIODS_MAX,
+static_assert(sizeof(kynoplan_gnss_v1_EnrollBegin::label) == LABEL_MAX_BYTES + 1, "label buffer");
+static_assert(sizeof(kynoplan_gnss_v1_EnrollmentInfo::label) == LABEL_MAX_BYTES + 1, "label buffer");
+static_assert(sizeof(kynoplan_gnss_v1_Capabilities::device_model) == DEVICE_MODEL_MAX_BYTES + 1, "model buffer");
+static_assert(sizeof(kynoplan_gnss_v1_Capabilities::firmware_version) == FIRMWARE_VERSION_MAX_BYTES + 1, "fw buffer");
+static_assert(sizeof(kynoplan_gnss_v1_Capabilities::supported_period_ms) / sizeof(uint32_t) == SUPPORTED_PERIODS_MAX,
               "period count");
-static_assert(sizeof(kynoplan_gnss_v0_Enrollments::enrollments) / sizeof(kynoplan_gnss_v0_EnrollmentInfo) == ENROLLMENTS_MAX,
+static_assert(sizeof(kynoplan_gnss_v1_Enrollments::enrollments) / sizeof(kynoplan_gnss_v1_EnrollmentInfo) == ENROLLMENTS_MAX,
               "enrollment count");
-static_assert(sizeof(kynoplan_gnss_v0_SecureEnvelope_ciphertext_t::bytes) == CIPHERTEXT_BYTES, "ciphertext buffer");
-static_assert(kynoplan_gnss_v0_Frame_size <= MAX_FRAME_BYTES, "3.5: largest Frame exceeds 233 bytes");
-static_assert(kynoplan_gnss_v0_SecureMessage_size <= MAX_SECURE_MESSAGE_BYTES, "8.6: largest SecureMessage > 159");
+static_assert(sizeof(kynoplan_gnss_v1_SecureEnvelope_ciphertext_t::bytes) == CIPHERTEXT_BYTES, "ciphertext buffer");
+static_assert(kynoplan_gnss_v1_Frame_size <= MAX_FRAME_BYTES, "3.5: largest Frame exceeds 233 bytes");
+static_assert(kynoplan_gnss_v1_SecureMessage_size <= MAX_SECURE_MESSAGE_BYTES, "8.6: largest SecureMessage > 159");
 static_assert(ENROLL_PUBKEY_LEN == PUBLIC_KEY_BYTES && ENROLL_KEY_ID_LEN == KEY_ID_BYTES && ENROLL_LABEL_MAX == LABEL_MAX_BYTES &&
                   ENROLL_SLOT_COUNT == ENROLLMENT_SLOTS,
               "EnrollmentStore and SPEC 3.6 disagree");
@@ -29,32 +29,10 @@ static_assert(ENROLL_PUBKEY_LEN == PUBLIC_KEY_BYTES && ENROLL_KEY_ID_LEN == KEY_
 namespace
 {
 const char *const STAGE_NAMES[] = {
-    "none",
-    "frame_size",
-    "decode",
-    "field_length",
-    "request_id",
-    "version",
-    "session_check",
-    "counter_check",
-    "ciphertext_length",
-    "decrypt",
-    "padding",
-    "direction",
-    "validate_point",
-    "commitment",
-    "unknown_key",
-    "armed_check",
-    "stream_state",
-    "verify_signature",
-    "rate_limit",
-    "availability",
-    "handshake_state",
-    "unsupported_body",
-    "enrollment_state",
-    "slots_full",
-    "key_id_collision",
-    "link_down",
+    "none",          "frame_size",        "decode",     "field_length", "request_id",      "version",        "session_check",
+    "counter_check", "ciphertext_length", "decrypt",    "padding",      "direction",       "validate_point", "unknown_key",
+    "stream_state",  "verify_signature",  "rate_limit", "availability", "handshake_state", "body",           "presence",
+    "mode",          "link_down",
 };
 static_assert(sizeof(STAGE_NAMES) / sizeof(STAGE_NAMES[0]) == (size_t)RejectStage::COUNT, "one name per stage");
 
@@ -72,20 +50,20 @@ template <size_t N> bool stringWithin(const char (&s)[N], size_t maxBytes)
 bool isFrameBody(uint32_t tag)
 {
     switch (tag) {
-    case kynoplan_gnss_v0_Frame_get_capabilities_tag:
-    case kynoplan_gnss_v0_Frame_capabilities_tag:
-    case kynoplan_gnss_v0_Frame_get_authorization_status_tag:
-    case kynoplan_gnss_v0_Frame_authorization_status_tag:
-    case kynoplan_gnss_v0_Frame_begin_enrollment_tag:
-    case kynoplan_gnss_v0_Frame_enrollment_pending_tag:
-    case kynoplan_gnss_v0_Frame_complete_enrollment_tag:
-    case kynoplan_gnss_v0_Frame_enrollment_result_tag:
-    case kynoplan_gnss_v0_Frame_client_hello_tag:
-    case kynoplan_gnss_v0_Frame_device_challenge_tag:
-    case kynoplan_gnss_v0_Frame_client_auth_tag:
-    case kynoplan_gnss_v0_Frame_error_tag:
-    case kynoplan_gnss_v0_Frame_reveal_enrollment_tag:
-    case kynoplan_gnss_v0_Frame_secure_tag:
+    case kynoplan_gnss_v1_Frame_get_capabilities_tag:
+    case kynoplan_gnss_v1_Frame_capabilities_tag:
+    case kynoplan_gnss_v1_Frame_get_authorization_status_tag:
+    case kynoplan_gnss_v1_Frame_authorization_status_tag:
+    case kynoplan_gnss_v1_Frame_client_hello_tag:
+    case kynoplan_gnss_v1_Frame_device_challenge_tag:
+    case kynoplan_gnss_v1_Frame_client_auth_tag:
+    case kynoplan_gnss_v1_Frame_error_tag:
+    case kynoplan_gnss_v1_Frame_enroll_begin_tag:
+    case kynoplan_gnss_v1_Frame_enroll_challenge_tag:
+    case kynoplan_gnss_v1_Frame_enroll_proof_tag:
+    case kynoplan_gnss_v1_Frame_enroll_status_tag:
+    case kynoplan_gnss_v1_Frame_enroll_result_tag:
+    case kynoplan_gnss_v1_Frame_secure_tag:
         return true;
     default:
         return false;
@@ -108,60 +86,56 @@ const char *rejectStageName(RejectStage stage)
     return i < (size_t)RejectStage::COUNT ? STAGE_NAMES[i] : "unknown";
 }
 
-bool frameFieldLengthsValid(const kynoplan_gnss_v0_Frame &f)
+bool frameFieldLengthsValid(const kynoplan_gnss_v1_Frame &f)
 {
     const auto &b = f.body;
     switch (f.which_body) {
-    case kynoplan_gnss_v0_Frame_capabilities_tag:
+    case kynoplan_gnss_v1_Frame_capabilities_tag:
         return stringWithin(b.capabilities.device_model, DEVICE_MODEL_MAX_BYTES) &&
                stringWithin(b.capabilities.firmware_version, FIRMWARE_VERSION_MAX_BYTES) &&
                b.capabilities.supported_period_ms_count <= SUPPORTED_PERIODS_MAX;
-    case kynoplan_gnss_v0_Frame_authorization_status_tag:
+    case kynoplan_gnss_v1_Frame_authorization_status_tag:
         return exactOrAbsent(b.authorization_status.device_id, DEVICE_ID_BYTES);
-    case kynoplan_gnss_v0_Frame_begin_enrollment_tag:
-        return exactOrAbsent(b.begin_enrollment.client_commitment, COMMITMENT_BYTES) &&
-               stringWithin(b.begin_enrollment.label, LABEL_MAX_BYTES);
-    case kynoplan_gnss_v0_Frame_enrollment_pending_tag:
-        return exactOrAbsent(b.enrollment_pending.device_identity_key, PUBLIC_KEY_BYTES) &&
-               exactOrAbsent(b.enrollment_pending.device_nonce, NONCE_BYTES);
-    case kynoplan_gnss_v0_Frame_reveal_enrollment_tag:
-        return exactOrAbsent(b.reveal_enrollment.client_public_key, PUBLIC_KEY_BYTES) &&
-               exactOrAbsent(b.reveal_enrollment.client_sas_nonce, NONCE_BYTES);
-    case kynoplan_gnss_v0_Frame_complete_enrollment_tag:
-        return exactOrAbsent(b.complete_enrollment.client_signature, SIGNATURE_BYTES);
-    case kynoplan_gnss_v0_Frame_enrollment_result_tag:
-        return exactOrAbsent(b.enrollment_result.key_id, KEY_ID_BYTES) &&
-               exactOrAbsent(b.enrollment_result.device_signature, SIGNATURE_BYTES) &&
-               exactOrAbsent(b.enrollment_result.device_id, DEVICE_ID_BYTES);
-    case kynoplan_gnss_v0_Frame_client_hello_tag:
+    case kynoplan_gnss_v1_Frame_enroll_begin_tag:
+        return exactOrAbsent(b.enroll_begin.client_public_key, PUBLIC_KEY_BYTES) &&
+               exactOrAbsent(b.enroll_begin.client_nonce, NONCE_BYTES) && stringWithin(b.enroll_begin.label, LABEL_MAX_BYTES);
+    case kynoplan_gnss_v1_Frame_enroll_challenge_tag:
+        return exactOrAbsent(b.enroll_challenge.device_identity_key, PUBLIC_KEY_BYTES) &&
+               exactOrAbsent(b.enroll_challenge.device_nonce, NONCE_BYTES) &&
+               exactOrAbsent(b.enroll_challenge.device_signature, SIGNATURE_BYTES);
+    case kynoplan_gnss_v1_Frame_enroll_proof_tag:
+        return exactOrAbsent(b.enroll_proof.client_signature, SIGNATURE_BYTES);
+    case kynoplan_gnss_v1_Frame_enroll_result_tag:
+        return exactOrAbsent(b.enroll_result.key_id, KEY_ID_BYTES);
+    case kynoplan_gnss_v1_Frame_client_hello_tag:
         return exactOrAbsent(b.client_hello.key_id, KEY_ID_BYTES) &&
                exactOrAbsent(b.client_hello.client_ephemeral_key, PUBLIC_KEY_BYTES) &&
                exactOrAbsent(b.client_hello.client_nonce, NONCE_BYTES);
-    case kynoplan_gnss_v0_Frame_device_challenge_tag:
+    case kynoplan_gnss_v1_Frame_device_challenge_tag:
         return exactOrAbsent(b.device_challenge.device_ephemeral_key, PUBLIC_KEY_BYTES) &&
                exactOrAbsent(b.device_challenge.device_nonce, NONCE_BYTES) &&
                exactOrAbsent(b.device_challenge.device_signature, SIGNATURE_BYTES);
-    case kynoplan_gnss_v0_Frame_client_auth_tag:
+    case kynoplan_gnss_v1_Frame_client_auth_tag:
         return exactOrAbsent(b.client_auth.client_signature, SIGNATURE_BYTES);
     default:
         return true; // secure: ciphertext length is the 8.4 ciphertext_length stage, after the session checks
     }
 }
 
-bool secureMessageFieldLengthsValid(const kynoplan_gnss_v0_SecureMessage &m)
+bool secureMessageFieldLengthsValid(const kynoplan_gnss_v1_SecureMessage &m)
 {
     const auto &b = m.body;
     switch (m.which_body) {
-    case kynoplan_gnss_v0_SecureMessage_revoke_enrollment_tag:
+    case kynoplan_gnss_v1_SecureMessage_revoke_enrollment_tag:
         return exactOrAbsent(b.revoke_enrollment.key_id, KEY_ID_BYTES);
-    case kynoplan_gnss_v0_SecureMessage_rotate_client_key_tag:
+    case kynoplan_gnss_v1_SecureMessage_rotate_client_key_tag:
         return exactOrAbsent(b.rotate_client_key.new_client_public_key, PUBLIC_KEY_BYTES) &&
                exactOrAbsent(b.rotate_client_key.new_key_signature, SIGNATURE_BYTES);
-    case kynoplan_gnss_v0_SecureMessage_enrollments_tag:
+    case kynoplan_gnss_v1_SecureMessage_enrollments_tag:
         if (b.enrollments.enrollments_count > ENROLLMENTS_MAX)
             return false;
         for (pb_size_t i = 0; i < b.enrollments.enrollments_count; i++) {
-            const kynoplan_gnss_v0_EnrollmentInfo &e = b.enrollments.enrollments[i];
+            const kynoplan_gnss_v1_EnrollmentInfo &e = b.enrollments.enrollments[i];
             if (!exactOrAbsent(e.key_id, KEY_ID_BYTES) || !stringWithin(e.label, LABEL_MAX_BYTES))
                 return false;
         }
@@ -171,27 +145,23 @@ bool secureMessageFieldLengthsValid(const kynoplan_gnss_v0_SecureMessage &m)
     }
 }
 
-bool errorFieldsValid(const kynoplan_gnss_v0_Error &e)
+bool errorFieldsValid(const kynoplan_gnss_v1_Error &e)
 {
-    bool retryOk = e.retry_after_ms == 0 || e.code == kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED;
+    bool retryOk = e.retry_after_ms == 0 || e.code == kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED;
     bool versionOk = (e.supported_version_min == 0 && e.supported_version_max == 0) ||
-                     e.code == kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED;
+                     e.code == kynoplan_gnss_v1_ErrorCode_ERROR_VERSION_UNSUPPORTED;
     return retryOk && versionOk;
 }
 
-bool decodeFrame(const uint8_t *data, size_t len, kynoplan_gnss_v0_Frame &out, RejectStage &why)
+bool decodeFrame(const uint8_t *data, size_t len, kynoplan_gnss_v1_Frame &out, RejectStage &why)
 {
     if (len > MAX_FRAME_BYTES) {
         why = RejectStage::FRAME_SIZE;
         return false;
     }
     pb_istream_t is = pb_istream_from_buffer(data, len);
-    if (!pb_decode(&is, kynoplan_gnss_v0_Frame_fields, &out)) {
+    if (!pb_decode(&is, kynoplan_gnss_v1_Frame_fields, &out)) {
         why = RejectStage::DECODE;
-        return false;
-    }
-    if (!frameFieldLengthsValid(out)) {
-        why = RejectStage::FIELD_LENGTH;
         return false;
     }
     why = RejectStage::NONE;
@@ -215,10 +185,10 @@ pb_size_t peekFrameBodyTag(const uint8_t *data, size_t len)
     return body;
 }
 
-bool decodeSecureMessage(const uint8_t *data, size_t len, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why)
+bool decodeSecureMessage(const uint8_t *data, size_t len, kynoplan_gnss_v1_SecureMessage &out, RejectStage &why)
 {
     pb_istream_t is = pb_istream_from_buffer(data, len);
-    if (!pb_decode(&is, kynoplan_gnss_v0_SecureMessage_fields, &out)) {
+    if (!pb_decode(&is, kynoplan_gnss_v1_SecureMessage_fields, &out)) {
         why = RejectStage::DECODE;
         return false;
     }
@@ -230,14 +200,14 @@ bool decodeSecureMessage(const uint8_t *data, size_t len, kynoplan_gnss_v0_Secur
     return true;
 }
 
-bool encodeFrame(const kynoplan_gnss_v0_Frame &frame, uint8_t *out, size_t cap, size_t &len)
+bool encodeFrame(const kynoplan_gnss_v1_Frame &frame, uint8_t *out, size_t cap, size_t &len)
 {
-    return encodeTo(kynoplan_gnss_v0_Frame_fields, &frame, out, cap, MAX_FRAME_BYTES, len);
+    return encodeTo(kynoplan_gnss_v1_Frame_fields, &frame, out, cap, MAX_FRAME_BYTES, len);
 }
 
-bool encodeSecureMessage(const kynoplan_gnss_v0_SecureMessage &msg, uint8_t *out, size_t cap, size_t &len)
+bool encodeSecureMessage(const kynoplan_gnss_v1_SecureMessage &msg, uint8_t *out, size_t cap, size_t &len)
 {
-    return encodeTo(kynoplan_gnss_v0_SecureMessage_fields, &msg, out, cap, MAX_SECURE_MESSAGE_BYTES, len);
+    return encodeTo(kynoplan_gnss_v1_SecureMessage_fields, &msg, out, cap, MAX_SECURE_MESSAGE_BYTES, len);
 }
 
 } // namespace kynoplan

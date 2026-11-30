@@ -25,7 +25,7 @@
 //       * The link markers kynoplanLocalOnlyGuardInstalled (MeshService.cpp), kynoplanIngressGuardInstalled
 //         (Router.cpp) and kynoplanDuplicateGuardInstalled (FloodingRouter.cpp).
 //
-// Why: SPEC section 3.4 (contract-v0.1) - a port-300 frame is accepted only from the BLE PhoneAPI, addressed to
+// Why: SPEC section 3.4 (contract-v1.0) - a port-300 frame is accepted only from the BLE PhoneAPI, addressed to
 // the device; everything else (LoRa, MQTT, USB serial/TCP, misaddressed) is dropped before any routing or state
 // change and never reaches LoRa or MQTT (acceptance 14.1); a build without the guards must fail to link (14.2).
 // A private portnum does not keep a packet local: Router::sendLocal() transmits anything not to us, and a frame

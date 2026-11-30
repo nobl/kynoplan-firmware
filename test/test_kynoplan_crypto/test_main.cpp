@@ -4,7 +4,10 @@
 // The vectors in KpCryptoVectors.h are generated from the golden fixtures of the kynoplan-protocol contract repository
 // (fixtures/handshake.json, enrollment.json, envelopes.json, negative.json, signatures.json); each constant names its
 // source file and JSON key. Android and the Python reference implementation are held to the same bytes, so any drift
-// here means the device cannot talk to the app.
+// here means the device cannot talk to the app. These are contract-v0.1 bytes used only as fixed inputs to the
+// primitives, which are the same in v1.0; no case here runs the Transcripts/Handshake builders or depends on a label.
+// The v1.0 (KPGNSS-v1) transcripts, key schedule labels and envelopes are replayed byte for byte in
+// test_kynoplan_v1_wire and test_kynoplan_v1_enroll.
 //
 // Contract pinned here:
 //  - SHA-256 incremental == one-shot, HMAC-SHA256 including keys longer than one block, HKDF-Extract/Expand per

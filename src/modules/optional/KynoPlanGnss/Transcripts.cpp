@@ -10,14 +10,10 @@ namespace
 using crypto::SHA256_LEN;
 
 // SPEC 2 labels: ASCII, major version only, one 0x00 byte (sizeof includes the terminator).
-const char L_ENROLL_COMMIT[] = "KPGNSS-v0/enroll-commit";
-const char L_ENROLL_SAS[] = "KPGNSS-v0/enroll-sas";
-const char L_ENROLL_CLIENT[] = "KPGNSS-v0/enroll-client";
-const char L_ENROLL_DEVICE[] = "KPGNSS-v0/enroll-device";
-const char L_ROTATE[] = "KPGNSS-v0/rotate";
-const char L_AUTH_DEVICE[] = "KPGNSS-v0/auth-device";
-const char L_AUTH_CLIENT[] = "KPGNSS-v0/auth-client";
-const char L_FRAME[] = "KPGNSS-v0/frame";
+const char L_ROTATE[] = KYNOPLAN_LABEL("rotate");
+const char L_AUTH_DEVICE[] = KYNOPLAN_LABEL("auth-device");
+const char L_AUTH_CLIENT[] = KYNOPLAN_LABEL("auth-client");
+const char L_FRAME[] = KYNOPLAN_LABEL("frame");
 
 // Appends to a caller buffer whose size the public constants guarantee.
 class Writer
@@ -76,77 +72,6 @@ class Hasher
     crypto::Sha256 sha_;
 };
 } // namespace
-
-bool enrollCommitment(const uint8_t clientPub[PUBLIC_KEY_BYTES], const uint8_t clientSasNonce[NONCE_BYTES], const uint8_t *label,
-                      size_t labelLen, bool replaceAll, uint8_t out[COMMITMENT_BYTES])
-{
-    if (labelLen > LABEL_MAX_BYTES) {
-        crypto::secureWipe(out, COMMITMENT_BYTES);
-        return false;
-    }
-    Hasher()
-        .label(L_ENROLL_COMMIT)
-        .bytes(clientPub, PUBLIC_KEY_BYTES)
-        .bytes(clientSasNonce, NONCE_BYTES)
-        .u8((uint8_t)labelLen)
-        .bytes(label, labelLen)
-        .u8(replaceAll ? 1 : 0)
-        .finish(out);
-    return true;
-}
-
-ComparisonCode comparisonCode(const uint8_t clientPub[PUBLIC_KEY_BYTES], const uint8_t deviceKey[PUBLIC_KEY_BYTES],
-                              const uint8_t clientSasNonce[NONCE_BYTES], const uint8_t deviceNonce[NONCE_BYTES], bool replaceAll)
-{
-    uint8_t h[SHA256_LEN];
-    Hasher()
-        .label(L_ENROLL_SAS)
-        .bytes(clientPub, PUBLIC_KEY_BYTES)
-        .bytes(deviceKey, PUBLIC_KEY_BYTES)
-        .bytes(clientSasNonce, NONCE_BYTES)
-        .bytes(deviceNonce, NONCE_BYTES)
-        .u8(replaceAll ? 1 : 0)
-        .finish(h);
-    // u32be(h[0..4]) mod 16 is the low nibble of h[3].
-    uint8_t sas = h[3] & 0x0f;
-    return ComparisonCode{sas, (uint8_t)(sas / 4 + 1), (uint8_t)(sas % 4 + 1)};
-}
-
-size_t enrollmentTranscript(uint32_t protocolVersion, uint32_t enrollmentId, const uint8_t deviceKey[PUBLIC_KEY_BYTES],
-                            const uint8_t deviceNonce[NONCE_BYTES], const uint8_t clientPub[PUBLIC_KEY_BYTES],
-                            const uint8_t clientSasNonce[NONCE_BYTES], const uint8_t commitment[COMMITMENT_BYTES],
-                            const uint8_t *label, size_t labelLen, bool replaceAll, uint8_t out[ENROLL_TRANSCRIPT_MAX])
-{
-    if (labelLen > LABEL_MAX_BYTES)
-        return 0;
-    return Writer(out)
-        .u32be(protocolVersion)
-        .u32be(enrollmentId)
-        .hashOf(deviceKey, PUBLIC_KEY_BYTES)
-        .bytes(deviceNonce, NONCE_BYTES)
-        .hashOf(clientPub, PUBLIC_KEY_BYTES)
-        .bytes(clientSasNonce, NONCE_BYTES)
-        .bytes(commitment, COMMITMENT_BYTES)
-        .u8((uint8_t)labelLen)
-        .bytes(label, labelLen)
-        .u8(replaceAll ? 1 : 0)
-        .size();
-}
-
-size_t enrollClientMessage(const uint8_t *e, size_t eLen, uint8_t out[ENROLL_CLIENT_MESSAGE_MAX])
-{
-    if (eLen > ENROLL_TRANSCRIPT_MAX)
-        return 0;
-    return Writer(out).label(L_ENROLL_CLIENT).bytes(e, eLen).size();
-}
-
-size_t enrollDeviceMessage(const uint8_t *e, size_t eLen, const uint8_t clientSig[SIGNATURE_BYTES],
-                           uint8_t out[ENROLL_DEVICE_MESSAGE_MAX])
-{
-    if (eLen > ENROLL_TRANSCRIPT_MAX)
-        return 0;
-    return Writer(out).label(L_ENROLL_DEVICE).bytes(e, eLen).bytes(clientSig, SIGNATURE_BYTES).size();
-}
 
 void rotateMessage(const uint8_t deviceKey[PUBLIC_KEY_BYTES], const uint8_t oldClientPub[PUBLIC_KEY_BYTES],
                    const uint8_t newClientPub[PUBLIC_KEY_BYTES], const uint8_t th[SHA256_LEN], uint8_t out[ROTATE_MESSAGE_BYTES])

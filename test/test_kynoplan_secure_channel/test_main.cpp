@@ -1,14 +1,16 @@
 // Unit tests for the KynoPlan GNSS encrypted channel: SecureChannel, padMessage(), unpadMessage() and bodyAllowed() in
-// src/modules/optional/KynoPlanGnss/SecureChannel.cpp (SPEC 8, kynoplan-protocol tag contract-v0.1). The contract
-// fixtures are replayed byte for byte in test_kynoplan_conformance; this suite drives the rules the fixtures only
+// src/modules/optional/KynoPlanGnss/SecureChannel.cpp (SPEC 8, kynoplan-protocol contract v1.0). The v1 contract
+// fixtures are replayed byte for byte in test_kynoplan_v1_wire; this suite drives the rules the fixtures only
 // sample - every boundary and every sequence - with synthetic keys, a CLIENT-role channel as the peer of a
 // DEVICE-role one, and envelopes forged with the real CCM where an authentic but malformed plaintext is needed.
 //
 // Contract pinned here:
 //  - SPEC 8.6 padding: msg || 0x80 || 0x00.. to exactly 160 bytes for 0..159-byte messages, 160 refused (and the
 //    output wiped); the receiver strips trailing zeros only, then requires one 0x80, so a message that itself ends in
-//    0x00 or 0x80 bytes survives, and an all-zero block or a non-zero byte after the marker is refused. Every sealed
-//    frame is exactly 199 bytes, whatever the message size;
+//    0x00 or 0x80 bytes survives, and an all-zero block or a non-zero byte after the marker is refused;
+//  - SPEC 3.5 frame length: every sealed frame is exactly secureFrameBytes(negotiated version) bytes, 201 for
+//    0x00010000, whatever the message size; a 199-byte v0-shaped frame (protocol_version 1) is refused at stage
+//    version and moves no counter;
 //  - SPEC 8.2/8.3 counters: the send counter starts at 1 and advances by one per sealed envelope; the receiver takes
 //    any first counter in [1, 2^31-1], afterwards only one above the last accepted (gaps allowed), and refuses 0,
 //    replays, stale counters and anything above max_counter - as a 64-bit value, so 2^32 + 1 is not read as 1. A
@@ -29,7 +31,8 @@
 //
 // Regressions guarded: an undecodable secure frame not counted (unlimited free probes of a live session) or ending a
 // session early; off-by-one padding (a 159-byte message refused, a 160-byte one accepted); stripping 0x80 or
-// zeros from inside the message; a counter starting at 0 (proto3 omits it and the frame shrinks to 190 bytes); replay
+// zeros from inside the message; a counter starting at 0 (proto3 omits it and the frame shrinks to 192 bytes); a frame
+// length still fixed at the v0 199 bytes, or a v0-shaped frame accepted by a v1 session; replay
 // accepted; a 32-bit counter truncation; a session that keeps sealing past 2^31-1 and so reuses a nonce after a
 // wrap; a session_id mismatch counted (any BLE peer could end a session without knowing its id) or resetting the
 // count; a failure counter that a success does not reset; the last accepted counter advanced by an envelope that was
@@ -58,8 +61,8 @@ using namespace kynoplan;
 
 namespace
 {
-typedef kynoplan_gnss_v0_Frame Frame;
-typedef kynoplan_gnss_v0_SecureMessage SecureMessage;
+typedef kynoplan_gnss_v1_Frame Frame;
+typedef kynoplan_gnss_v1_SecureMessage SecureMessage;
 
 const uint8_t K_C2D[16] = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
 const uint8_t K_D2C[16] = {0xf1, 0xe2, 0xd3, 0xc4, 0xb5, 0xa6, 0x97, 0x88, 0x79, 0x6a, 0x5b, 0x4c, 0x3d, 0x2e, 0x1f, 0x00};
@@ -84,17 +87,17 @@ bool holdsKey(const SecureChannel &ch, const uint8_t *key)
 
 SecureMessage keepAlive(uint32_t requestId)
 {
-    SecureMessage m = kynoplan_gnss_v0_SecureMessage_init_zero;
+    SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
     m.request_id = requestId;
-    m.which_body = kynoplan_gnss_v0_SecureMessage_keep_alive_tag;
+    m.which_body = kynoplan_gnss_v1_SecureMessage_keep_alive_tag;
     return m;
 }
 
 SecureMessage revokeMarked()
 {
-    SecureMessage m = kynoplan_gnss_v0_SecureMessage_init_zero;
+    SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
     m.request_id = 9;
-    m.which_body = kynoplan_gnss_v0_SecureMessage_revoke_enrollment_tag;
+    m.which_body = kynoplan_gnss_v1_SecureMessage_revoke_enrollment_tag;
     m.body.revoke_enrollment.key_id.size = KEY_ID_BYTES;
     memcpy(m.body.revoke_enrollment.key_id.bytes, MARK, KEY_ID_BYTES);
     return m;
@@ -106,8 +109,8 @@ void startPair(SecureChannel &device, SecureChannel &client)
     TEST_ASSERT_TRUE(client.begin(SID, VER, K_C2D, K_D2C, SecureChannel::Role::CLIENT));
 }
 
-// Seals msg on `from` and decodes the 199 bytes as the receiver's ingress would; a shorter encoding would leave zero
-// bytes (an invalid tag) at the end and fail the decode.
+// Seals msg on `from` and decodes the SECURE_FRAME_BYTES (201) bytes as the receiver's ingress would; a shorter
+// encoding would leave zero bytes (an invalid tag) at the end and fail the decode.
 Frame sealed(SecureChannel &from, const SecureMessage &msg)
 {
     uint8_t bytes[SECURE_FRAME_BYTES] = {};
@@ -121,9 +124,9 @@ Frame sealed(SecureChannel &from, const SecureMessage &msg)
 // An authentic client->device envelope around an arbitrary 160-byte plaintext (the real CCM, SPEC 8.1 nonce/AAD).
 Frame forge(const uint8_t plain[PLAINTEXT_BYTES], uint64_t counter)
 {
-    Frame f = kynoplan_gnss_v0_Frame_init_zero;
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
     f.protocol_version = VER;
-    f.which_body = kynoplan_gnss_v0_Frame_secure_tag;
+    f.which_body = kynoplan_gnss_v1_Frame_secure_tag;
     f.body.secure.session_id = SID;
     f.body.secure.counter = counter;
     f.body.secure.ciphertext.size = CIPHERTEXT_BYTES;
@@ -251,8 +254,8 @@ static void test_unpadMessage_refuses_all_zero_missing_marker_and_garbage_after_
     TEST_ASSERT_EQUAL_UINT32(MAX_SECURE_MESSAGE_BYTES, len);
 }
 
-// Constant length (8.6): a one-field KeepAlive and the largest v0.1 message seal to the same 199 bytes.
-static void test_seal_every_frame_199_bytes_counters_from_1(void)
+// Constant length (8.6): a one-field KeepAlive and the largest message seal to the same SECURE_FRAME_BYTES.
+static void test_seal_every_frame_constant_length_counters_from_1(void)
 {
     SecureChannel device, client;
     startPair(device, client);
@@ -267,9 +270,9 @@ static void test_seal_every_frame_199_bytes_counters_from_1(void)
     }
     TEST_ASSERT_EQUAL_UINT64(4, client.nextSendCounter());
 
-    SecureMessage big = kynoplan_gnss_v0_SecureMessage_init_zero;
+    SecureMessage big = kynoplan_gnss_v1_SecureMessage_init_zero;
     big.request_id = 0xffffffff;
-    big.which_body = kynoplan_gnss_v0_SecureMessage_enrollments_tag;
+    big.which_body = kynoplan_gnss_v1_SecureMessage_enrollments_tag;
     big.body.enrollments.enrollments_count = ENROLLMENTS_MAX;
     for (auto &e : big.body.enrollments.enrollments) {
         e.key_id.size = KEY_ID_BYTES;
@@ -286,6 +289,66 @@ static void test_seal_every_frame_199_bytes_counters_from_1(void)
     TEST_ASSERT_EQUAL_UINT64(1, f.body.secure.counter);
     TEST_ASSERT_EQUAL_UINT32(CIPHERTEXT_BYTES, f.body.secure.ciphertext.size);
     TEST_ASSERT_EQUAL_UINT64(2, device.nextSendCounter());
+}
+
+// SPEC 3.5: the length follows the negotiated version, 198 + |varint(version)|. The literals pin 201 for 0x00010000
+// (and 199 for v0) so a constant that drifted back to the v0 size fails here, not only on the wire.
+static void test_sealed_frame_is_exactly_secureFrameBytes_of_negotiated_version(void)
+{
+    TEST_ASSERT_EQUAL_HEX32(0x00010000, VER);
+    TEST_ASSERT_EQUAL_UINT32(201, secureFrameBytes(VER));
+    TEST_ASSERT_EQUAL_UINT32(201, SECURE_FRAME_BYTES);
+    TEST_ASSERT_EQUAL_UINT32(199, secureFrameBytes(1));
+
+    SecureChannel device, client;
+    startPair(device, client);
+    SecureMessage ack = kynoplan_gnss_v1_SecureMessage_init_zero;
+    ack.which_body = kynoplan_gnss_v1_SecureMessage_ack_tag;
+    struct {
+        SecureChannel *from;
+        SecureMessage msg;
+    } cases[] = {{&client, keepAlive(1)}, {&device, ack}};
+    for (const auto &c : cases) {
+        uint8_t bytes[SECURE_FRAME_BYTES] = {};
+        TEST_ASSERT_TRUE(c.from->seal(c.msg, bytes));
+        Frame f;
+        RejectStage why = RejectStage::COUNT;
+        TEST_ASSERT_TRUE(decodeFrame(bytes, 201, f, why));
+        TEST_ASSERT_EQUAL_UINT32(VER, f.protocol_version);
+        uint8_t again[MAX_FRAME_BYTES];
+        size_t len = 0;
+        TEST_ASSERT_TRUE(encodeFrame(f, again, sizeof(again), len));
+        TEST_ASSERT_EQUAL_UINT32(201, len);
+        TEST_ASSERT_EQUAL_MEMORY(bytes, again, len);
+        // One byte short truncates the ciphertext field: the 201 bytes are all frame, no slack.
+        TEST_ASSERT_FALSE(decodeFrame(bytes, 200, f, why));
+    }
+}
+
+// A 199-byte frame of the v0 shape (protocol_version 1, otherwise an authentic envelope) decodes, but a v1.0 session
+// refuses it at stage version: it counts as one failure and consumes no counter, so the v1 frame with the same
+// counter is still accepted afterwards (the control that the rejection is the version, not a broken envelope).
+static void test_open_refuses_199_byte_v0_shaped_frame_at_version(void)
+{
+    SecureChannel device, client;
+    startPair(device, client);
+    Frame v1 = forgeMessage(keepAlive(1), 1);
+    Frame v0 = v1;
+    v0.protocol_version = 1;
+    uint8_t bytes[MAX_FRAME_BYTES];
+    size_t len = 0;
+    TEST_ASSERT_TRUE(encodeFrame(v0, bytes, sizeof(bytes), len));
+    TEST_ASSERT_EQUAL_UINT32(199, len);
+    Frame rx;
+    RejectStage why = RejectStage::COUNT;
+    TEST_ASSERT_TRUE(decodeFrame(bytes, len, rx, why));
+    TEST_ASSERT_EQUAL_UINT32(1, rx.protocol_version);
+    expectStage("version", openStage(device, rx));
+    TEST_ASSERT_TRUE(device.active());
+    TEST_ASSERT_EQUAL_UINT32(1, device.consecutiveFailures());
+    TEST_ASSERT_EQUAL_UINT64(0, device.lastAcceptedCounter());
+    expectStage("none", openStage(device, v1));
+    TEST_ASSERT_EQUAL_UINT64(1, device.lastAcceptedCounter());
 }
 
 static void test_open_accepts_first_counter_then_only_higher_with_gaps(void)
@@ -334,8 +397,8 @@ static void test_seal_at_max_counter_then_ends_session_instead_of_exceeding(void
     SecureChannel device, client;
     startPair(device, client);
     device.setCountersForTest(MAX_COUNTER - 1, 0);
-    SecureMessage ack = kynoplan_gnss_v0_SecureMessage_init_zero;
-    ack.which_body = kynoplan_gnss_v0_SecureMessage_ack_tag;
+    SecureMessage ack = kynoplan_gnss_v1_SecureMessage_init_zero;
+    ack.which_body = kynoplan_gnss_v1_SecureMessage_ack_tag;
     uint8_t frame[SECURE_FRAME_BYTES];
     TEST_ASSERT_TRUE(device.seal(ack, frame));
     TEST_ASSERT_TRUE(device.seal(ack, frame));
@@ -357,13 +420,13 @@ static void test_seal_refuses_other_direction_and_absent_body_without_spending_a
     startPair(device, client);
     uint8_t frame[SECURE_FRAME_BYTES];
     TEST_ASSERT_FALSE(device.seal(keepAlive(1), frame)); // c2d body from the device
-    SecureMessage none = kynoplan_gnss_v0_SecureMessage_init_zero;
+    SecureMessage none = kynoplan_gnss_v1_SecureMessage_init_zero;
     TEST_ASSERT_FALSE(device.seal(none, frame));
     TEST_ASSERT_EQUAL_UINT64(1, device.nextSendCounter());
     TEST_ASSERT_TRUE(device.active());
 
-    SecureMessage sample = kynoplan_gnss_v0_SecureMessage_init_zero;
-    sample.which_body = kynoplan_gnss_v0_SecureMessage_sample_tag;
+    SecureMessage sample = kynoplan_gnss_v1_SecureMessage_init_zero;
+    sample.which_body = kynoplan_gnss_v1_SecureMessage_sample_tag;
     TEST_ASSERT_FALSE(client.seal(sample, frame)); // d2c body from the client
     TEST_ASSERT_EQUAL_UINT64(1, client.nextSendCounter());
 }
@@ -481,14 +544,14 @@ static void test_every_stage_but_sessionCheck_counts_once_and_moves_no_counter(v
     plain[1] = 0xff;
     plain[2] = PADDING_MARKER; // truncated varint
     cases[n++] = {"decode", forge(plain, 1)};
-    SecureMessage sample = kynoplan_gnss_v0_SecureMessage_init_zero;
-    sample.which_body = kynoplan_gnss_v0_SecureMessage_sample_tag;
+    SecureMessage sample = kynoplan_gnss_v1_SecureMessage_init_zero;
+    sample.which_body = kynoplan_gnss_v1_SecureMessage_sample_tag;
     cases[n++] = {"direction", forgeMessage(sample, 1)};
     SecureMessage shortKey = revokeMarked();
     shortKey.body.revoke_enrollment.key_id.size = KEY_ID_BYTES - 1;
     cases[n++] = {"field_length", forgeMessage(shortKey, 1)};
     f = good;
-    f.which_body = kynoplan_gnss_v0_Frame_get_capabilities_tag;
+    f.which_body = kynoplan_gnss_v1_Frame_get_capabilities_tag;
     cases[n++] = {"decode", f};
 
     for (size_t i = 0; i < n; i++) {
@@ -522,9 +585,9 @@ static void test_open_passes_unknown_body_and_zeroes_rejected_output(void)
     TEST_ASSERT_EQUAL_UINT32(5, out.request_id);
     TEST_ASSERT_EQUAL(0, out.which_body);
 
-    SecureMessage sample = kynoplan_gnss_v0_SecureMessage_init_zero;
+    SecureMessage sample = kynoplan_gnss_v1_SecureMessage_init_zero;
     sample.request_id = 77;
-    sample.which_body = kynoplan_gnss_v0_SecureMessage_sample_tag;
+    sample.which_body = kynoplan_gnss_v1_SecureMessage_sample_tag;
     sample.body.sample.seq = 3;
     TEST_ASSERT_FALSE(device.open(forgeMessage(sample, 2), out, why));
     expectStage("direction", why);
@@ -536,19 +599,20 @@ static void test_open_passes_unknown_body_and_zeroes_rejected_output(void)
 static void test_bodyAllowed_direction_table(void)
 {
     const pb_size_t c2d[] = {
-        kynoplan_gnss_v0_SecureMessage_start_stream_tag,      kynoplan_gnss_v0_SecureMessage_set_stream_rate_tag,
-        kynoplan_gnss_v0_SecureMessage_get_stream_status_tag, kynoplan_gnss_v0_SecureMessage_stop_stream_tag,
-        kynoplan_gnss_v0_SecureMessage_keep_alive_tag,        kynoplan_gnss_v0_SecureMessage_list_enrollments_tag,
-        kynoplan_gnss_v0_SecureMessage_revoke_enrollment_tag, kynoplan_gnss_v0_SecureMessage_rotate_client_key_tag,
-        kynoplan_gnss_v0_SecureMessage_end_session_tag,
+        kynoplan_gnss_v1_SecureMessage_start_stream_tag,      kynoplan_gnss_v1_SecureMessage_set_stream_rate_tag,
+        kynoplan_gnss_v1_SecureMessage_get_stream_status_tag, kynoplan_gnss_v1_SecureMessage_stop_stream_tag,
+        kynoplan_gnss_v1_SecureMessage_keep_alive_tag,        kynoplan_gnss_v1_SecureMessage_list_enrollments_tag,
+        kynoplan_gnss_v1_SecureMessage_revoke_enrollment_tag, kynoplan_gnss_v1_SecureMessage_rotate_client_key_tag,
+        kynoplan_gnss_v1_SecureMessage_end_session_tag,
     };
     const pb_size_t d2c[] = {
-        kynoplan_gnss_v0_SecureMessage_session_established_tag,
-        kynoplan_gnss_v0_SecureMessage_stream_status_tag,
-        kynoplan_gnss_v0_SecureMessage_sample_tag,
-        kynoplan_gnss_v0_SecureMessage_enrollments_tag,
-        kynoplan_gnss_v0_SecureMessage_ack_tag,
-        kynoplan_gnss_v0_SecureMessage_error_tag,
+        kynoplan_gnss_v1_SecureMessage_session_established_tag,
+        kynoplan_gnss_v1_SecureMessage_stream_status_tag,
+        kynoplan_gnss_v1_SecureMessage_sample_tag,
+        kynoplan_gnss_v1_SecureMessage_enrollments_tag,
+        kynoplan_gnss_v1_SecureMessage_ack_tag,
+        kynoplan_gnss_v1_SecureMessage_error_tag,
+        kynoplan_gnss_v1_SecureMessage_session_ended_tag,
     };
     for (pb_size_t t : c2d) {
         TEST_ASSERT_TRUE(bodyAllowed(t, Direction::C2D));
@@ -583,8 +647,8 @@ static void test_begin_refuses_zero_id_or_version_and_restarts_counters(void)
     startPair(device, client);
     expectStage("none", openStage(device, sealed(client, keepAlive(1))));
     expectStage("decrypt", openStage(device, tampered(sealed(client, keepAlive(2)))));
-    SecureMessage ack = kynoplan_gnss_v0_SecureMessage_init_zero;
-    ack.which_body = kynoplan_gnss_v0_SecureMessage_ack_tag;
+    SecureMessage ack = kynoplan_gnss_v1_SecureMessage_init_zero;
+    ack.which_body = kynoplan_gnss_v1_SecureMessage_ack_tag;
     uint8_t frame[SECURE_FRAME_BYTES];
     TEST_ASSERT_TRUE(device.seal(ack, frame));
 
@@ -656,7 +720,9 @@ void setup()
     RUN_TEST(test_padMessage_in_place);
     RUN_TEST(test_unpadMessage_message_ending_in_zero_or_marker_survives);
     RUN_TEST(test_unpadMessage_refuses_all_zero_missing_marker_and_garbage_after_marker);
-    RUN_TEST(test_seal_every_frame_199_bytes_counters_from_1);
+    RUN_TEST(test_seal_every_frame_constant_length_counters_from_1);
+    RUN_TEST(test_sealed_frame_is_exactly_secureFrameBytes_of_negotiated_version);
+    RUN_TEST(test_open_refuses_199_byte_v0_shaped_frame_at_version);
     RUN_TEST(test_open_accepts_first_counter_then_only_higher_with_gaps);
     RUN_TEST(test_open_refuses_counter_0_and_above_max_as_64_bit);
     RUN_TEST(test_seal_at_max_counter_then_ends_session_instead_of_exceeding);

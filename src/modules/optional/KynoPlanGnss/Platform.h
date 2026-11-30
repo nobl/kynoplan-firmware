@@ -10,7 +10,7 @@
 namespace kynoplan
 {
 
-typedef kynoplan_gnss_v0_Availability Availability;
+typedef kynoplan_gnss_v1_Availability Availability;
 
 struct Clock {
     virtual ~Clock() {}
@@ -42,9 +42,9 @@ struct DeviceStatus {
 
 enum class HapticCue : uint8_t { TICK, SHORT, LONG };
 
+// Owner signals are haptic only (6.2): the X1 shows nothing on an LED.
 struct SignalOutput {
     virtual ~SignalOutput() {}
-    virtual void setLed(bool on) = 0;
     virtual void haptic(HapticCue cue) = 0;
 };
 

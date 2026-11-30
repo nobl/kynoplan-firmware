@@ -5,21 +5,35 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Every number of KynoPlan GNSS contract v0.1 (kynoplan-protocol SPEC.md, tag contract-v0.1) with its section.
+// Every number of KynoPlan GNSS contract v1.0 (kynoplan-protocol SPEC.md, tag contract-v1.0) with its section.
 // Values marked "default" are firmware choices for points the SPEC leaves open, not contract numbers.
 namespace kynoplan
 {
 
-// Version and carrier (header, 3.1, 4.3)
-constexpr uint32_t PROTOCOL_VERSION = 0x00000001; // (major << 16) | minor = 0.1
+// 6.4.6: every label is "KPGNSS-v<major>/<name>"; sizeof() of the literal includes its 0x00 separator.
+#define KYNOPLAN_LABEL(name) "KPGNSS-v1/" name
+
+// Version and carrier (header, 3.1, 4.3, 12): one wire major per build
+constexpr uint32_t PROTOCOL_VERSION = 0x00010000; // (major << 16) | minor = 1.0
 constexpr uint32_t PROTOCOL_VERSION_MIN = PROTOCOL_VERSION;
 constexpr uint32_t PROTOCOL_VERSION_MAX = PROTOCOL_VERSION;
 constexpr uint32_t PORTNUM = 300;
-constexpr uint32_t CRYPTO_SUITE = 1; // CRYPTO_SUITE_P256_HKDF_SHA256_AES128CCM (7.2: u8(crypto_suite))
+constexpr uint32_t CRYPTO_SUITE = 1;          // CRYPTO_SUITE_P256_HKDF_SHA256_AES128CCM (7.2: u8(crypto_suite))
+constexpr uint32_t ENROLLMENT_TRANSPORTS = 2; // 4.2: TRANSPORT_FLAG_BLE only, never USB_SERIAL
 
 // Sizes (3.5, 8.1, 8.6)
 constexpr size_t MAX_FRAME_BYTES = 233;
-constexpr size_t SECURE_FRAME_BYTES = 199;
+constexpr size_t varintBytes(uint32_t v)
+{
+    return v < (1u << 7) ? 1 : v < (1u << 14) ? 2 : v < (1u << 21) ? 3 : v < (1u << 28) ? 4 : 5;
+}
+// 3.5: an encrypted frame is 198 + |varint(protocol_version)| bytes, so its length follows the negotiated version.
+constexpr size_t secureFrameBytes(uint32_t version)
+{
+    return 198 + varintBytes(version);
+}
+constexpr size_t SECURE_FRAME_BYTES = secureFrameBytes(PROTOCOL_VERSION);
+static_assert(secureFrameBytes(1) == 199 && SECURE_FRAME_BYTES == 201, "3.5: 199 bytes in v0, 201 in v1");
 constexpr size_t CIPHERTEXT_BYTES = 176;
 constexpr size_t PLAINTEXT_BYTES = 160;
 constexpr size_t MAX_SECURE_MESSAGE_BYTES = PLAINTEXT_BYTES - 1;
@@ -32,7 +46,6 @@ static_assert(CIPHERTEXT_BYTES == PLAINTEXT_BYTES + CCM_TAG_BYTES, "8.6: ciphert
 constexpr size_t PUBLIC_KEY_BYTES = 65;
 constexpr uint8_t PUBLIC_KEY_PREFIX = 0x04;
 constexpr size_t SIGNATURE_BYTES = 64;
-constexpr size_t COMMITMENT_BYTES = 32;
 constexpr size_t NONCE_BYTES = 16;
 constexpr size_t KEY_ID_BYTES = 8;
 constexpr size_t DEVICE_ID_BYTES = 8;
@@ -52,29 +65,10 @@ constexpr uint32_t ENROLLMENT_SLOTS = 4;
 constexpr uint32_t REQUEST_TIMEOUT_MS = 2000;
 constexpr uint32_t REQUEST_RETRIES = 3;
 
-// Enrollment (6.2, 6.3, 13)
-constexpr uint32_t ARMING_TIMEOUT_MS = 60000;
-constexpr uint32_t CONFIRM_TIMEOUT_MS = 45000;
-constexpr uint32_t HOLD_TICK_MS = 1000;         // haptic tick, release allowed from here
-constexpr uint32_t HOLD_RELEASE_MAX_MS = 2000;  // release before this
-constexpr uint32_t HOLD_TWICE_WINDOW_MS = 5000; // between the two HOLD recognitions
-constexpr uint32_t HOLD_ESCAPE_MS = 3900;       // default: a hold this long while owned aborts the attempt
-constexpr uint32_t ARMED_PULSE_ON_MS = 1000;
-constexpr uint32_t ARMED_PULSE_OFF_MS = 1000;
-constexpr uint32_t FAILURE_BLINKS = 10;
-constexpr uint32_t FAILURE_BLINK_MS = 100;
+// Enrollment hold and haptic signals (6.2): no LED
+constexpr uint32_t HOLD_TICK_MS = 1000;            // the HOLD is recognised at this tick, while still pressed
+constexpr uint32_t SUCCESS_SECOND_PULSE_MS = 300;  // default: offset of the second short haptic pulse
 constexpr uint32_t FAILURE_SECOND_PULSE_MS = 1000; // default: offset of the second long haptic pulse
-constexpr uint32_t SUCCESS_STEADY_MS = 3000;
-constexpr uint32_t REFUSED_SIGNAL_MIN_INTERVAL_MS = 10000; // 13: one owner-visible lockout signal per 10 s
-constexpr uint32_t CODE_MARKER_MS = 1500;
-constexpr uint32_t CODE_MARKER_GAP_MS = 1000;
-constexpr uint32_t CODE_BLINK_ON_MS = 300;
-constexpr uint32_t CODE_BLINK_OFF_MS = 300;
-constexpr uint32_t CODE_GROUP_PAUSE_MS = 1000;
-constexpr uint32_t CODE_CYCLE_PAUSE_MS = 2500;
-constexpr uint32_t CODE_BLINK_LATE_MAX_MS = 50;   // a blink entered later restarts the code: each stays >= 250 ms, unmistakable
-constexpr uint32_t COMPLETE_TIMEOUT_MS = 15000;   // default: CONFIRMED -> CompleteEnrollment
-constexpr uint32_t ENDED_STATUS_SHOWN_MS = 60000; // default: EXPIRED/ABORTED reported this long
 
 // Handshake (7.1, 7.4)
 constexpr uint32_t HELLO_MIN_INTERVAL_MS = 2000;

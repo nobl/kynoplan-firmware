@@ -1,5 +1,5 @@
 #pragma once
-// The client side of the KynoPlan GNSS protocol (kynoplan-protocol tag contract-v0.1) with the real crypto, for suites
+// The client side of the KynoPlan GNSS protocol (kynoplan-protocol tag contract-v1.0) with the real crypto, for suites
 // that drive the device through a transport of their own: frames, the 7.x handshake and the 8.x envelopes. The suite
 // supplies how a frame reaches the device and how the device's next frame is read back. Only with KYNOPLAN_GNSS_STREAM.
 #if defined(KYNOPLAN_GNSS_STREAM)
@@ -13,8 +13,8 @@
 namespace kptest
 {
 using namespace kynoplan;
-typedef kynoplan_gnss_v0_Frame Frame;
-typedef kynoplan_gnss_v0_SecureMessage SecureMessage;
+typedef kynoplan_gnss_v1_Frame Frame;
+typedef kynoplan_gnss_v1_SecureMessage SecureMessage;
 typedef std::vector<uint8_t> Bytes;
 
 struct KeyPair {
@@ -46,7 +46,7 @@ inline Frame decode(const Bytes &b)
 
 inline Frame frameOf(pb_size_t tag, uint32_t requestId)
 {
-    Frame f = kynoplan_gnss_v0_Frame_init_zero;
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
     f.protocol_version = PROTOCOL_VERSION;
     f.request_id = requestId;
     f.which_body = tag;
@@ -79,7 +79,7 @@ class Client
         eph.generate();
         for (int i = 0; i < 16; i++)
             nonce_[i] = (uint8_t)(0xB0 + i);
-        Frame f = frameOf(kynoplan_gnss_v0_Frame_client_hello_tag, ++rid);
+        Frame f = frameOf(kynoplan_gnss_v1_Frame_client_hello_tag, ++rid);
         auto &h = f.body.client_hello;
         h.key_id.size = 8;
         memcpy(h.key_id.bytes, key.keyId, 8);
@@ -87,7 +87,7 @@ class Client
         memcpy(h.client_ephemeral_key.bytes, eph.pub, 65);
         h.client_nonce.size = 16;
         memcpy(h.client_nonce.bytes, nonce_, 16);
-        h.client_version_max = 1;
+        h.client_version_max = PROTOCOL_VERSION;
         return request(f);
     }
 
@@ -97,15 +97,16 @@ class Client
         ch.end();
         lastCounter = 0;
         Frame dc = hello();
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body, "ClientHello not answered");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body, "ClientHello not answered");
         const auto &c = dc.body.device_challenge;
         sessionId = c.session_id;
         uint8_t h[HELLO_TRANSCRIPT_BYTES], cc[CHALLENGE_TRANSCRIPT_BYTES];
-        helloTranscript(key.keyId, eph.pub, nonce_, 1, h);
-        challengeTranscript(sessionId, c.device_ephemeral_key.bytes, c.device_nonce.bytes, 1, PROTOCOL_VERSION_MAX, 1, cc);
+        helloTranscript(key.keyId, eph.pub, nonce_, PROTOCOL_VERSION, h);
+        challengeTranscript(sessionId, c.device_ephemeral_key.bytes, c.device_nonce.bytes, PROTOCOL_VERSION, PROTOCOL_VERSION_MAX,
+                            1, cc);
         uint8_t msg[AUTH_CLIENT_MESSAGE_BYTES];
         authClientMessage(devicePub, key.pub, h, cc, c.device_signature.bytes, msg);
-        Frame a = frameOf(kynoplan_gnss_v0_Frame_client_auth_tag, ++rid);
+        Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, ++rid);
         a.body.client_auth.session_id = sessionId;
         a.body.client_auth.client_signature.size = 64;
         TEST_ASSERT_TRUE(crypto::ecdsaSign(key.priv, key.pub, msg, sizeof(msg), a.body.client_auth.client_signature.bytes));
@@ -116,13 +117,13 @@ class Client
         TEST_ASSERT_TRUE(deriveSessionKeys(z, nonce_, c.device_nonce.bytes, th, kC2d, kD2c));
         TEST_ASSERT_TRUE(ch.begin(sessionId, PROTOCOL_VERSION, kC2d, kD2c, SecureChannel::Role::CLIENT));
         SecureMessage m = open(recv_());
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_SecureMessage_session_established_tag, m.which_body,
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_SecureMessage_session_established_tag, m.which_body,
                                          "no SessionEstablished");
     }
 
     SecureMessage msgOf(pb_size_t tag)
     {
-        SecureMessage m = kynoplan_gnss_v0_SecureMessage_init_zero;
+        SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
         m.request_id = ++rid;
         m.which_body = tag;
         return m;
@@ -141,7 +142,7 @@ class Client
     SecureMessage open(const Bytes &b)
     {
         Frame f = decode(b);
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_secure_tag, f.which_body, "expected a secure frame");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_secure_tag, f.which_body, "expected a secure frame");
         TEST_ASSERT_EQUAL_UINT64(lastCounter + 1, f.body.secure.counter);
         lastCounter = f.body.secure.counter;
         SecureMessage m;
@@ -160,7 +161,7 @@ class Client
 
     SecureMessage startStream(uint32_t periodMs)
     {
-        SecureMessage m = msgOf(kynoplan_gnss_v0_SecureMessage_start_stream_tag);
+        SecureMessage m = msgOf(kynoplan_gnss_v1_SecureMessage_start_stream_tag);
         m.body.start_stream.requested_period_ms = periodMs;
         return secureRequest(m);
     }

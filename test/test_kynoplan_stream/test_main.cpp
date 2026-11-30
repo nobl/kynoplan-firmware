@@ -1,10 +1,11 @@
 // Unit tests for the KynoPlan GNSS stream: Stream (src/modules/optional/KynoPlanGnss/Stream.cpp) and its wiring into
 // ProtocolEngine (onEpoch(), poll(), the in-session stream requests, KeepAlive and teardown in ProtocolEngine.cpp), SPEC 9
-// with 3.6b of kynoplan-protocol tag contract-v0.1 (v0.1.2 editorial wording) and the X1 values of 4.3. The engine runs
-// against fakes of its platform interfaces with a real session: the client side of the handshake and every envelope is
-// built here with the real crypto, so every sample and status below is what a client decrypts. Epochs are GnssEpoch
-// records as NmeaEpochAssembler emits them; the NO_FIX case for estimated, manual and simulated fixes runs real NMEA
-// through the assembler. The byte-exact replay of trace_synthetic.json lives in test_kynoplan_conformance.
+// with 3.6b of kynoplan-protocol tag contract-v1.0 and the X1 values of 4.3. The engine runs against fakes of its
+// platform interfaces (clock, entropy, transport, availability, haptics) with a real v1 session (protocol_version
+// 0x00010000, 201-byte secure frames): the enrolled phone is seeded with EnrollmentStore::addSlot(), the client side of
+// the handshake and every envelope is built here with the real crypto, so every sample and status below is what a
+// client decrypts. Epochs are GnssEpoch records as NmeaEpochAssembler emits them; the NO_FIX case for estimated, manual
+// and simulated fixes runs real NMEA through the assembler. The byte-exact fixture replays live in test_kynoplan_v1_wire.
 //
 // Contract pinned here:
 //  - SPEC 9.1 control: StartStream from STOPPED answers StreamStatus{STARTING} with a new random non-zero stream_id
@@ -43,7 +44,7 @@
 //  - design 2.4: the median epoch interval over the last 15 epochs of the stream (0 with fewer than 2), receiver_state
 //    UNKNOWN before any epoch, FIX / ACQUIRING per the last epoch, SILENT after 3000 ms without one; poll() returns 20
 //    while a sample is pending, at most 250 while streaming and 10000 idle; epochs without a session send nothing;
-//  - the four stream rules of kynoplan-protocol #24 (v0.1.3 clarification), each stated and tested explicitly:
+//  - the four stream rules of kynoplan-protocol #24 (v0.1.3, kept in v1.0), each stated and tested explicitly:
 //    (1) a RECEIVER_SILENT heartbeat is never a fix: none of lat_e7, lon_e7, alt_msl_cm, geoid_sep_cm, speed_mm_s,
 //        course_cdeg, fix_utc_ms, sats_used, hdop_x100, gga_quality, even right after a full NEW_FIX; it repeats the
 //        last epoch_counter without advancing it and leaves epochs_total, invalid_epochs_total, the median interval,
@@ -104,10 +105,10 @@ using namespace kynoplan;
 
 namespace
 {
-typedef kynoplan_gnss_v0_Frame Frame;
-typedef kynoplan_gnss_v0_SecureMessage SecureMessage;
-typedef kynoplan_gnss_v0_StreamSample Sample;
-typedef kynoplan_gnss_v0_StreamStatus Status;
+typedef kynoplan_gnss_v1_Frame Frame;
+typedef kynoplan_gnss_v1_SecureMessage SecureMessage;
+typedef kynoplan_gnss_v1_StreamSample Sample;
+typedef kynoplan_gnss_v1_StreamStatus Status;
 typedef std::vector<uint8_t> Bytes;
 
 constexpr uint32_t T0 = 0xFFFFF000u;    // engine clock: 4096 ms before the 32-bit wrap
@@ -117,8 +118,8 @@ constexpr int64_t DAY_2026_11_27 = 20784;                                 // day
 constexpr int64_t NOON_MS = DAY_2026_11_27 * MS_PER_DAY + 12 * 3600000LL; // a second divisible by 2 and 5
 constexpr uint32_t STREAM_ID = 0x51A7E001;
 
-const Availability AVAILABLE = kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
-const Availability NO_GNSS = kynoplan_gnss_v0_Availability_AVAILABILITY_NO_GNSS;
+const Availability AVAILABLE = kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE;
+const Availability NO_GNSS = kynoplan_gnss_v1_Availability_AVAILABILITY_NO_GNSS;
 
 class MemStorage : public EnrollmentStorage
 {
@@ -207,7 +208,6 @@ struct FakeStatus : DeviceStatus {
 };
 
 struct FakeSignals : SignalOutput {
-    void setLed(bool) override {}
     void haptic(HapticCue) override {}
 };
 
@@ -278,7 +278,7 @@ void feed(const Bytes &b)
 
 Frame frameOf(pb_size_t tag, uint32_t rid)
 {
-    Frame f = kynoplan_gnss_v0_Frame_init_zero;
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
     f.protocol_version = PROTOCOL_VERSION;
     f.request_id = rid;
     f.which_body = tag;
@@ -310,7 +310,7 @@ void expectNothingSent()
 SecureMessage openNext()
 {
     Frame f = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_secure_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_secure_tag, f.which_body);
     TEST_ASSERT_EQUAL_UINT64(rig->client.lastCounter + 1, f.body.secure.counter);
     rig->client.lastCounter = f.body.secure.counter;
     SecureMessage m;
@@ -329,7 +329,7 @@ Frame clientHelloAndKeys()
     for (int i = 0; i < 16; i++)
         cl.nonce[i] = (uint8_t)(0xB0 + i);
     cl.eph.generate();
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_client_hello_tag, 21);
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_client_hello_tag, 21);
     auto &h = f.body.client_hello;
     h.key_id.size = 8;
     memcpy(h.key_id.bytes, cl.key.keyId, 8);
@@ -337,20 +337,20 @@ Frame clientHelloAndKeys()
     memcpy(h.client_ephemeral_key.bytes, cl.eph.pub, 65);
     h.client_nonce.size = 16;
     memcpy(h.client_nonce.bytes, cl.nonce, 16);
-    h.client_version_max = 1;
+    h.client_version_max = PROTOCOL_VERSION;
     feed(encode(f));
     Frame dc = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body);
     cl.sessionId = dc.body.device_challenge.session_id;
     memcpy(cl.devEph, dc.body.device_challenge.device_ephemeral_key.bytes, 65);
     memcpy(cl.devNonce, dc.body.device_challenge.device_nonce.bytes, 16);
     memcpy(cl.devSig, dc.body.device_challenge.device_signature.bytes, 64);
-    helloTranscript(cl.key.keyId, cl.eph.pub, cl.nonce, 1, cl.h);
-    challengeTranscript(cl.sessionId, cl.devEph, cl.devNonce, 1, PROTOCOL_VERSION_MAX, 1, cl.c);
+    helloTranscript(cl.key.keyId, cl.eph.pub, cl.nonce, PROTOCOL_VERSION, cl.h);
+    challengeTranscript(cl.sessionId, cl.devEph, cl.devNonce, PROTOCOL_VERSION, PROTOCOL_VERSION_MAX, 1, cl.c);
 
     uint8_t msg[AUTH_CLIENT_MESSAGE_BYTES];
     authClientMessage(rig->device.pub, cl.key.pub, cl.h, cl.c, cl.devSig, msg);
-    Frame a = frameOf(kynoplan_gnss_v0_Frame_client_auth_tag, 22);
+    Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, 22);
     a.body.client_auth.session_id = cl.sessionId;
     a.body.client_auth.client_signature.size = 64;
     TEST_ASSERT_TRUE(crypto::ecdsaSign(cl.key.priv, cl.key.pub, msg, sizeof(msg), a.body.client_auth.client_signature.bytes));
@@ -367,7 +367,7 @@ void finishHandshake(const Frame &a)
 {
     feed(encode(a));
     SecureMessage m = openNext();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_session_established_tag, m.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_established_tag, m.which_body);
     expectNothingSent();
     TEST_ASSERT_TRUE(rig->engine.sessionLive());
 }
@@ -398,7 +398,7 @@ void freshRig(bool connect = true)
 
 SecureMessage msgOf(pb_size_t tag)
 {
-    SecureMessage m = kynoplan_gnss_v0_SecureMessage_init_zero;
+    SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
     m.request_id = ++rig->rid;
     m.which_body = tag;
     return m;
@@ -429,34 +429,34 @@ SecureMessage request(const SecureMessage &m)
 
 SecureMessage startMsg(uint32_t period)
 {
-    SecureMessage m = msgOf(kynoplan_gnss_v0_SecureMessage_start_stream_tag);
+    SecureMessage m = msgOf(kynoplan_gnss_v1_SecureMessage_start_stream_tag);
     m.body.start_stream.requested_period_ms = period;
     return m;
 }
 
 SecureMessage rateMsg(uint32_t period)
 {
-    SecureMessage m = msgOf(kynoplan_gnss_v0_SecureMessage_set_stream_rate_tag);
+    SecureMessage m = msgOf(kynoplan_gnss_v1_SecureMessage_set_stream_rate_tag);
     m.body.set_stream_rate.requested_period_ms = period;
     return m;
 }
 
 Status expectStatus(const SecureMessage &r)
 {
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_stream_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, r.which_body);
     return r.body.stream_status;
 }
 
-void expectSecureError(const SecureMessage &r, kynoplan_gnss_v0_ErrorCode code)
+void expectSecureError(const SecureMessage &r, kynoplan_gnss_v1_ErrorCode code)
 {
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_error_tag, r.which_body);
     TEST_ASSERT_EQUAL(code, r.body.error.code);
     TEST_ASSERT_TRUE(errorFieldsValid(r.body.error));
 }
 
 Status getStatus()
 {
-    return expectStatus(request(msgOf(kynoplan_gnss_v0_SecureMessage_get_stream_status_tag)));
+    return expectStatus(request(msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag)));
 }
 
 // StartStream from STOPPED with the given stream_id scripted; returns the STARTING status.
@@ -464,12 +464,12 @@ Status startStream(uint32_t period = 1000, uint32_t streamId = STREAM_ID)
 {
     rig->entropy.ids.push_back(streamId);
     Status s = expectStatus(request(startMsg(period)));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STARTING, s.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STARTING, s.state);
     TEST_ASSERT_EQUAL_UINT32(streamId, s.stream_id);
     return s;
 }
 
-// The reference implementation's check_sample_fields (kynoplan-protocol tools/reference/kpgnss.py, tag contract-v0.1):
+// The reference implementation's check_sample_fields (kynoplan-protocol tools/reference/kpgnss.py, tag contract-v1.0):
 // NEW_FIX needs lat_e7 and lon_e7; NO_FIX allows only fix_utc_ms, sats_used, hdop_x100, gga_quality; RECEIVER_SILENT no
 // optional field; any other kind is refused.
 void checkSampleFields(const Sample &s)
@@ -478,13 +478,13 @@ void checkSampleFields(const Sample &s)
         s.has_lat_e7 || s.has_lon_e7 || s.has_alt_msl_cm || s.has_geoid_sep_cm || s.has_speed_mm_s || s.has_course_cdeg;
     const bool any = forbiddenForNoFix || s.has_fix_utc_ms || s.has_hdop_x100 || s.has_sats_used || s.has_gga_quality;
     switch (s.kind) {
-    case kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX:
+    case kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX:
         TEST_ASSERT_TRUE_MESSAGE(s.has_lat_e7 && s.has_lon_e7, "sample_rules: NEW_FIX must carry lat_e7 and lon_e7");
         break;
-    case kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX:
+    case kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX:
         TEST_ASSERT_FALSE_MESSAGE(forbiddenForNoFix, "sample_rules: NO_FIX carries a forbidden field");
         break;
-    case kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT:
+    case kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT:
         TEST_ASSERT_FALSE_MESSAGE(any, "sample_rules: RECEIVER_SILENT carries optional fields");
         break;
     default:
@@ -496,7 +496,7 @@ void checkSampleFields(const Sample &s)
 Sample takeSample()
 {
     SecureMessage m = openNext();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_sample_tag, m.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_sample_tag, m.which_body);
     TEST_ASSERT_EQUAL_UINT32(0, m.request_id);
     checkSampleFields(m.body.sample);
     TEST_ASSERT_TRUE_MESSAGE(m.body.sample.age_ms <= CLIENT_STALE_AGE_MS, "a stale sample was sent (9.3)");
@@ -571,13 +571,13 @@ std::vector<Sample> runSeconds(int64_t fixUtcMs, int seconds)
 
 void keepSessionAlive()
 {
-    send(msgOf(kynoplan_gnss_v0_SecureMessage_keep_alive_tag)); // refreshes the 30 s timer; no Ack while streaming
+    send(msgOf(kynoplan_gnss_v1_SecureMessage_keep_alive_tag)); // refreshes the 30 s timer; no Ack while streaming
     expectNothingSent();
 }
 
 Status stopStream(bool withSample = false, Sample *sample = nullptr)
 {
-    SecureMessage m = msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag);
+    SecureMessage m = msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag);
     send(m);
     if (withSample) {
         Sample s = takeSample();
@@ -588,15 +588,15 @@ Status stopStream(bool withSample = false, Sample *sample = nullptr)
     TEST_ASSERT_EQUAL_UINT32(m.request_id, r.request_id);
     expectNothingSent();
     Status st = expectStatus(r);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.state);
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
     return st;
 }
 
 Bytes statusBytes(const Status &s)
 {
-    SecureMessage m = kynoplan_gnss_v0_SecureMessage_init_zero;
-    m.which_body = kynoplan_gnss_v0_SecureMessage_stream_status_tag;
+    SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
+    m.which_body = kynoplan_gnss_v1_SecureMessage_stream_status_tag;
     m.body.stream_status = s;
     uint8_t buf[MAX_SECURE_MESSAGE_BYTES];
     size_t len = 0;
@@ -626,15 +626,15 @@ static void test_start_from_stopped_answers_starting_and_keeps_receiver_awake(vo
     TEST_ASSERT_EQUAL_INT(1, rig->entropy.idDraws);
     TEST_ASSERT_EQUAL_UINT32(1000, s.requested_period_ms);
     TEST_ASSERT_EQUAL_UINT32(1000, s.accepted_period_ms);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_RateEffect_RATE_EFFECT_DELIVERY_ONLY, s.rate_effect);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, s.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_RateEffect_RATE_EFFECT_DELIVERY_ONLY, s.rate_effect);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, s.receiver_state);
     TEST_ASSERT_EQUAL(AVAILABLE, s.availability);
     TEST_ASSERT_EQUAL_UINT32(0, s.last_seq);
     TEST_ASSERT_EQUAL_UINT32(0, s.epochs_total);
     TEST_ASSERT_EQUAL_UINT32(0, s.measured_epoch_interval_ms);
     TEST_ASSERT_TRUE(rig->engine.wantsReceiverAwake());
     Status g = getStatus();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STARTING, g.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STARTING, g.state);
 }
 
 // 9.1: no rounding - every period outside [1000, 2000, 5000] is RATE_UNSUPPORTED, draws nothing and starts nothing.
@@ -642,12 +642,12 @@ static void test_start_unsupported_period_refused_no_rounding(void)
 {
     const uint32_t bad[] = {0, 999, 1001, 1500, 1999, 2001, 3000, 4999, 5001, 10000, 0xFFFFFFFFu};
     for (uint32_t p : bad) {
-        expectSecureError(request(startMsg(p)), kynoplan_gnss_v0_ErrorCode_ERROR_RATE_UNSUPPORTED);
+        expectSecureError(request(startMsg(p)), kynoplan_gnss_v1_ErrorCode_ERROR_RATE_UNSUPPORTED);
         TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
     }
     TEST_ASSERT_EQUAL_INT(0, rig->entropy.idDraws);
     Status s = getStatus();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, s.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, s.state);
     TEST_ASSERT_EQUAL_UINT32(0, s.stream_id);
     for (uint32_t p : SUPPORTED_PERIODS_MS) {
         startStream(p, STREAM_ID + p);
@@ -658,10 +658,10 @@ static void test_start_unsupported_period_refused_no_rounding(void)
 // 4.2 / design 2.1: only AVAILABLE starts a stream; the session itself survives NO_GNSS and FIXED_POSITION.
 static void test_start_refused_unless_available(void)
 {
-    const Availability refused[] = {NO_GNSS, kynoplan_gnss_v0_Availability_AVAILABILITY_FIXED_POSITION};
+    const Availability refused[] = {NO_GNSS, kynoplan_gnss_v1_Availability_AVAILABILITY_FIXED_POSITION};
     for (Availability a : refused) {
         rig->status.value = a;
-        expectSecureError(request(startMsg(1000)), kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE);
+        expectSecureError(request(startMsg(1000)), kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
         TEST_ASSERT_EQUAL_STRING("availability", rejectStageName(rig->engine.lastRejectStage()));
         TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
         TEST_ASSERT_TRUE(rig->engine.sessionLive());
@@ -695,13 +695,13 @@ static void test_start_while_streaming_keeps_stream_id(void)
     Status s = expectStatus(request(startMsg(2000)));
     TEST_ASSERT_EQUAL_INT(draws, rig->entropy.idDraws);
     rig->entropy.ids.clear();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STREAMING, s.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STREAMING, s.state);
     TEST_ASSERT_EQUAL_UINT32(STREAM_ID, s.stream_id);
     TEST_ASSERT_EQUAL_UINT32(2000, s.requested_period_ms);
     TEST_ASSERT_EQUAL_UINT32(2000, s.accepted_period_ms);
     TEST_ASSERT_EQUAL_UINT32(3, s.last_seq);
     TEST_ASSERT_EQUAL_UINT32(3, s.epochs_total);
-    expectSecureError(request(startMsg(3000)), kynoplan_gnss_v0_ErrorCode_ERROR_RATE_UNSUPPORTED);
+    expectSecureError(request(startMsg(3000)), kynoplan_gnss_v1_ErrorCode_ERROR_RATE_UNSUPPORTED);
     std::vector<Sample> b = runSeconds(NOON_MS + 4000, 4); // seconds 4..7: 4 and 6 selected
     TEST_ASSERT_EQUAL_UINT32(2, b.size());
     TEST_ASSERT_EQUAL_UINT32(STREAM_ID, b[0].stream_id);
@@ -715,7 +715,7 @@ static void test_start_while_streaming_keeps_stream_id(void)
 // applies from the next epoch and refuses an unsupported period.
 static void test_set_rate_stopped_refused_running_applies_next_epoch(void)
 {
-    expectSecureError(request(rateMsg(1000)), kynoplan_gnss_v0_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
+    expectSecureError(request(rateMsg(1000)), kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
     TEST_ASSERT_EQUAL_STRING("stream_state", rejectStageName(rig->engine.lastRejectStage()));
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
     TEST_ASSERT_EQUAL_UINT32(0, getStatus().stream_id);
@@ -726,7 +726,7 @@ static void test_set_rate_stopped_refused_running_applies_next_epoch(void)
     Status s = expectStatus(request(rateMsg(5000)));
     TEST_ASSERT_EQUAL_UINT32(STREAM_ID, s.stream_id);
     TEST_ASSERT_EQUAL_UINT32(5000, s.accepted_period_ms);
-    expectSecureError(request(rateMsg(4000)), kynoplan_gnss_v0_ErrorCode_ERROR_RATE_UNSUPPORTED);
+    expectSecureError(request(rateMsg(4000)), kynoplan_gnss_v1_ErrorCode_ERROR_RATE_UNSUPPORTED);
     TEST_ASSERT_EQUAL_UINT32(5000, getStatus().requested_period_ms);
     std::vector<Sample> v = runSeconds(NOON_MS + 3000, 8); // seconds 3..10: 5 and 10
     TEST_ASSERT_EQUAL_UINT32(2, v.size());
@@ -877,8 +877,8 @@ static void test_new_fix_fields_follow_receiver_presence(void)
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 1000));
     Sample s = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, s.kind);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, s.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, s.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, s.receiver_state);
     TEST_ASSERT_TRUE(s.has_fix_utc_ms && s.has_lat_e7 && s.has_lon_e7 && s.has_alt_msl_cm && s.has_geoid_sep_cm &&
                      s.has_speed_mm_s && s.has_course_cdeg && s.has_hdop_x100 && s.has_sats_used && s.has_gga_quality);
     TEST_ASSERT_EQUAL_INT64(NOON_MS + 1000, s.fix_utc_ms);
@@ -900,7 +900,7 @@ static void test_new_fix_fields_follow_receiver_presence(void)
     e.latE7 = 0; // a fix exactly on the equator is still sent (explicit presence)
     feedEpoch(e);
     s = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, s.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, s.kind);
     TEST_ASSERT_TRUE(s.has_lat_e7 && s.has_lon_e7 && s.has_gga_quality);
     TEST_ASSERT_EQUAL_INT32(0, s.lat_e7);
     TEST_ASSERT_FALSE(s.has_fix_utc_ms || s.has_alt_msl_cm || s.has_geoid_sep_cm || s.has_speed_mm_s || s.has_course_cdeg ||
@@ -915,8 +915,8 @@ static void test_no_fix_fields_never_position_altitude_speed_course(void)
     advance(1000);
     feedEpoch(noFixEpoch(NOON_MS + 1000));
     Sample s = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX, s.kind);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_ACQUIRING, s.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX, s.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_ACQUIRING, s.receiver_state);
     TEST_ASSERT_FALSE(s.has_lat_e7 || s.has_lon_e7 || s.has_alt_msl_cm || s.has_geoid_sep_cm || s.has_speed_mm_s ||
                       s.has_course_cdeg);
     TEST_ASSERT_TRUE(s.has_fix_utc_ms && s.has_sats_used && s.has_hdop_x100 && s.has_gga_quality);
@@ -930,12 +930,12 @@ static void test_no_fix_fields_never_position_altitude_speed_course(void)
     e.hasDate = e.hasGga = e.hasGgaQuality = e.hasSats = e.hasHdop = false;
     feedEpoch(e);
     s = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX, s.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX, s.kind);
     TEST_ASSERT_FALSE(s.has_fix_utc_ms || s.has_sats_used || s.has_hdop_x100 || s.has_gga_quality);
     Status st = getStatus();
     TEST_ASSERT_EQUAL_UINT32(2, st.epochs_total);
     TEST_ASSERT_EQUAL_UINT32(2, st.invalid_epochs_total);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_ACQUIRING, st.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_ACQUIRING, st.receiver_state);
 }
 
 std::string nmea(const std::string &body)
@@ -955,12 +955,12 @@ static void test_estimated_manual_simulated_fixes_are_no_fix(void)
     struct Case {
         int quality;
         char mode;
-        kynoplan_gnss_v0_SampleKind kind;
+        kynoplan_gnss_v1_SampleKind kind;
     };
     const Case cases[] = {
-        {6, 'E', kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX}, {1, 'A', kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX},
-        {7, 'M', kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX}, {8, 'S', kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX},
-        {1, 'E', kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX}, {6, 'A', kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX}};
+        {6, 'E', kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX}, {1, 'A', kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX},
+        {7, 'M', kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX}, {8, 'S', kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX},
+        {1, 'E', kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX}, {6, 'A', kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX}};
     NmeaEpochAssembler a;
     startStream(1000);
     int second = 10;
@@ -982,7 +982,7 @@ static void test_estimated_manual_simulated_fixes_are_no_fix(void)
         TEST_ASSERT_EQUAL(c.kind, out.kind);
         TEST_ASSERT_TRUE(out.has_fix_utc_ms);
         TEST_ASSERT_EQUAL_UINT32((uint32_t)c.quality, out.gga_quality);
-        TEST_ASSERT_EQUAL(c.kind == kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, out.has_lat_e7);
+        TEST_ASSERT_EQUAL(c.kind == kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, out.has_lat_e7);
     }
 }
 
@@ -997,23 +997,23 @@ static void test_silence_heartbeat_after_3000_then_every_3001(void)
     advance(RECEIVER_SILENT_MS);
     rig->engine.poll();
     expectNothingSent();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STARTING, getStatus().state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STARTING, getStatus().state);
     advance(1);
     Sample s = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_SILENT, s.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_SILENT, s.receiver_state);
     TEST_ASSERT_EQUAL_UINT32(started + 3001, s.device_ms);
     TEST_ASSERT_EQUAL_UINT32(0, s.age_ms);
     TEST_ASSERT_EQUAL_UINT32(1, s.seq);
     TEST_ASSERT_EQUAL_UINT32(0, s.epoch_counter);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STREAMING, getStatus().state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STREAMING, getStatus().state);
     for (uint32_t i = 2; i <= 4; i++) {
         advance(RECEIVER_SILENT_MS);
         rig->engine.poll();
         expectNothingSent();
         advance(1);
         s = pollSample();
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
         TEST_ASSERT_EQUAL_UINT32(i, s.seq);
     }
     Status st = getStatus();
@@ -1032,23 +1032,23 @@ static void test_silence_measured_from_last_epoch_and_off_without_gnss(void)
     advance(RECEIVER_SILENT_MS);
     rig->engine.poll();
     expectNothingSent();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state);
     advance(1);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_SILENT, getStatus().receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_SILENT, getStatus().receiver_state);
     Sample s = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_SILENT, s.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_SILENT, s.receiver_state);
     TEST_ASSERT_EQUAL_UINT32(1, s.epoch_counter);
 
     rig->status.value = NO_GNSS;
     advance(RECEIVER_SILENT_MS + 1);
     s = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_OFF, s.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_OFF, s.receiver_state);
     Status st = getStatus();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STREAMING, st.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STREAMING, st.state);
     TEST_ASSERT_EQUAL(NO_GNSS, st.availability);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_OFF, st.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_OFF, st.receiver_state);
     TEST_ASSERT_TRUE(rig->engine.wantsReceiverAwake());
 }
 
@@ -1062,11 +1062,11 @@ static void test_heartbeat_after_fix_is_no_fix_and_keeps_epoch_bookkeeping(void)
     startStream(1000);
     advance(1000);
     feedEpoch(noFixEpoch(NOON_MS + 1000));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX, pollSample().kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX, pollSample().kind);
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 2000));
     Sample fix = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, fix.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, fix.kind);
     TEST_ASSERT_TRUE(fix.has_lat_e7 && fix.has_fix_utc_ms && fix.has_sats_used); // the last fix had everything
     const Status before = getStatus();
     TEST_ASSERT_EQUAL_UINT32(2, before.epochs_total);
@@ -1076,7 +1076,7 @@ static void test_heartbeat_after_fix_is_no_fix_and_keeps_epoch_bookkeeping(void)
     for (uint32_t i = 1; i <= 2; i++) {
         advance(RECEIVER_SILENT_MS + 1);
         Sample s = pollSample();
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, s.kind);
         TEST_ASSERT_FALSE(s.has_lat_e7);
         TEST_ASSERT_FALSE(s.has_lon_e7);
         TEST_ASSERT_FALSE(s.has_alt_msl_cm);
@@ -1098,7 +1098,7 @@ static void test_heartbeat_after_fix_is_no_fix_and_keeps_epoch_bookkeeping(void)
         TEST_ASSERT_EQUAL_UINT32(before.invalid_epochs_total, st.invalid_epochs_total);
         TEST_ASSERT_EQUAL_UINT32(before.measured_epoch_interval_ms, st.measured_epoch_interval_ms);
         TEST_ASSERT_EQUAL_UINT32(before.dropped_total, st.dropped_total);
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_SILENT, st.receiver_state);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_SILENT, st.receiver_state);
         TEST_ASSERT_EQUAL_UINT32(2 + i, st.last_seq);
         TEST_ASSERT_EQUAL_UINT32(2 + i, st.produced_total);
     }
@@ -1106,13 +1106,13 @@ static void test_heartbeat_after_fix_is_no_fix_and_keeps_epoch_bookkeeping(void)
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 3000));
     Sample next = pollSample();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, next.kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, next.kind);
     TEST_ASSERT_EQUAL_UINT32(3, next.epoch_counter);
     TEST_ASSERT_EQUAL_UINT32(5, next.seq);
     Status st = getStatus();
     TEST_ASSERT_EQUAL_UINT32(3, st.epochs_total);
     TEST_ASSERT_EQUAL_UINT32(1000, st.measured_epoch_interval_ms);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, st.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, st.receiver_state);
 }
 
 // #24 rule 2: heartbeats are event-driven - none while epochs arrive, also when decimation suppresses the samples:
@@ -1124,7 +1124,7 @@ static void test_no_heartbeat_while_epochs_arrive_even_when_decimated(void)
     std::vector<Sample> v = runSeconds(NOON_MS + 1000, 20);
     TEST_ASSERT_EQUAL_UINT32(4, v.size());
     for (uint32_t i = 0; i < 4; i++) {
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, v[i].kind);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, v[i].kind);
         TEST_ASSERT_EQUAL_UINT32(i + 1, v[i].seq);
         TEST_ASSERT_EQUAL_UINT32(5 * (i + 1), v[i].epoch_counter);
     }
@@ -1153,7 +1153,7 @@ static void test_heartbeat_at_most_one_per_3s_of_silence_under_dense_polling(voi
     }
     TEST_ASSERT_EQUAL_UINT32(3, beats.size());
     for (uint32_t i = 0; i < 3; i++) {
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, beats[i].kind);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, beats[i].kind);
         TEST_ASSERT_EQUAL_UINT32(epochAt + 3001 * (i + 1), beats[i].device_ms);
         TEST_ASSERT_EQUAL_UINT32(2 + i, beats[i].seq);
     }
@@ -1161,7 +1161,7 @@ static void test_heartbeat_at_most_one_per_3s_of_silence_under_dense_polling(voi
     keepSessionAlive();
     advance(1500); // 2497 ms after the last heartbeat
     feedEpoch(fixEpoch(NOON_MS + 2000));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NEW_FIX, pollSample().kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, pollSample().kind);
     const uint32_t epoch2At = mono();
     beats.clear();
     for (int ms = 0; ms < 3001; ms++) {
@@ -1279,8 +1279,8 @@ static void test_stop_hands_off_pending_before_stopped(void)
     TEST_ASSERT_EQUAL_UINT32(0, st.dropped_total);
     TEST_ASSERT_EQUAL_UINT32(3, st.epochs_total);
     TEST_ASSERT_EQUAL_UINT32(1000, st.measured_epoch_interval_ms);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, st.receiver_state);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_RateEffect_RATE_EFFECT_DELIVERY_ONLY, st.rate_effect);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, st.receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_RateEffect_RATE_EFFECT_DELIVERY_ONLY, st.rate_effect);
     TEST_ASSERT_EQUAL(AVAILABLE, st.availability);
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 4000));
@@ -1309,7 +1309,7 @@ static void test_frozen_status_identical_in_every_field(void)
     runSeconds(NOON_MS + 1000, 3);
     advance(1000);
     feedEpoch(noFixEpoch(NOON_MS + 4000));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SampleKind_SAMPLE_KIND_NO_FIX, pollSample().kind);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX, pollSample().kind);
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 5000));
     pollSample();
@@ -1328,10 +1328,10 @@ static void test_frozen_status_identical_in_every_field(void)
     TEST_ASSERT_TRUE(statusBytes(retry) == frozen);
     TEST_ASSERT_TRUE(statusBytes(getStatus()) == frozen);
     TEST_ASSERT_EQUAL(AVAILABLE, retry.availability);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, retry.receiver_state);
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag,
-                             request(msgOf(kynoplan_gnss_v0_SecureMessage_keep_alive_tag)).which_body);
-    expectSecureError(request(rateMsg(1000)), kynoplan_gnss_v0_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, retry.receiver_state);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag,
+                             request(msgOf(kynoplan_gnss_v1_SecureMessage_keep_alive_tag)).which_body);
+    expectSecureError(request(rateMsg(1000)), kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
     TEST_ASSERT_TRUE(statusBytes(getStatus()) == frozen);
 
     rig->status.value = AVAILABLE;
@@ -1349,7 +1349,7 @@ static void test_no_stream_status_stopped_id_0(void)
     Status b = stopStream();
     TEST_ASSERT_EQUAL_UINT32(0, a.stream_id);
     TEST_ASSERT_EQUAL_UINT32(0, a.last_seq);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, a.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, a.state);
     TEST_ASSERT_TRUE(statusBytes(a) == statusBytes(b));
 }
 
@@ -1369,8 +1369,8 @@ static void test_keepalive_no_ack_while_streaming(void)
     }
     TEST_ASSERT_TRUE(rig->engine.sessionLive()); // 36 s with only KeepAlives: they refreshed the timer
     stopStream();
-    SecureMessage r = request(msgOf(kynoplan_gnss_v0_SecureMessage_keep_alive_tag));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag, r.which_body);
+    SecureMessage r = request(msgOf(kynoplan_gnss_v1_SecureMessage_keep_alive_tag));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag, r.which_body);
 }
 
 // 5/10.2: a session end interrupts the stream without STOPPED, releases the receiver and takes the frozen status
@@ -1386,7 +1386,7 @@ static void test_session_end_interrupts_stream_without_stopped(void)
     expectNothingSent();
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
     TEST_ASSERT_FALSE(rig->engine.stream().hasPending());
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, rig->engine.stream().state());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, rig->engine.stream().state());
     rig->transport.queueFree = true;
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 2000));
@@ -1395,12 +1395,12 @@ static void test_session_end_interrupts_stream_without_stopped(void)
 
     connectClient(); // the reconnect: a new session on the same engine
     Status none = getStatus();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, none.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, none.state);
     TEST_ASSERT_EQUAL_UINT32(0, none.stream_id);
     TEST_ASSERT_EQUAL_UINT32(0, none.last_seq);
     rig->entropy.ids.push_back(STREAM_ID); // the interrupted stream's id is redrawn
     startStream(1000, STREAM_ID + 1);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state); // epoch kept
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state); // epoch kept
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 3000));
     Sample s = pollSample();
@@ -1420,7 +1420,7 @@ void expectDroppedWithoutSession()
     TEST_ASSERT_EQUAL_STRING(rejectStageName(RejectStage::SESSION_CHECK), rejectStageName(rig->engine.lastRejectStage()));
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, rig->engine.stream().state());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, rig->engine.stream().state());
 }
 
 // #24 rule 4: a StartStream sealed under the keys of a session that has ended - by EndSession, a link event (closed or
@@ -1437,8 +1437,8 @@ static void test_start_under_ended_session_keys_dropped_silently(void)
         TEST_ASSERT_EQUAL_UINT32(1, runSeconds(NOON_MS + 1000, 1).size());
         switch (end) {
         case END_SESSION:
-            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag,
-                                     request(msgOf(kynoplan_gnss_v0_SecureMessage_end_session_tag)).which_body);
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag,
+                                     request(msgOf(kynoplan_gnss_v1_SecureMessage_end_session_tag)).which_body);
             break;
         case LINK_CLOSED:
             rig->engine.onLinkEvent(true);
@@ -1473,8 +1473,8 @@ static void test_start_under_old_session_keys_ignored_in_new_session(void)
 {
     startStream(1000);
     runSeconds(NOON_MS + 1000, 2);
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag,
-                             request(msgOf(kynoplan_gnss_v0_SecureMessage_end_session_tag)).which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag,
+                             request(msgOf(kynoplan_gnss_v1_SecureMessage_end_session_tag)).which_body);
     const Bytes stale = seal(startMsg(2000));
     connectClient();
     startStream(1000, STREAM_ID + 1);
@@ -1488,7 +1488,7 @@ static void test_start_under_old_session_keys_ignored_in_new_session(void)
     TEST_ASSERT_EQUAL_INT(draws, rig->entropy.idDraws);
     rig->entropy.ids.clear();
     Status st = getStatus();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STREAMING, st.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STREAMING, st.state);
     TEST_ASSERT_EQUAL_UINT32(STREAM_ID + 1, st.stream_id);
     TEST_ASSERT_EQUAL_UINT32(1000, st.requested_period_ms);
     TEST_ASSERT_EQUAL_UINT32(2, st.last_seq);
@@ -1518,7 +1518,7 @@ static void test_start_before_session_established_dropped_silently(void)
     expectDroppedWithoutSession();
     finishHandshake(auth);
     Status st = getStatus();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.state);
     TEST_ASSERT_EQUAL_UINT32(0, st.stream_id);
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
 }
@@ -1588,18 +1588,18 @@ static void test_median_even_count_odd_sum_rounds_down(void)
 // 3000 ms without one, OFF when the GNSS is unavailable.
 static void test_receiver_state_unknown_fix_acquiring_silent_off(void)
 {
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_UNKNOWN, startStream(1000).receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_UNKNOWN, startStream(1000).receiver_state);
     advance(100);
     feedEpoch(noFixEpoch(NOON_MS + 1000));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_ACQUIRING, getStatus().receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_ACQUIRING, getStatus().receiver_state);
     feedEpoch(fixEpoch(NOON_MS + 2000));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state);
     advance(RECEIVER_SILENT_MS);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_FIX, getStatus().receiver_state);
     advance(1);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_SILENT, getStatus().receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_SILENT, getStatus().receiver_state);
     rig->status.value = NO_GNSS;
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ReceiverState_RECEIVER_STATE_OFF, getStatus().receiver_state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_OFF, getStatus().receiver_state);
 }
 
 // design 2.4: poll() asks for 20 ms while a sample waits for the queue, at most 250 ms while streaming, and the
@@ -1695,14 +1695,14 @@ static void test_send_failure_or_link_down_keeps_sample_pending_stop_counts_fail
     feedEpoch(fixEpoch(NOON_MS + 3000));
     rig->engine.poll();
     rig->transport.failSends = 1;
-    SecureMessage stop = msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag);
+    SecureMessage stop = msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag);
     send(stop);
     rig->client.lastCounter++; // the failed hand-off
     SecureMessage r = openNext();
     TEST_ASSERT_EQUAL_UINT32(stop.request_id, r.request_id);
     expectNothingSent();
     Status st = expectStatus(r);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.state);
     TEST_ASSERT_EQUAL_UINT32(3, st.last_seq);
     TEST_ASSERT_EQUAL_UINT32(1, st.dropped_total);
     TEST_ASSERT_FALSE(rig->engine.stream().hasPending());
@@ -1764,11 +1764,11 @@ static void test_plaintext_authorization_status_stays_established_while_streamin
     startStream(1000);
     runSeconds(NOON_MS + 1000, 2);
     TEST_ASSERT_TRUE(rig->engine.wantsReceiverAwake());
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_authorization_status_tag, 77)));
+    feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 77)));
     Frame f = take();
     expectNothingSent();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, f.which_body);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_ESTABLISHED, f.body.authorization_status.session_state);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_authorization_status_tag, f.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_ESTABLISHED, f.body.authorization_status.session_state);
 }
 
 // The mangled name probed by the unflagged case resolves in this build.

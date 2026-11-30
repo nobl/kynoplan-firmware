@@ -86,7 +86,6 @@ KynoPlanGnssModule::~KynoPlanGnssModule()
     }
     if (kynoplanGnssModule == this)
         kynoplanGnssModule = nullptr;
-    adapters.setLed(false);
     kynoplan::crypto::secureWipe(&rxFrame, sizeof(rxFrame));
 }
 
@@ -233,15 +232,10 @@ int32_t KynoPlanGnssModule::runOnce()
     return RUN_SAME;
 }
 
-// One line per change of the enrollment, handshake, session and stream state; never keys, codes or coordinates.
+// One line per change of the handshake, session and stream state; never keys or coordinates.
 void KynoPlanGnssModule::logTransitions()
 {
 #if KYNOPLAN_GNSS_DIAG
-    const uint8_t enrollment = (uint8_t)engine.enrollment().state();
-    if (enrollment != loggedEnrollment) {
-        LOG_DEBUG("KynoPlan GNSS: enrollment state %u -> %u", (unsigned)loggedEnrollment, (unsigned)enrollment);
-        loggedEnrollment = enrollment;
-    }
     if (engine.handshakePending() != loggedHandshake) {
         loggedHandshake = engine.handshakePending();
         LOG_DEBUG("KynoPlan GNSS: handshake %s", loggedHandshake ? "pending" : "over");
@@ -287,23 +281,12 @@ void KynoPlanGnssModule::logDrops()
 bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
 {
 #if KYNOPLAN_GNSS_DIAG
-    switch (logGesture.sample(pressed, nowMs)) {
-    case kynoplan::Gesture::Event::HOLD:
+    if (logGesture.sample(pressed, nowMs) == kynoplan::Gesture::Event::TICK)
         LOG_DEBUG("KynoPlan GNSS: gesture HOLD");
-        break;
-    case kynoplan::Gesture::Event::HOLD_TWICE:
-        LOG_DEBUG("KynoPlan GNSS: gesture HOLD_TWICE");
-        break;
-    case kynoplan::Gesture::Event::ESCAPE:
-        LOG_DEBUG("KynoPlan GNSS: gesture escape hold");
-        break;
-    default:
-        break;
-    }
 #endif
     const bool owned = engine.onButton(pressed, nowMs);
     if (owned || pressed != lastPressed)
-        wake(); // an arming, a signal or the CONFIRMED push: poll() schedules the LED from here
+        wake(); // poll() schedules any haptic signal from here
     lastPressed = pressed;
     syncAwake();
     return owned;
@@ -426,30 +409,21 @@ uint32_t KynoPlanGnssModule::Adapters::nodeNum()
 kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 {
     if (!module.markersOk)
-        return kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED;
+        return kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED;
 #if USERPREFS_EVENT_MODE
-    return kynoplan_gnss_v0_Availability_AVAILABILITY_REBROADCAST_MODE;
+    return kynoplan_gnss_v1_Availability_AVAILABILITY_REBROADCAST_MODE;
 #else
     if (config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY)
-        return kynoplan_gnss_v0_Availability_AVAILABILITY_REBROADCAST_MODE;
+        return kynoplan_gnss_v1_Availability_AVAILABILITY_REBROADCAST_MODE;
 #if MESHTASTIC_EXCLUDE_GPS
-    return kynoplan_gnss_v0_Availability_AVAILABILITY_NO_GNSS;
+    return kynoplan_gnss_v1_Availability_AVAILABILITY_NO_GNSS;
 #else
     if (!gps || config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED)
-        return kynoplan_gnss_v0_Availability_AVAILABILITY_NO_GNSS;
+        return kynoplan_gnss_v1_Availability_AVAILABILITY_NO_GNSS;
     if (config.position.fixed_position)
-        return kynoplan_gnss_v0_Availability_AVAILABILITY_FIXED_POSITION;
-    return kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
+        return kynoplan_gnss_v1_Availability_AVAILABILITY_FIXED_POSITION;
+    return kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE;
 #endif
-#endif
-}
-
-void KynoPlanGnssModule::Adapters::setLed(bool on)
-{
-#ifdef PIN_LED3
-    digitalWrite(PIN_LED3, on ? LED_STATE_ON : LED_STATE_OFF); // LED3 is otherwise unused on the X1
-#else
-    (void)on;
 #endif
 }
 

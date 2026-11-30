@@ -24,8 +24,8 @@ bool deriveSessionKeys(const uint8_t z[crypto::ECDH_SECRET_LEN], const uint8_t c
                        const uint8_t deviceNonce[NONCE_BYTES], const uint8_t th[crypto::SHA256_LEN],
                        uint8_t kC2d[crypto::AES128_KEY_LEN], uint8_t kD2c[crypto::AES128_KEY_LEN])
 {
-    static constexpr char C2D[] = "KPGNSS-v0/key c2d"; // sizeof includes the 0x00 separator
-    static constexpr char D2C[] = "KPGNSS-v0/key d2c";
+    static constexpr char C2D[] = KYNOPLAN_LABEL("key c2d"); // sizeof includes the 0x00 separator
+    static constexpr char D2C[] = KYNOPLAN_LABEL("key d2c");
     static_assert(sizeof(C2D) == sizeof(D2C), "info labels");
     uint8_t salt[2 * NONCE_BYTES];
     uint8_t prk[crypto::SHA256_LEN];

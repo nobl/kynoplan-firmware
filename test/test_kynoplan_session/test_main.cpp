@@ -1,24 +1,30 @@
 // Unit tests for the KynoPlan GNSS protocol dispatcher: ProtocolEngine and fillCapabilities() in
 // src/modules/optional/KynoPlanGnss/ProtocolEngine.cpp, with the key schedule and dummy key of Handshake.cpp (SPEC 3.6-3.8,
-// 4, 5, 7, 8.4-8.7, 12 of kynoplan-protocol tag contract-v0.1, with the v0.1.2 editorial clarifications). The engine runs
-// against fakes of its platform interfaces (clock, entropy, phone transport, availability, signals) and a real
-// EnrollmentStore on in-memory storage; the client side of every handshake and envelope is built here with the real
-// crypto, so a passing handshake proves both sides agree on H, C, both signatures, TH and the keys. The byte-exact
-// replay of the contract fixtures through the engine lives in test_kynoplan_conformance.
+// 4, 5, 6.4.2, 7, 8.4-8.7, 12 of kynoplan-protocol tag contract-v1.0). The engine runs against fakes of its platform
+// interfaces (clock, entropy, phone transport, availability, haptics) and a real EnrollmentStore on in-memory storage;
+// enrolled phones are seeded with EnrollmentStore::addSlot(), never through an enrollment flow. The client side of every
+// v1 handshake and envelope (protocol_version 0x00010000, 201-byte secure frames) is built here with the real crypto, so
+// a passing handshake proves both sides agree on H, C, both signatures, TH and the keys. The byte-exact fixture replays
+// live in test_kynoplan_v1_wire and test_kynoplan_v1_enroll.
 //
 // Contract pinned here:
-//  - SPEC 4 / design 2.1 pre-session: GetCapabilities and GetAuthorizationStatus are answered for any protocol_version
-//    and change nothing; every other request needs protocol_version in [1, 1], else Error{VERSION_UNSUPPORTED, 1, 1}
-//    (checked before the body is looked at); an undecodable frame gets Error{MALFORMED} with request_id 0, a decoded
-//    frame with a bad field length gets it with its own request_id; an unknown body or a device->client body gets
-//    UNSUPPORTED_MESSAGE, a received Error gets nothing; a secure frame without a session is dropped silently; nothing
-//    is ever sent unprompted outside a session (no expiry or timeout message). Unhealthy (begin() failed or never ran)
-//    or REBROADCAST_MODE refuse Hello, Auth and enrollment with ERROR_UNAVAILABLE; NO_GNSS still allows a session;
-//  - SPEC 8.4 / negative.json ciphertext_177: a secure frame too large for the Frame decode is, with a session live,
+//  - SPEC 4 / 6.4.2 pre-session order: size and decode, then the version, then the body, then the 3.6 field lengths,
+//    then the body's rules. GetCapabilities is answered for any protocol_version and changes nothing; every other
+//    request (GetAuthorizationStatus included) needs protocol_version 0x00010000, else Error{VERSION_UNSUPPORTED} with
+//    the range [0x00010000, 0x00010000], request_id echoed, before the body or a field length is looked at (v0's
+//    version 1 too); an undecodable frame gets Error{MALFORMED} with request_id 0, a decoded frame with a bad field
+//    length gets it with its own request_id; no body, a reserved v0 enrollment number (14-17, 22) or a device->client
+//    body gets UNSUPPORTED_MESSAGE at stage body, a received Error gets nothing; a secure frame without a session is
+//    dropped silently; nothing is ever sent unprompted outside a session (no expiry or timeout message). Unhealthy
+//    (begin() failed or never ran) or REBROADCAST_MODE refuse Hello, Auth, EnrollBegin and EnrollProof with
+//    ERROR_UNAVAILABLE; NO_GNSS still allows a session;
+//  - SPEC 6.4.2 EnrollBegin / EnrollProof without an enrollment transaction (none exists in this stage): a missing
+//    field is MALFORMED at presence, mode UNSPECIFIED at mode, an off-curve key at validate_point, a wrong length at
+//    field_length, a field over its nanopb buffer at decode (request_id 0); a well-formed one is ERROR_UNAVAILABLE at
+//    availability. None of them stores, counts a failure, or touches a live session or a pending handshake;
+//  - SPEC 8.4 / negative ciphertext_177: a secure frame too large for the Frame decode is, with a session live,
 //    dropped silently and counted towards the 3-failure limit (the third ends the session); without one it is an
-//    undecodable frame (MALFORMED, request_id 0). SPEC 3.6 / 6.2: a RevealEnrollment or CompleteEnrollment refused at
-//    decode (a field over its nanopb buffer), for its protocol_version or for availability is a failed step - the
-//    attempt ends as ABORTED and the failure is counted; with no attempt pending nothing is counted;
+//    undecodable frame (MALFORMED, request_id 0);
 //  - poll() asks for 10 s when nothing is due (the EnrollmentStore tick step, no 1 Hz idle wake), otherwise the nearest
 //    handshake or session deadline;
 //  - SPEC 7.1 / 7.4 handshake throttles, per BLE connection: the rate limits are checked before the point validation, so
@@ -56,7 +62,10 @@
 //    10 min, until a read works (healthy, same identity); a CORRUPT load is never retried.
 //
 // Regressions guarded: discovery refused for an unknown version (a newer client could never learn the range);
-// VERSION_UNSUPPORTED without its range; the request_id of a garbled frame echoed; an Error answered (ping-pong); a
+// VERSION_UNSUPPORTED without its range; GetAuthorizationStatus re-exempted from the version check; the field-length
+// check moved before the version (a v0 client then gets MALFORMED instead of the range); a reserved v0 enrollment body
+// treated as known; an enrollment request that stores, counts a failure or disturbs a session or handshake before a
+// transaction exists; the request_id of a garbled frame echoed; an Error answered (ping-pong); a
 // missing-field or rate-limited Hello moving the throttle, a malformed Hello killing the pending handshake, an
 // invalid-point Hello leaving the spacing unstarted (an unlimited stream of CC310 point checks) or counted as a
 // failure (three bad points would lock the connection); the 2 s window off by one or
@@ -66,8 +75,7 @@
 // one or not wrap-safe; a session that survives its 3rd failure or counter exhaustion with its keys; a retransmitted
 // Revoke/Rotate executed twice; the retransmit cache, the failure count or old keys surviving into the next session; a
 // session or stream that keeps serving after a factory reset, or a reset wiping RAM on the BLE task (a data race); an
-// oversize secure frame answered with a plaintext MALFORMED inside a session (an oracle) or not counted; an oversize,
-// version-refused or availability-refused Reveal/Complete leaving the attempt open for another try; the Hello spacing
+// oversize secure frame answered with a plaintext MALFORMED inside a session (an oracle) or not counted; the Hello spacing
 // stored as a deadline (refusing Hellos for ~24.8 days after a long idle); point validation run before the throttles;
 // the 1 Hz idle wake; a transient read error disabling the module until reboot, or its retry unbounded or extended to
 // a corrupt file.
@@ -81,7 +89,7 @@
 
 // Mangled names of kynoplan::fillCapabilities() (ProtocolEngine.cpp) and kynoplan::deriveSessionKeys() (Handshake.cpp).
 extern "C" void kpProbeFillCapabilities() __asm__(
-    "_ZN8kynoplan16fillCapabilitiesE30_kynoplan_gnss_v0_AvailabilityR30_kynoplan_gnss_v0_Capabilities") __attribute__((weak));
+    "_ZN8kynoplan16fillCapabilitiesE30_kynoplan_gnss_v1_AvailabilityR30_kynoplan_gnss_v1_Capabilities") __attribute__((weak));
 extern "C" void kpProbeDeriveSessionKeys() __asm__("_ZN8kynoplan17deriveSessionKeysEPKhS1_S1_S1_PhS2_") __attribute__((weak));
 
 #if defined(KYNOPLAN_GNSS_STREAM)
@@ -98,8 +106,8 @@ using namespace kynoplan;
 
 namespace
 {
-typedef kynoplan_gnss_v0_Frame Frame;
-typedef kynoplan_gnss_v0_SecureMessage SecureMessage;
+typedef kynoplan_gnss_v1_Frame Frame;
+typedef kynoplan_gnss_v1_SecureMessage SecureMessage;
 typedef std::vector<uint8_t> Bytes;
 
 constexpr uint32_t T0 = 0xFFFFF000u; // every timer test crosses the 32-bit wrap
@@ -201,12 +209,11 @@ struct FakeTransport : PhoneTransport {
 };
 
 struct FakeStatus : DeviceStatus {
-    Availability value = kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
+    Availability value = kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE;
     Availability availability() override { return value; }
 };
 
 struct FakeSignals : SignalOutput {
-    void setLed(bool) override {}
     void haptic(HapticCue) override {}
 };
 
@@ -272,7 +279,7 @@ Bytes encode(const Frame &f)
 
 Frame frameOf(pb_size_t tag, uint32_t rid, uint32_t version = PROTOCOL_VERSION)
 {
-    Frame f = kynoplan_gnss_v0_Frame_init_zero;
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
     f.protocol_version = version;
     f.request_id = rid;
     f.which_body = tag;
@@ -300,10 +307,10 @@ void expectNothingSent()
     TEST_ASSERT_EQUAL_UINT32(0, sentCount());
 }
 
-void expectError(kynoplan_gnss_v0_ErrorCode code, uint32_t rid, uint32_t retryAfter = 0)
+void expectError(kynoplan_gnss_v1_ErrorCode code, uint32_t rid, uint32_t retryAfter = 0)
 {
     Frame f = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, f.which_body);
     TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, f.protocol_version);
     TEST_ASSERT_EQUAL_UINT32(rid, f.request_id);
     TEST_ASSERT_EQUAL(code, f.body.error.code);
@@ -344,7 +351,7 @@ struct PeerClient {
 Bytes helloFrame(PeerClient &cl, uint32_t rid = 21, uint32_t version = PROTOCOL_VERSION)
 {
     cl.eph.generate();
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_client_hello_tag, rid, version);
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_client_hello_tag, rid, version);
     auto &h = f.body.client_hello;
     h.key_id.size = 8;
     memcpy(h.key_id.bytes, cl.key.keyId, 8);
@@ -352,7 +359,7 @@ Bytes helloFrame(PeerClient &cl, uint32_t rid = 21, uint32_t version = PROTOCOL_
     memcpy(h.client_ephemeral_key.bytes, cl.eph.pub, 65);
     h.client_nonce.size = 16;
     memcpy(h.client_nonce.bytes, cl.nonce, 16);
-    h.client_version_max = 1;
+    h.client_version_max = PROTOCOL_VERSION;
     return encode(f);
 }
 
@@ -361,7 +368,7 @@ void hello(PeerClient &cl, uint32_t rid = 21)
 {
     feed(helloFrame(cl, rid));
     Frame f = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_device_challenge_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, f.which_body);
     TEST_ASSERT_EQUAL_UINT32(rid, f.request_id);
     const auto &dc = f.body.device_challenge;
     TEST_ASSERT_NOT_EQUAL(0, dc.session_id);
@@ -370,8 +377,8 @@ void hello(PeerClient &cl, uint32_t rid = 21)
     memcpy(cl.devEph, dc.device_ephemeral_key.bytes, 65);
     memcpy(cl.devNonce, dc.device_nonce.bytes, 16);
     memcpy(cl.devSig, dc.device_signature.bytes, 64);
-    helloTranscript(cl.key.keyId, cl.eph.pub, cl.nonce, 1, cl.h);
-    challengeTranscript(cl.sessionId, cl.devEph, cl.devNonce, 1, PROTOCOL_VERSION_MAX, 1, cl.c);
+    helloTranscript(cl.key.keyId, cl.eph.pub, cl.nonce, PROTOCOL_VERSION, cl.h);
+    challengeTranscript(cl.sessionId, cl.devEph, cl.devNonce, PROTOCOL_VERSION, PROTOCOL_VERSION_MAX, 1, cl.c);
     uint8_t msg[AUTH_DEVICE_MESSAGE_BYTES];
     authDeviceMessage(rig->device.pub, cl.h, cl.c, msg);
     TEST_ASSERT_TRUE_MESSAGE(crypto::ecdsaVerify(rig->device.pub, msg, sizeof(msg), cl.devSig), "device signature");
@@ -407,7 +414,7 @@ Bytes authFrame(PeerClient &cl, uint32_t rid = 22, const uint8_t *signerPriv = n
     const uint8_t *pub = signerPub ? signerPub : cl.key.pub;
     uint8_t msg[AUTH_CLIENT_MESSAGE_BYTES];
     authClientMessage(rig->device.pub, pub, cl.h, cl.c, cl.devSig, msg);
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_client_auth_tag, rid);
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, rid);
     f.body.client_auth.session_id = cl.sessionId;
     f.body.client_auth.client_signature.size = 64;
     TEST_ASSERT_TRUE(crypto::ecdsaSign(priv, pub, msg, sizeof(msg), f.body.client_auth.client_signature.bytes));
@@ -419,7 +426,7 @@ Bytes authFrame(PeerClient &cl, uint32_t rid = 22, const uint8_t *signerPriv = n
 SecureMessage openResponse(PeerClient &cl, uint64_t *counter = nullptr)
 {
     Frame f = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_secure_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_secure_tag, f.which_body);
     if (counter)
         *counter = f.body.secure.counter;
     SecureMessage m;
@@ -443,7 +450,7 @@ void connect(PeerClient &cl, uint32_t authRid = 22)
     SecureMessage m = openResponse(cl, &counter);
     TEST_ASSERT_EQUAL_UINT64(1, counter);
     TEST_ASSERT_EQUAL_UINT32(authRid, m.request_id);
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_session_established_tag, m.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_established_tag, m.which_body);
     TEST_ASSERT_EQUAL_UINT32(SESSION_TIMEOUT_MS, m.body.session_established.session_timeout_ms);
     TEST_ASSERT_EQUAL_UINT32(KEEPALIVE_INTERVAL_MS, m.body.session_established.keepalive_interval_ms);
     TEST_ASSERT_EQUAL_UINT64(MAX_COUNTER, m.body.session_established.max_counter);
@@ -453,7 +460,7 @@ void connect(PeerClient &cl, uint32_t authRid = 22)
 
 SecureMessage msgOf(pb_size_t tag, uint32_t rid)
 {
-    SecureMessage m = kynoplan_gnss_v0_SecureMessage_init_zero;
+    SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
     m.request_id = rid;
     m.which_body = tag;
     return m;
@@ -474,7 +481,7 @@ Bytes forged(PeerClient &cl, const uint8_t *msg, size_t len)
     TEST_ASSERT_TRUE(padMessage(plain, len, plain));
     uint64_t counter = cl.ch.nextSendCounter();
     cl.ch.setCountersForTest(counter + 1, cl.ch.lastAcceptedCounter());
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_secure_tag, 0);
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_secure_tag, 0);
     f.body.secure.session_id = cl.sessionId;
     f.body.secure.counter = counter;
     f.body.secure.ciphertext.size = CIPHERTEXT_BYTES;
@@ -503,24 +510,24 @@ SecureMessage request(PeerClient &cl, const SecureMessage &m, uint64_t *counter 
 
 void expectAck(const SecureMessage &r)
 {
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_ack_tag, r.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag, r.which_body);
 }
 
-void expectSecureError(const SecureMessage &r, kynoplan_gnss_v0_ErrorCode code)
+void expectSecureError(const SecureMessage &r, kynoplan_gnss_v1_ErrorCode code)
 {
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_error_tag, r.which_body);
     TEST_ASSERT_EQUAL(code, r.body.error.code);
     TEST_ASSERT_TRUE(errorFieldsValid(r.body.error));
 }
 
 SecureMessage keepAlive(uint32_t rid)
 {
-    return msgOf(kynoplan_gnss_v0_SecureMessage_keep_alive_tag, rid);
+    return msgOf(kynoplan_gnss_v1_SecureMessage_keep_alive_tag, rid);
 }
 
 SecureMessage revokeMsg(uint32_t rid, const uint8_t *keyId, bool allOthers = false)
 {
-    SecureMessage m = msgOf(kynoplan_gnss_v0_SecureMessage_revoke_enrollment_tag, rid);
+    SecureMessage m = msgOf(kynoplan_gnss_v1_SecureMessage_revoke_enrollment_tag, rid);
     if (keyId) {
         m.body.revoke_enrollment.key_id.size = 8;
         memcpy(m.body.revoke_enrollment.key_id.bytes, keyId, 8);
@@ -531,7 +538,7 @@ SecureMessage revokeMsg(uint32_t rid, const uint8_t *keyId, bool allOthers = fal
 
 SecureMessage rotateMsg(PeerClient &cl, uint32_t rid, const KeyPair &next)
 {
-    SecureMessage m = msgOf(kynoplan_gnss_v0_SecureMessage_rotate_client_key_tag, rid);
+    SecureMessage m = msgOf(kynoplan_gnss_v1_SecureMessage_rotate_client_key_tag, rid);
     auto &r = m.body.rotate_client_key;
     r.new_client_public_key.size = 65;
     memcpy(r.new_client_public_key.bytes, next.pub, 65);
@@ -542,11 +549,11 @@ SecureMessage rotateMsg(PeerClient &cl, uint32_t rid, const KeyPair &next)
     return m;
 }
 
-kynoplan_gnss_v0_SessionState sessionState()
+kynoplan_gnss_v1_SessionState sessionState()
 {
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_authorization_status_tag, 99)));
+    feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 99)));
     Frame f = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_authorization_status_tag, f.which_body);
     return f.body.authorization_status.session_state;
 }
 
@@ -562,12 +569,12 @@ bool engineHolds(const void *needle, size_t n)
 // Ends the pending handshake of cl with one counted failure (no pending session id matches 0).
 void failOnce(PeerClient &cl, uint32_t rid)
 {
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_client_auth_tag, rid);
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, rid);
     f.body.client_auth.session_id = cl.sessionId ^ 0x5a5a5a5a;
     f.body.client_auth.client_signature.size = 64;
     memset(f.body.client_auth.client_signature.bytes, 0x11, 64);
     feed(encode(f));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, rid);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, rid);
 }
 
 void advance(uint32_t ms)
@@ -602,88 +609,97 @@ void putBytesField(Bytes &b, uint32_t field, const Bytes &v)
 Bytes rawFrame(pb_size_t bodyTag, uint32_t rid, const Bytes &body, uint32_t version = PROTOCOL_VERSION)
 {
     Bytes f;
-    putVarintField(f, kynoplan_gnss_v0_Frame_protocol_version_tag, version);
-    putVarintField(f, kynoplan_gnss_v0_Frame_request_id_tag, rid);
+    putVarintField(f, kynoplan_gnss_v1_Frame_protocol_version_tag, version);
+    putVarintField(f, kynoplan_gnss_v1_Frame_request_id_tag, rid);
     putBytesField(f, bodyTag, body);
     return f;
 }
 
-// A sealed 199-byte secure frame with one byte appended to its ciphertext: 177 bytes, over the 176-byte nanopb buffer, so
-// the Frame decode fails (negative.json ciphertext_177). The layout is fixed: every field present, fixed-width ids.
+// A sealed 201-byte v1 secure frame with one byte appended to its ciphertext: 177 bytes, over the 176-byte nanopb
+// buffer, so the Frame decode fails (negative ciphertext_177). The layout is fixed: every field present, fixed-width
+// ids, protocol_version 0x00010000 as the 3-byte varint 80 80 04.
 Bytes oversizeCiphertext(Bytes f)
 {
     TEST_ASSERT_EQUAL_UINT32(SECURE_FRAME_BYTES, f.size());
-    const uint8_t header[] = {0x08, 0x01, 0xf2, 0x01, 0xc1, 0x01, 0x0d};
+    const uint8_t header[] = {0x08, 0x80, 0x80, 0x04, 0xf2, 0x01, 0xc1, 0x01, 0x0d};
     TEST_ASSERT_EQUAL_HEX8_ARRAY(header, f.data(), sizeof(header));
-    TEST_ASSERT_EQUAL_HEX8(0x1a, f[20]);
-    TEST_ASSERT_EQUAL_HEX8(0xb0, f[21]);
-    TEST_ASSERT_EQUAL_HEX8(0x01, f[22]);
-    f[4] = 0xc2;  // SecureEnvelope length 193 -> 194
-    f[21] = 0xb1; // ciphertext length 176 -> 177
+    TEST_ASSERT_EQUAL_HEX8(0x1a, f[22]);
+    TEST_ASSERT_EQUAL_HEX8(0xb0, f[23]);
+    TEST_ASSERT_EQUAL_HEX8(0x01, f[24]);
+    f[6] = 0xc2;  // SecureEnvelope length 193 -> 194
+    f[23] = 0xb1; // ciphertext length 176 -> 177
     f.push_back(0x5a);
     return f;
 }
 
-// One HOLD (released 1500 ms after the press, sampled every 10 ms like ButtonThread): arms a normal enrollment.
-void holdToArm()
+// A well-formed EnrollBegin (6.4.2 steps 1-6 pass): a valid candidate key, a nonce, a label and mode INITIAL.
+Frame enrollBeginFrame(uint32_t rid, uint32_t version = PROTOCOL_VERSION)
 {
-    rig->engine.onButton(true, rig->clock.ms);
-    for (int i = 0; i < 150; i++) {
-        advance(10);
-        rig->engine.onButton(true, rig->clock.ms);
-        rig->engine.poll();
-    }
-    rig->engine.onButton(false, rig->clock.ms);
-    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, rig->engine.enrollment().state());
+    KeyPair candidate;
+    candidate.generate();
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_enroll_begin_tag, rid, version);
+    auto &b = f.body.enroll_begin;
+    b.client_public_key.size = 65;
+    memcpy(b.client_public_key.bytes, candidate.pub, 65);
+    b.client_nonce.size = 16;
+    memset(b.client_nonce.bytes, 0x5c, 16);
+    strcpy(b.label, "phone");
+    b.mode = kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL;
+    return f;
 }
 
-// Arms, sends BeginEnrollment and returns the enrollment_id of the attempt now waiting for RevealEnrollment. A normal
-// arming takes Begin only HOLD_TWICE_WINDOW_MS after its HOLD release (DEF-001), so the client waits that long first.
-uint32_t beginAttempt()
+// A well-formed EnrollProof (no transaction checks before step 7).
+Frame enrollProofFrame(uint32_t rid, uint32_t version = PROTOCOL_VERSION)
 {
-    holdToArm();
-    for (uint32_t waited = 0; waited < HOLD_TWICE_WINDOW_MS; waited += 100) {
-        advance(100);
-        rig->engine.poll();
-    }
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 200);
-    f.body.begin_enrollment.client_commitment.size = 32;
-    memset(f.body.begin_enrollment.client_commitment.bytes, 0x33, 32);
-    feed(encode(f));
-    Frame p = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_enrollment_pending_tag, p.which_body);
-    expectNothingSent();
-    TEST_ASSERT_TRUE(rig->engine.enrollment().attemptPending());
-    TEST_ASSERT_EQUAL_UINT32(0, rig->store.failureCount());
-    return p.body.enrollment_pending.enrollment_id;
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_enroll_proof_tag, rid, version);
+    f.body.enroll_proof.transaction_id = 0x0badcafe;
+    f.body.enroll_proof.client_signature.size = 64;
+    memset(f.body.enroll_proof.client_signature.bytes, 0x44, 64);
+    return f;
 }
 
-Bytes revealBody(uint32_t enrollmentId, size_t keyLen, size_t nonceLen)
+// Hand-written EnrollBegin / EnrollProof bodies, so a bytes field can exceed its nanopb buffer.
+Bytes enrollBeginBody(size_t keyLen, size_t nonceLen)
 {
     Bytes key(keyLen, 0x11), nonce(nonceLen, 0x22), body;
     key[0] = 0x04;
-    putVarintField(body, kynoplan_gnss_v0_RevealEnrollment_enrollment_id_tag, enrollmentId);
-    putBytesField(body, kynoplan_gnss_v0_RevealEnrollment_client_public_key_tag, key);
-    putBytesField(body, kynoplan_gnss_v0_RevealEnrollment_client_sas_nonce_tag, nonce);
+    putBytesField(body, kynoplan_gnss_v1_EnrollBegin_client_public_key_tag, key);
+    putBytesField(body, kynoplan_gnss_v1_EnrollBegin_client_nonce_tag, nonce);
+    putVarintField(body, kynoplan_gnss_v1_EnrollBegin_mode_tag, kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL);
     return body;
 }
 
-Bytes completeBody(uint32_t enrollmentId, size_t sigLen)
+Bytes enrollProofBody(size_t sigLen)
 {
     Bytes body;
-    putVarintField(body, kynoplan_gnss_v0_CompleteEnrollment_enrollment_id_tag, enrollmentId);
-    putBytesField(body, kynoplan_gnss_v0_CompleteEnrollment_client_signature_tag, Bytes(sigLen, 0x44));
+    putVarintField(body, kynoplan_gnss_v1_EnrollProof_transaction_id_tag, 0x0badcafe);
+    putBytesField(body, kynoplan_gnss_v1_EnrollProof_client_signature_tag, Bytes(sigLen, 0x44));
     return body;
 }
 
-// The attempt ended as a failed step: no attempt left, ABORTED reported, one failure counted.
-void expectAttemptAborted()
+// Everything an enrollment request could have changed: slots, failure counter, file writes, handshake and session.
+struct EngineState {
+    size_t slots;
+    uint32_t failures;
+    int writes;
+    bool pending;
+    bool live;
+};
+
+EngineState engineState()
 {
-    TEST_ASSERT_FALSE(rig->engine.enrollment().attemptPending());
-    TEST_ASSERT_EQUAL_UINT32(1, rig->store.failureCount());
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_authorization_status_tag, 98)));
-    Frame f = take();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_ABORTED, f.body.authorization_status.enrollment_state);
+    return {rig->store.slotsUsed(), rig->store.failureCount(), rig->storage.writes, rig->engine.handshakePending(),
+            rig->engine.sessionLive()};
+}
+
+void expectSameState(const EngineState &before)
+{
+    const EngineState now = engineState();
+    TEST_ASSERT_EQUAL_UINT32(before.slots, now.slots);
+    TEST_ASSERT_EQUAL_UINT32(before.failures, now.failures);
+    TEST_ASSERT_EQUAL(before.writes, now.writes);
+    TEST_ASSERT_EQUAL(before.pending, now.pending);
+    TEST_ASSERT_EQUAL(before.live, now.live);
 }
 } // namespace
 
@@ -702,27 +718,28 @@ void tearDown(void)
 
 static void test_getCapabilities_answered_for_any_version_with_x1_values(void)
 {
-    const uint32_t versions[] = {0, 1, 2, 0x00020000};
+    const uint32_t versions[] = {0, 1, 2, PROTOCOL_VERSION, 0x00010001, 0x00020000};
     for (uint32_t v : versions) {
-        feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 0x01020304, v)));
+        feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 0x01020304, v)));
         Frame f = take();
-        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, f.which_body);
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, f.which_body);
         TEST_ASSERT_EQUAL_UINT32(0x01020304, f.request_id);
-        TEST_ASSERT_EQUAL_UINT32(1, f.protocol_version);
+        TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, f.protocol_version);
         const auto &c = f.body.capabilities;
-        TEST_ASSERT_EQUAL_UINT32(1, c.protocol_version_min);
-        TEST_ASSERT_EQUAL_UINT32(1, c.protocol_version_max);
+        TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, c.protocol_version_min);
+        TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, c.protocol_version_max);
         TEST_ASSERT_EQUAL_UINT32(3, c.supported_period_ms_count);
         TEST_ASSERT_EQUAL_UINT32(1000, c.supported_period_ms[0]);
         TEST_ASSERT_EQUAL_UINT32(2000, c.supported_period_ms[1]);
         TEST_ASSERT_EQUAL_UINT32(5000, c.supported_period_ms[2]);
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_RateEffect_RATE_EFFECT_DELIVERY_ONLY, c.rate_effect);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_RateEffect_RATE_EFFECT_DELIVERY_ONLY, c.rate_effect);
         TEST_ASSERT_EQUAL_UINT32(511, c.available_fields);
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_CryptoSuite_CRYPTO_SUITE_P256_HKDF_SHA256_AES128CCM, c.crypto_suite);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CryptoSuite_CRYPTO_SUITE_P256_HKDF_SHA256_AES128CCM, c.crypto_suite);
         TEST_ASSERT_EQUAL_UINT32(233, c.max_frame_bytes);
         TEST_ASSERT_EQUAL_UINT32(4, c.enrollment_slots_total);
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, c.availability);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE, c.availability);
         TEST_ASSERT_EQUAL_UINT32(1000, c.receiver_native_period_ms);
+        TEST_ASSERT_EQUAL_UINT32(2, c.enrollment_transports); // BLE
         TEST_ASSERT_TRUE(strlen(c.device_model) > 0 && strlen(c.device_model) <= 32);
         TEST_ASSERT_TRUE(strlen(c.firmware_version) > 0 && strlen(c.firmware_version) <= 40);
         expectNothingSent();
@@ -730,14 +747,15 @@ static void test_getCapabilities_answered_for_any_version_with_x1_values(void)
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
 }
 
-static void test_getAuthorizationStatus_any_version_reports_slots_device_id_and_session(void)
+static void test_getAuthorizationStatus_reports_slots_device_id_lockout_and_session(void)
 {
     PeerClient cl;
     enroll(cl.key);
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_authorization_status_tag, 5, 9)));
+    feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 5)));
     Frame f = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_authorization_status_tag, f.which_body);
     TEST_ASSERT_EQUAL_UINT32(5, f.request_id);
+    TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, f.protocol_version);
     const auto &s = f.body.authorization_status;
     TEST_ASSERT_EQUAL_UINT32(1, s.slots_used);
     TEST_ASSERT_EQUAL_UINT32(4, s.slots_total);
@@ -745,41 +763,61 @@ static void test_getAuthorizationStatus_any_version_reports_slots_device_id_and_
     shortKeyId(rig->device.pub, devId);
     TEST_ASSERT_EQUAL_UINT32(8, s.device_id.size);
     TEST_ASSERT_EQUAL_MEMORY(devId, s.device_id.bytes, 8);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_NONE, s.session_state);
+    TEST_ASSERT_EQUAL_UINT32(0, s.lockout_remaining_ms);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_NONE, s.session_state);
     hello(cl);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_HANDSHAKE, sessionState());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_HANDSHAKE, sessionState());
     feed(authFrame(cl));
     take();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_ESTABLISHED, sessionState());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_ESTABLISHED, sessionState());
 }
 
-// The version rule runs before the body is looked at: also an unknown body at version 2 is VERSION_UNSUPPORTED.
-static void test_version_rule_every_other_request_needs_version_1_and_gets_the_range(void)
+// The version check of one refused frame: VERSION_UNSUPPORTED with the v1 range, request_id echoed, stage version.
+static void expectVersionRefused(uint32_t rid)
+{
+    Frame f = take();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, f.protocol_version);
+    TEST_ASSERT_EQUAL_UINT32(rid, f.request_id);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_VERSION_UNSUPPORTED, f.body.error.code);
+    TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, f.body.error.supported_version_min);
+    TEST_ASSERT_EQUAL_UINT32(PROTOCOL_VERSION, f.body.error.supported_version_max);
+    TEST_ASSERT_TRUE(errorFieldsValid(f.body.error));
+    TEST_ASSERT_EQUAL_STRING("version", stage());
+    expectNothingSent();
+}
+
+// The version rule runs first, before the body and the field lengths are looked at: an unknown body, a v0-shaped
+// frame with a wrong field length and every client body at another version (v0's 1 included) are
+// VERSION_UNSUPPORTED; GetAuthorizationStatus is no longer exempt. Nothing changes state.
+static void test_version_rule_every_request_but_getCapabilities_needs_v1_0_and_gets_the_range(void)
 {
     PeerClient cl;
     enroll(cl.key);
-    const uint32_t bad[] = {0, 2};
+    const EngineState before = engineState();
+    const uint32_t bad[] = {0, 1, 2, 0x00010001, 0x00020000};
     for (uint32_t v : bad) {
         feed(helloFrame(cl, 31, v));
-        Frame f = take();
-        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, f.which_body);
-        TEST_ASSERT_EQUAL_UINT32(31, f.request_id);
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED, f.body.error.code);
-        TEST_ASSERT_EQUAL_UINT32(1, f.body.error.supported_version_min);
-        TEST_ASSERT_EQUAL_UINT32(1, f.body.error.supported_version_max);
-        TEST_ASSERT_TRUE(errorFieldsValid(f.body.error));
-        TEST_ASSERT_EQUAL_STRING("version", stage());
+        expectVersionRefused(31);
         TEST_ASSERT_FALSE(rig->engine.handshakePending());
 
         feed(encode(frameOf(0, 32, v)));
-        f = take();
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED, f.body.error.code);
-        feed(encode(frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 33, v)));
-        f = take();
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED, f.body.error.code);
-        expectNothingSent();
+        expectVersionRefused(32);
+        feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 33, v)));
+        expectVersionRefused(33);
+        feed(encode(enrollBeginFrame(34, v)));
+        expectVersionRefused(34);
+        feed(encode(enrollProofFrame(35, v)));
+        expectVersionRefused(35);
+        feed(encode(frameOf(kynoplan_gnss_v1_Frame_device_challenge_tag, 36, v)));
+        expectVersionRefused(36);
+        Frame shortSig = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, 37, v);
+        shortSig.body.client_auth.client_signature.size = 63; // field_length at the right version
+        feed(encode(shortSig));
+        expectVersionRefused(37);
     }
-    // A refused Hello does not occupy the 2 s spacing: version 1 right away is challenged.
+    expectSameState(before);
+    // A refused Hello does not occupy the 2 s spacing: version 0x00010000 right away is challenged.
     hello(cl);
 }
 
@@ -787,36 +825,46 @@ static void test_undecodable_frame_malformed_with_request_id_0_bad_length_echoes
 {
     const Bytes truncated = {0x08, 0x01, 0x10, 0x84, 0x86}; // request_id varint cut off
     feed(truncated);
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0);
     TEST_ASSERT_EQUAL_STRING("decode", stage());
 
     Bytes big(234, 0);
     feed(big);
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0);
     TEST_ASSERT_EQUAL_STRING("frame_size", stage());
 
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_client_auth_tag, 0x0a0b0c);
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, 0x0a0b0c);
     f.body.client_auth.client_signature.size = 63;
     feed(encode(f));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 0x0a0b0c);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0x0a0b0c);
     TEST_ASSERT_EQUAL_STRING("field_length", stage());
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
 }
 
-static void test_unknown_and_device_to_client_bodies_unsupported_received_error_ignored(void)
+// 6.4.2 step 4: no body, a reserved v0 enrollment number (14-17, 22: nanopb skips it, so no body) or a device ->
+// client body is UNSUPPORTED_MESSAGE at stage body, request_id echoed.
+static void test_unknown_reserved_and_device_to_client_bodies_unsupported_received_error_ignored(void)
 {
     feed(encode(frameOf(0, 41)));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNSUPPORTED_MESSAGE, 41);
-    const pb_size_t deviceBodies[] = {kynoplan_gnss_v0_Frame_capabilities_tag, kynoplan_gnss_v0_Frame_authorization_status_tag,
-                                      kynoplan_gnss_v0_Frame_enrollment_pending_tag, kynoplan_gnss_v0_Frame_enrollment_result_tag,
-                                      kynoplan_gnss_v0_Frame_device_challenge_tag};
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE, 41);
+    TEST_ASSERT_EQUAL_STRING("body", stage());
+    const pb_size_t reserved[] = {14, 15, 16, 17, 22};
+    for (pb_size_t t : reserved) {
+        feed(rawFrame(t, 40 + t, Bytes{0x08, 0x01}));
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE, 40 + t);
+        TEST_ASSERT_EQUAL_STRING("body", stage());
+    }
+    const pb_size_t deviceBodies[] = {
+        kynoplan_gnss_v1_Frame_capabilities_tag,     kynoplan_gnss_v1_Frame_authorization_status_tag,
+        kynoplan_gnss_v1_Frame_device_challenge_tag, kynoplan_gnss_v1_Frame_enroll_challenge_tag,
+        kynoplan_gnss_v1_Frame_enroll_status_tag,    kynoplan_gnss_v1_Frame_enroll_result_tag};
     for (pb_size_t t : deviceBodies) {
         feed(encode(frameOf(t, 42)));
-        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNSUPPORTED_MESSAGE, 42);
-        TEST_ASSERT_EQUAL_STRING("unsupported_body", stage());
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE, 42);
+        TEST_ASSERT_EQUAL_STRING("body", stage());
     }
-    Frame e = frameOf(kynoplan_gnss_v0_Frame_error_tag, 43);
-    e.body.error.code = kynoplan_gnss_v0_ErrorCode_ERROR_UNSUPPORTED_MESSAGE;
+    Frame e = frameOf(kynoplan_gnss_v1_Frame_error_tag, 43);
+    e.body.error.code = kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE;
     feed(encode(e));
     expectNothingSent();
 }
@@ -825,7 +873,7 @@ static void test_secure_frame_without_session_dropped_silently(void)
 {
     PeerClient cl;
     uint8_t k[16] = {1};
-    TEST_ASSERT_TRUE(cl.ch.begin(0x1234, 1, k, k, SecureChannel::Role::CLIENT));
+    TEST_ASSERT_TRUE(cl.ch.begin(0x1234, PROTOCOL_VERSION, k, k, SecureChannel::Role::CLIENT));
     send(cl, keepAlive(3));
     expectNothingSent();
     TEST_ASSERT_EQUAL_STRING("session_check", stage());
@@ -854,42 +902,85 @@ static void test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gn
     PeerClient cl;
     freshRig(false); // begin() never ran: fail closed
     enroll(cl.key);
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 1)));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, take().body.capabilities.availability);
+    feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 1)));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED, take().body.capabilities.availability);
     feed(helloFrame(cl, 2));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 2);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 2);
     TEST_ASSERT_EQUAL_STRING("availability", stage());
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 3)));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 3);
+    feed(encode(enrollBeginFrame(3)));
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 3);
+    TEST_ASSERT_EQUAL_STRING("availability", stage());
 
     freshRig();
     enroll(cl.key);
-    rig->status.value = kynoplan_gnss_v0_Availability_AVAILABILITY_REBROADCAST_MODE;
+    rig->status.value = kynoplan_gnss_v1_Availability_AVAILABILITY_REBROADCAST_MODE;
     feed(helloFrame(cl, 4));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 4);
-    Frame a = frameOf(kynoplan_gnss_v0_Frame_client_auth_tag, 5);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 4);
+    Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, 5);
     a.body.client_auth.client_signature.size = 64;
     feed(encode(a));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 5);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 5);
+    feed(encode(enrollProofFrame(6)));
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 6);
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
 
-    rig->status.value = kynoplan_gnss_v0_Availability_AVAILABILITY_NO_GNSS;
+    rig->status.value = kynoplan_gnss_v1_Availability_AVAILABILITY_NO_GNSS;
     connect(cl);
 }
 
-// No HOLD, so nothing is armed: begin_not_armed (the enrollment itself is test_kynoplan_enrollment).
-static void test_beginEnrollment_not_armed(void)
+// 6.4.2 steps 5-7 for EnrollBegin / EnrollProof beside a live session and a pending handshake: a missing field is
+// MALFORMED at presence, mode UNSPECIFIED at mode, an off-curve key at validate_point, a wrong length at field_length;
+// a well-formed one is ERROR_UNAVAILABLE at availability (no enrollment transaction exists in this stage). Every answer
+// echoes the request_id and nothing changes: no slot, no failure counted, no write, the session and the pending
+// handshake untouched. The fixture rows of the same rules are replayed in test_kynoplan_v1_enroll.
+static void test_enroll_begin_and_proof_refused_without_state_change(void)
 {
-    Frame f = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 11);
-    f.body.begin_enrollment.client_commitment.size = 32;
-    feed(encode(f));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_NOT_ARMED, 11);
-    TEST_ASSERT_EQUAL_STRING("armed_check", stage());
+    PeerClient a, b;
+    enroll(a.key);
+    enroll(b.key);
+    connect(a);
+    advance(HELLO_MIN_INTERVAL_MS);
+    hello(b);
+    const EngineState before = engineState();
+
+    feed(encode(enrollBeginFrame(11)));
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 11);
+    TEST_ASSERT_EQUAL_STRING("availability", stage());
+    feed(encode(enrollProofFrame(12)));
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 12);
+    TEST_ASSERT_EQUAL_STRING("availability", stage());
+
+    struct Case {
+        Frame f;
+        const char *stage;
+    };
+    Case cases[] = {{enrollBeginFrame(13), "presence"},     {enrollBeginFrame(14), "presence"},
+                    {enrollBeginFrame(15), "mode"},         {enrollBeginFrame(16), "validate_point"},
+                    {enrollBeginFrame(17), "field_length"}, {enrollProofFrame(18), "presence"},
+                    {enrollProofFrame(19), "presence"},     {enrollProofFrame(20), "field_length"}};
+    cases[0].f.body.enroll_begin.client_public_key.size = 0;
+    cases[1].f.body.enroll_begin.client_nonce.size = 0;
+    cases[2].f.body.enroll_begin.mode = kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_UNSPECIFIED;
+    cases[3].f.body.enroll_begin.client_public_key.bytes[64] ^= 0x01;
+    cases[4].f.body.enroll_begin.client_nonce.size = 15;
+    cases[5].f.body.enroll_proof.transaction_id = 0;
+    cases[6].f.body.enroll_proof.client_signature.size = 0;
+    cases[7].f.body.enroll_proof.client_signature.size = 63;
+    for (const Case &c : cases) {
+        feed(encode(c.f));
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, c.f.request_id);
+        TEST_ASSERT_EQUAL_STRING(c.stage, stage());
+    }
+    expectSameState(before);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_ESTABLISHED, sessionState());
+    expectAck(request(a, keepAlive(21)));
+    feed(authFrame(b, 22)); // the pending handshake still completes
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_secure_tag, take().which_body);
 }
 
 static Availability capabilitiesAvailability()
 {
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 1)));
+    feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 1)));
     return take().body.capabilities.availability;
 }
 
@@ -920,13 +1011,13 @@ static void test_read_error_load_retried_from_poll_with_backoff_corrupt_never(vo
     const uint32_t t0 = rig->clock.ms;
     TEST_ASSERT_FALSE(rig->engine.begin());
     TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, rig->store.lastLoadStatus());
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
     const std::vector<uint32_t> at = pollReads(t0, 1623000 + 1);
     const uint32_t want[] = {1000, 3000, 7000, 15000, 31000, 63000, 127000, 255000, 511000, 1023000, 1623000};
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(sizeof(want) / sizeof(want[0]), at.size(), "retries");
     for (size_t i = 0; i < at.size(); i++)
         TEST_ASSERT_EQUAL_UINT32(want[i], at[i]);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
     expectNothingSent();
 
     rig->storage.failRead = false; // the next retry, 600 s after the last, reads the file
@@ -934,7 +1025,7 @@ static void test_read_error_load_retried_from_poll_with_backoff_corrupt_never(vo
     TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, rig->store.lastLoadStatus());
     pollReads(t0, 2223000 + 1);
     TEST_ASSERT_EQUAL(LoadStatus::OK, rig->store.lastLoadStatus());
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, capabilitiesAvailability());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE, capabilitiesAvailability());
     TEST_ASSERT_EQUAL_MEMORY(rig->device.pub, rig->store.identityPublic(), 65);
     PeerClient cl;
     enroll(cl.key);
@@ -946,7 +1037,7 @@ static void test_read_error_load_retried_from_poll_with_backoff_corrupt_never(vo
     TEST_ASSERT_FALSE(rig->engine.begin());
     TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, rig->store.lastLoadStatus());
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pollReads(t1, 30 * 60 * 1000).size(), "a CORRUPT load was retried");
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
 }
 
 // Review DEF-002: a factory reset latched from another task (NodeDB::factoryReset() on the BLE task) touches nothing
@@ -957,9 +1048,9 @@ static void test_factory_reset_tears_down_session_stream_and_handshake_on_next_p
     PeerClient cl, other;
     enroll(cl.key);
     connect(cl);
-    SecureMessage start = msgOf(kynoplan_gnss_v0_SecureMessage_start_stream_tag, 40);
+    SecureMessage start = msgOf(kynoplan_gnss_v1_SecureMessage_start_stream_tag, 40);
     start.body.start_stream.requested_period_ms = 1000;
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_stream_status_tag, request(cl, start).which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, request(cl, start).which_body);
     TEST_ASSERT_TRUE(rig->engine.wantsReceiverAwake());
     advance(HELLO_MIN_INTERVAL_MS);
     hello(other); // a second phone's handshake, pending beside the live session
@@ -982,7 +1073,7 @@ static void test_factory_reset_tears_down_session_stream_and_handshake_on_next_p
     expectNothingSent();
     advance(HELLO_MIN_INTERVAL_MS);
     feed(helloFrame(other, 42));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 42);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 42);
     // No new identity before the reboot completes the reset: a restarted engine fails closed and writes nothing.
     TEST_ASSERT_FALSE(rig->engine.begin());
     TEST_ASSERT_FALSE(rig->store.hasIdentity());
@@ -1002,23 +1093,23 @@ static void test_hello_missing_field_or_invalid_point_malformed_pending_kept_poi
     Frame missing = f;
     missing.body.client_hello.client_nonce.size = 0;
     feed(encode(missing));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 51);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 51);
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
     // A pending handshake survives a malformed Hello, and a missing field does not start the 2 s spacing.
     hello(cl, 52);
     uint32_t sid = cl.sessionId;
     advance(HELLO_MIN_INTERVAL_MS);
     feed(encode(missing));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 51);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 51);
     Frame offCurve = f;
     offCurve.body.client_hello.client_ephemeral_key.bytes[64] ^= 0x01;
     feed(encode(offCurve));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 51);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 51);
     TEST_ASSERT_EQUAL_STRING("validate_point", stage());
     TEST_ASSERT_TRUE(rig->engine.handshakePending());
     feed(authFrame(cl));
     TEST_ASSERT_EQUAL_UINT32(sid, cl.sessionId);
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_secure_tag, take().which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_secure_tag, take().which_body);
 }
 
 static void test_hello_rate_limit_one_per_2s_with_exact_retry_after_pending_untouched(void)
@@ -1031,16 +1122,16 @@ static void test_hello_rate_limit_one_per_2s_with_exact_retry_after_pending_unto
 
     advance(1);
     feed(helloFrame(cl, 2));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 2, HELLO_MIN_INTERVAL_MS - 1);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 2, HELLO_MIN_INTERVAL_MS - 1);
     TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
     advance(HELLO_MIN_INTERVAL_MS - 2); // 1999 ms after the first
     feed(helloFrame(cl, 3));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 3, 1);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_HANDSHAKE, sessionState());
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 3, 1);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_HANDSHAKE, sessionState());
 
     // The rate-limited Hellos left the first handshake intact: it still authenticates.
     feed(authFrame(first));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_secure_tag, take().which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_secure_tag, take().which_body);
     TEST_ASSERT_TRUE(rig->engine.sessionLive());
 
     advance(1); // exactly 2000 ms after the first
@@ -1062,7 +1153,7 @@ static void test_new_hello_replaces_pending_without_counting_a_failure(void)
     copyHandshake(old, cl);
     old.sessionId = first;
     feed(authFrame(old, 70));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, 70);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, 70);
     TEST_ASSERT_EQUAL_STRING("handshake_state", stage());
     advance(HELLO_MIN_INTERVAL_MS);
     connect(cl);
@@ -1080,15 +1171,15 @@ static void test_three_failures_lock_hello_without_retry_after_config_restart_ke
         advance(HELLO_MIN_INTERVAL_MS);
     }
     feed(helloFrame(cl, 99));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 99, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 99, 0);
     rig->engine.onLinkEvent(false);
     advance(60000);
     feed(helloFrame(cl, 100));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 100, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 100, 0);
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
     // Discovery is never rate-limited.
-    feed(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 101)));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, take().which_body);
+    feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 101)));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, take().which_body);
 
     rig->engine.onLinkEvent(true); // close: the next connection starts clean
     connect(cl);
@@ -1108,10 +1199,10 @@ static void test_failure_count_is_per_connection_generation(void)
     failOnce(cl, 122);
     advance(HELLO_MIN_INTERVAL_MS);
     feed(helloFrame(cl, 113));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 113, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 113, 0);
     feed(helloFrame(cl, 114), CONN + 1);
     Frame f = take();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_device_challenge_tag, f.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, f.which_body);
 }
 
 static void test_handshake_window_9999_accepted(void)
@@ -1122,7 +1213,7 @@ static void test_handshake_window_9999_accepted(void)
     advance(HANDSHAKE_EXPIRES_MS - 1);
     TEST_ASSERT_EQUAL_UINT32(1, rig->engine.poll());
     feed(authFrame(cl));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_secure_tag, take().which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_secure_tag, take().which_body);
 }
 
 static void test_handshake_expires_at_10000_and_expiry_counts_as_failure(void)
@@ -1134,7 +1225,7 @@ static void test_handshake_expires_at_10000_and_expiry_counts_as_failure(void)
         advance(HANDSHAKE_EXPIRES_MS);
         if (i == 0) {
             feed(authFrame(cl, 140)); // late ClientAuth
-            expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, 140);
+            expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, 140);
         } else {
             TEST_ASSERT_EQUAL_UINT32(POLL_IDLE, rig->engine.poll());
         }
@@ -1142,7 +1233,7 @@ static void test_handshake_expires_at_10000_and_expiry_counts_as_failure(void)
     }
     // Three expiries = 3 failures: the late Auth found nothing pending, so that expiry counted once, not twice.
     feed(helloFrame(cl, 150));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 150, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 150, 0);
 }
 
 // SPEC 7.1: an unknown key_id is challenged, and ClientAuth verifies once, against the dummy key, then fails.
@@ -1154,7 +1245,7 @@ static void test_unknown_key_challenged_verifies_dummy_then_auth_failed(void)
     hello(stranger);
     uint32_t before = rig->engine.clientVerifiesForTest();
     feed(authFrame(stranger, 160));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, 160);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, 160);
     TEST_ASSERT_EQUAL_STRING("unknown_key", stage());
     TEST_ASSERT_EQUAL_UINT32(before + 1, rig->engine.clientVerifiesForTest());
     TEST_ASSERT_EQUAL_MEMORY(HANDSHAKE_DUMMY_KEY, rig->engine.lastVerifyKeyForTest(), 65);
@@ -1167,7 +1258,7 @@ static void test_unknown_key_challenged_verifies_dummy_then_auth_failed(void)
     uint8_t one[32] = {};
     one[31] = 1;
     feed(authFrame(stranger, 161, one, HANDSHAKE_DUMMY_KEY));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, 161);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, 161);
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
 
     // The enrolled key costs the same single verification, against its own key.
@@ -1185,7 +1276,7 @@ static void test_known_key_bad_signature_auth_failed(void)
     enroll(cl.key);
     hello(cl);
     feed(authFrame(cl, 170, impostor.key.priv, impostor.key.pub));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, 170);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, 170);
     TEST_ASSERT_EQUAL_STRING("verify_signature", stage());
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
@@ -1211,7 +1302,7 @@ static void test_rng_failure_internal_error_no_pending(void)
     enroll(cl.key);
     rig->entropy.fail = true;
     feed(helloFrame(cl, 7));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_INTERNAL, 7);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_INTERNAL, 7);
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
 }
 
@@ -1232,13 +1323,13 @@ static void test_keepAlive_acked_and_unknown_body_encrypted_unsupported(void)
     enroll(cl.key);
     connect(cl);
     expectAck(request(cl, keepAlive(200)));
-    // request_id 201, then field 50 (a body v0.1 does not define) as an empty message.
+    // request_id 201, then field 50 (a body v1.0 does not define) as an empty message.
     const uint8_t unknown[] = {0x08, 201, 0x01, 0x92, 0x03, 0x00};
     feed(forged(cl, unknown, sizeof(unknown)));
     SecureMessage r = openResponse(cl);
     TEST_ASSERT_EQUAL_UINT32(201, r.request_id);
-    expectSecureError(r, kynoplan_gnss_v0_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
-    TEST_ASSERT_EQUAL_STRING("unsupported_body", stage());
+    expectSecureError(r, kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
+    TEST_ASSERT_EQUAL_STRING("body", stage());
     TEST_ASSERT_TRUE(rig->engine.sessionLive());
 }
 
@@ -1295,16 +1386,16 @@ static void test_endSession_acks_first_then_tears_down_and_wipes(void)
     enroll(cl.key);
     connect(cl);
     uint64_t counter = 0;
-    expectAck(request(cl, msgOf(kynoplan_gnss_v0_SecureMessage_end_session_tag, 300), &counter));
+    expectAck(request(cl, msgOf(kynoplan_gnss_v1_SecureMessage_end_session_tag, 300), &counter));
     TEST_ASSERT_EQUAL_UINT64(2, counter);
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
     TEST_ASSERT_FALSE(engineHolds(cl.kD2c, 16));
     TEST_ASSERT_FALSE(engineHolds(cl.kC2d, 16));
     TEST_ASSERT_FALSE(engineHolds(cl.th, 32));
     // The retry of a lost EndSession Ack finds no session (keys gone): dropped silently, nothing re-executed.
-    send(cl, msgOf(kynoplan_gnss_v0_SecureMessage_end_session_tag, 300));
+    send(cl, msgOf(kynoplan_gnss_v1_SecureMessage_end_session_tag, 300));
     expectNothingSent();
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_NONE, sessionState());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_NONE, sessionState());
 }
 
 static void test_link_events_end_session_and_pending_handshake(void)
@@ -1325,7 +1416,7 @@ static void test_link_events_end_session_and_pending_handshake(void)
         send(a, keepAlive(1));
         expectNothingSent();
         feed(authFrame(b, 5));
-        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, 5);
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, 5);
     }
 }
 
@@ -1364,7 +1455,7 @@ static void test_counter_exhaustion_ends_session_without_sending(void)
     expectNothingSent();
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
     TEST_ASSERT_FALSE(engineHolds(cl.th, 32));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_SessionState_SESSION_STATE_NONE, sessionState());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_NONE, sessionState());
 }
 
 static void test_new_hello_during_session_leaves_it_live(void)
@@ -1403,7 +1494,7 @@ static void test_replaced_session_keeps_no_state(void)
     expectNothingSent();
     TEST_ASSERT_EQUAL_STRING("session_check", stage());
     // request_id 77 is not in the new session's cache: the Revoke runs and finds nothing.
-    expectSecureError(request(b, revokeMsg(77, victim.key.keyId)), kynoplan_gnss_v0_ErrorCode_ERROR_UNKNOWN_KEY);
+    expectSecureError(request(b, revokeMsg(77, victim.key.keyId)), kynoplan_gnss_v1_ErrorCode_ERROR_UNKNOWN_KEY);
     // One failure in the new session does not end it (no count carried over).
     feed(bad);
     expectAck(request(b, keepAlive(10)));
@@ -1417,8 +1508,8 @@ static void test_listEnrollments_reports_slots_and_marks_caller(void)
     enroll(other.key, "tablet");
     enroll(cl.key, "Hündin-Pixel8"); // UTF-8 label survives
     connect(cl);
-    SecureMessage r = request(cl, msgOf(kynoplan_gnss_v0_SecureMessage_list_enrollments_tag, 400));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_enrollments_tag, r.which_body);
+    SecureMessage r = request(cl, msgOf(kynoplan_gnss_v1_SecureMessage_list_enrollments_tag, 400));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_enrollments_tag, r.which_body);
     TEST_ASSERT_EQUAL_UINT32(2, r.body.enrollments.enrollments_count);
     const auto &e0 = r.body.enrollments.enrollments[0];
     const auto &e1 = r.body.enrollments.enrollments[1];
@@ -1440,10 +1531,10 @@ static void test_revoke_other_unknown_malformed_and_storage_failure(void)
     connect(cl);
     expectAck(request(cl, revokeMsg(1, other.key.keyId)));
     TEST_ASSERT_NULL(rig->store.find(other.key.keyId));
-    expectSecureError(request(cl, revokeMsg(2, other.key.keyId)), kynoplan_gnss_v0_ErrorCode_ERROR_UNKNOWN_KEY);
-    expectSecureError(request(cl, revokeMsg(3, nullptr)), kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
+    expectSecureError(request(cl, revokeMsg(2, other.key.keyId)), kynoplan_gnss_v1_ErrorCode_ERROR_UNKNOWN_KEY);
+    expectSecureError(request(cl, revokeMsg(3, nullptr)), kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
     rig->storage.failWrite = true;
-    expectSecureError(request(cl, revokeMsg(4, third.key.keyId)), kynoplan_gnss_v0_ErrorCode_ERROR_STORAGE);
+    expectSecureError(request(cl, revokeMsg(4, third.key.keyId)), kynoplan_gnss_v1_ErrorCode_ERROR_STORAGE);
     TEST_ASSERT_NOT_NULL(rig->store.find(third.key.keyId));
     TEST_ASSERT_TRUE(rig->engine.sessionLive());
 }
@@ -1485,11 +1576,11 @@ static void test_rotate_accepted_updates_caller_refuses_bad_signature_point_and_
 
     SecureMessage forged = rotateMsg(cl, 1, next);
     forged.body.rotate_client_key.new_key_signature.bytes[10] ^= 0x01;
-    expectSecureError(request(cl, forged), kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED);
+    expectSecureError(request(cl, forged), kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED);
     SecureMessage offCurve = rotateMsg(cl, 2, next);
     offCurve.body.rotate_client_key.new_client_public_key.bytes[64] ^= 0x01;
-    expectSecureError(request(cl, offCurve), kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
-    expectSecureError(request(cl, rotateMsg(cl, 3, other.key)), kynoplan_gnss_v0_ErrorCode_ERROR_KEY_ID_COLLISION);
+    expectSecureError(request(cl, offCurve), kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
+    expectSecureError(request(cl, rotateMsg(cl, 3, other.key)), kynoplan_gnss_v1_ErrorCode_ERROR_KEY_ID_COLLISION);
     TEST_ASSERT_NOT_NULL(rig->store.find(cl.key.keyId));
 
     expectAck(request(cl, rotateMsg(cl, 4, next)));
@@ -1500,7 +1591,7 @@ static void test_rotate_accepted_updates_caller_refuses_bad_signature_point_and_
     TEST_ASSERT_EQUAL_UINT8(4, s->labelLen);
     TEST_ASSERT_TRUE(rig->engine.sessionLive());
     // The session now speaks for the new key: it is the caller in the list, and a second rotation is signed over it.
-    SecureMessage r = request(cl, msgOf(kynoplan_gnss_v0_SecureMessage_list_enrollments_tag, 5));
+    SecureMessage r = request(cl, msgOf(kynoplan_gnss_v1_SecureMessage_list_enrollments_tag, 5));
     for (pb_size_t i = 0; i < r.body.enrollments.enrollments_count; i++)
         TEST_ASSERT_EQUAL(memcmp(r.body.enrollments.enrollments[i].key_id.bytes, next.keyId, 8) == 0,
                           r.body.enrollments.enrollments[i].is_caller);
@@ -1532,9 +1623,9 @@ static void test_retransmit_cache_repeats_revoke_and_rotate_without_reexecuting(
 
     // A cached error is repeated too, even though the key exists now.
     PeerClient ghost;
-    expectSecureError(request(cl, revokeMsg(501, ghost.key.keyId)), kynoplan_gnss_v0_ErrorCode_ERROR_UNKNOWN_KEY);
+    expectSecureError(request(cl, revokeMsg(501, ghost.key.keyId)), kynoplan_gnss_v1_ErrorCode_ERROR_UNKNOWN_KEY);
     enroll(ghost.key);
-    expectSecureError(request(cl, revokeMsg(501, ghost.key.keyId)), kynoplan_gnss_v0_ErrorCode_ERROR_UNKNOWN_KEY);
+    expectSecureError(request(cl, revokeMsg(501, ghost.key.keyId)), kynoplan_gnss_v1_ErrorCode_ERROR_UNKNOWN_KEY);
     TEST_ASSERT_NOT_NULL(rig->store.find(ghost.key.keyId));
 
     KeyPair next;
@@ -1548,8 +1639,8 @@ static void test_retransmit_cache_repeats_revoke_and_rotate_without_reexecuting(
     TEST_ASSERT_EQUAL(writes, rig->storage.writes);
 
     // The same request_id with another body is a different request.
-    SecureMessage list = request(cl, msgOf(kynoplan_gnss_v0_SecureMessage_list_enrollments_tag, 500));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_enrollments_tag, list.which_body);
+    SecureMessage list = request(cl, msgOf(kynoplan_gnss_v1_SecureMessage_list_enrollments_tag, 500));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_enrollments_tag, list.which_body);
 }
 
 // ---- review remediation: undecodable steps and secure frames, throttle order and wrap
@@ -1561,9 +1652,9 @@ static void test_oversize_secure_frame_in_session_dropped_silently_and_counted(v
 {
     PeerClient none;
     uint8_t k[16] = {1};
-    TEST_ASSERT_TRUE(none.ch.begin(0x1234, 1, k, k, SecureChannel::Role::CLIENT));
+    TEST_ASSERT_TRUE(none.ch.begin(0x1234, PROTOCOL_VERSION, k, k, SecureChannel::Role::CLIENT));
     feed(oversizeCiphertext(sealed(none, keepAlive(1))));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0);
     TEST_ASSERT_EQUAL_STRING("decode", stage());
 
     PeerClient cl;
@@ -1586,12 +1677,13 @@ static void test_oversize_secure_frame_in_session_dropped_silently_and_counted(v
     TEST_ASSERT_FALSE(engineHolds(cl.kD2c, 16));
 }
 
-// SPEC 3.6 / 6.2: a RevealEnrollment or CompleteEnrollment the codec refuses is a failed step, also when a field exceeds
-// the nanopb buffer (decode, not field_length): 67-byte key, 17-byte nonce, 65-byte signature. The attempt ends as
-// ABORTED and the failure is counted; the answer is Error{MALFORMED} with request_id 0 (undecodable). A 66-byte key
-// still fits the padded nanopb struct (PB_BYTES_ARRAY_T(65) is 68 bytes), so it is refused at field_length with its
-// request_id echoed - and ends the attempt the same way.
-static void test_oversize_reveal_or_complete_ends_attempt_and_counts(void)
+// SPEC 3.6 / 6.4.2: an EnrollBegin or EnrollProof field over its nanopb buffer (67-byte key, 17-byte nonce, 65-byte
+// signature) fails the decode: Error{MALFORMED} with request_id 0 (undecodable), whatever the version, since decode
+// comes first. A 66-byte key still fits the padded nanopb struct (PB_BYTES_ARRAY_T(65) is 68 bytes), so it decodes and
+// is refused at field_length with its request_id echoed - at v1.0 only: the same frame at v0's version 1 is
+// VERSION_UNSUPPORTED (version before field lengths). Nothing is counted or stored: an unauthenticated frame never
+// moves the failure counter.
+static void test_oversize_enrollment_field_malformed_at_decode_or_field_length_nothing_counted(void)
 {
     struct Case {
         pb_size_t tag;
@@ -1599,60 +1691,24 @@ static void test_oversize_reveal_or_complete_ends_attempt_and_counts(void)
         const char *stage;
         uint32_t rid;
     };
-    const Case cases[] = {{kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 66, 16, 0, "field_length", 201},
-                          {kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 67, 16, 0, "decode", 0},
-                          {kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 65, 17, 0, "decode", 0},
-                          {kynoplan_gnss_v0_Frame_complete_enrollment_tag, 0, 0, 65, "decode", 0}};
+    const Case cases[] = {{kynoplan_gnss_v1_Frame_enroll_begin_tag, 66, 16, 0, "field_length", 201},
+                          {kynoplan_gnss_v1_Frame_enroll_begin_tag, 67, 16, 0, "decode", 0},
+                          {kynoplan_gnss_v1_Frame_enroll_begin_tag, 65, 17, 0, "decode", 0},
+                          {kynoplan_gnss_v1_Frame_enroll_proof_tag, 0, 0, 65, "decode", 0}};
+    const EngineState before = engineState();
     for (const Case &c : cases) {
-        freshRig();
-        const uint32_t id = beginAttempt();
-        const Bytes body = c.tag == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ? revealBody(id, c.keyLen, c.nonceLen)
-                                                                                 : completeBody(id, c.sigLen);
+        const Bytes body =
+            c.tag == kynoplan_gnss_v1_Frame_enroll_begin_tag ? enrollBeginBody(c.keyLen, c.nonceLen) : enrollProofBody(c.sigLen);
         feed(rawFrame(c.tag, 201, body));
         TEST_ASSERT_EQUAL_STRING(c.stage, stage());
-        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, c.rid);
-        expectAttemptAborted();
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, c.rid);
     }
-    // With no attempt pending the same frame changes nothing (an unauthenticated frame never moves the counter).
-    freshRig();
-    feed(rawFrame(kynoplan_gnss_v0_Frame_reveal_enrollment_tag, 202, revealBody(1, 67, 16)));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 0);
-    TEST_ASSERT_EQUAL_UINT32(0, rig->store.failureCount());
-}
-
-// SPEC 6.2: a Reveal or Complete refused for its protocol_version or because the device became unavailable is a failed
-// step too; a refused BeginEnrollment is not a step of the pending attempt.
-static void test_reveal_or_complete_refused_for_version_or_availability_ends_attempt(void)
-{
-    const pb_size_t steps[] = {kynoplan_gnss_v0_Frame_reveal_enrollment_tag, kynoplan_gnss_v0_Frame_complete_enrollment_tag};
-    for (pb_size_t tag : steps) {
-        freshRig();
-        const uint32_t id = beginAttempt();
-        const Bytes body = tag == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ? revealBody(id, 65, 16) : completeBody(id, 64);
-        feed(rawFrame(tag, 210, body, 2));
-        Frame f = take();
-        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, f.which_body);
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED, f.body.error.code);
-        expectAttemptAborted();
-
-        freshRig();
-        const uint32_t id2 = beginAttempt();
-        rig->status.value = kynoplan_gnss_v0_Availability_AVAILABILITY_REBROADCAST_MODE;
-        const Bytes body2 = tag == kynoplan_gnss_v0_Frame_reveal_enrollment_tag ? revealBody(id2, 65, 16) : completeBody(id2, 64);
-        feed(rawFrame(tag, 211, body2));
-        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, 211);
-        TEST_ASSERT_EQUAL_STRING("availability", stage());
-        rig->status.value = kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE;
-        expectAttemptAborted();
-    }
-    freshRig();
-    beginAttempt();
-    Frame b = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, 212, 2);
-    b.body.begin_enrollment.client_commitment.size = 32;
-    feed(encode(b));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_VERSION_UNSUPPORTED, take().body.error.code);
-    TEST_ASSERT_TRUE(rig->engine.enrollment().attemptPending());
-    TEST_ASSERT_EQUAL_UINT32(0, rig->store.failureCount());
+    feed(rawFrame(kynoplan_gnss_v1_Frame_enroll_begin_tag, 202, enrollBeginBody(67, 16), 1));
+    TEST_ASSERT_EQUAL_STRING("decode", stage());
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0);
+    feed(rawFrame(kynoplan_gnss_v1_Frame_enroll_begin_tag, 203, enrollBeginBody(66, 16), 1));
+    expectVersionRefused(203);
+    expectSameState(before);
 }
 
 // SPEC 7.4 spacing measured from the last answered Hello, not as a stored deadline: 2^31 + 1 ms after the 2 s window
@@ -1667,7 +1723,7 @@ static void test_hello_spacing_not_stuck_after_2_31_ms_idle(void)
     hello(cl, 2);
     advance(1); // the new Hello started a new window
     feed(helloFrame(cl, 3));
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 3, HELLO_MIN_INTERVAL_MS - 1);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 3, HELLO_MIN_INTERVAL_MS - 1);
 }
 
 // SPEC 7.4/7.5: the Hello rate limits come before the point validation: inside the 2 s spacing and after three failures
@@ -1687,13 +1743,13 @@ static void test_hello_rate_limits_checked_before_point_validation(void)
     hello(cl, 1);
     advance(1);
     feed(offCurve);
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 7, HELLO_MIN_INTERVAL_MS - 1);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 7, HELLO_MIN_INTERVAL_MS - 1);
     TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
     TEST_ASSERT_TRUE(rig->engine.handshakePending());
 
     advance(HELLO_MIN_INTERVAL_MS);
     feed(offCurve); // outside the limits the point is validated
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 7);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
     TEST_ASSERT_EQUAL_STRING("validate_point", stage());
     advance(HELLO_MIN_INTERVAL_MS); // the refused point started the spacing
     for (int i = 0; i < 3; i++) {
@@ -1702,7 +1758,7 @@ static void test_hello_rate_limits_checked_before_point_validation(void)
         advance(HELLO_MIN_INTERVAL_MS);
     }
     feed(offCurve);
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 7, 0);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 7, 0);
     TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
 }
 
@@ -1725,23 +1781,23 @@ static void test_repeated_invalid_point_hellos_rate_limited_not_counted(void)
 
     for (int i = 0; i < 3; i++) {
         feed(offCurve);
-        expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 7);
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
         TEST_ASSERT_EQUAL_STRING("validate_point", stage());
         uint32_t at = 0;
         for (uint32_t t : {1u, HELLO_MIN_INTERVAL_MS / 2, HELLO_MIN_INTERVAL_MS - 1}) {
             advance(t - at);
             at = t;
             feed(offCurve);
-            expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 7, HELLO_MIN_INTERVAL_MS - t);
+            expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 7, HELLO_MIN_INTERVAL_MS - t);
             TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
         }
         advance(HELLO_MIN_INTERVAL_MS - at); // exactly 2 s after the refused point
     }
     feed(offCurve);
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, 7);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
     advance(1);
     feed(helloFrame(cl, 8)); // a valid Hello inside the spacing is refused too
-    expectError(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, 8, HELLO_MIN_INTERVAL_MS - 1);
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 8, HELLO_MIN_INTERVAL_MS - 1);
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
     advance(HELLO_MIN_INTERVAL_MS - 1);
     connect(cl); // four refused points counted nothing
@@ -1762,14 +1818,14 @@ static void test_retransmit_cache_holds_last_4_and_idempotent_requests_reexecute
     connect(cl);
     PeerClient ghosts[5];
     for (int i = 0; i < 5; i++)
-        expectSecureError(request(cl, revokeMsg(600 + i, ghosts[i].key.keyId)), kynoplan_gnss_v0_ErrorCode_ERROR_UNKNOWN_KEY);
+        expectSecureError(request(cl, revokeMsg(600 + i, ghosts[i].key.keyId)), kynoplan_gnss_v1_ErrorCode_ERROR_UNKNOWN_KEY);
     enroll(ghosts[0].key);
     enroll(ghosts[1].key);
     // 601 is still cached; 600 fell out of the 4-entry cache and runs again.
-    expectSecureError(request(cl, revokeMsg(601, ghosts[1].key.keyId)), kynoplan_gnss_v0_ErrorCode_ERROR_UNKNOWN_KEY);
+    expectSecureError(request(cl, revokeMsg(601, ghosts[1].key.keyId)), kynoplan_gnss_v1_ErrorCode_ERROR_UNKNOWN_KEY);
     expectAck(request(cl, revokeMsg(600, ghosts[0].key.keyId)));
 
-    SecureMessage list = msgOf(kynoplan_gnss_v0_SecureMessage_list_enrollments_tag, 610);
+    SecureMessage list = msgOf(kynoplan_gnss_v1_SecureMessage_list_enrollments_tag, 610);
     TEST_ASSERT_EQUAL_UINT32(2, request(cl, list).body.enrollments.enrollments_count);
     enroll(ghosts[2].key);
     TEST_ASSERT_EQUAL_UINT32(3, request(cl, list).body.enrollments.enrollments_count);
@@ -1780,14 +1836,14 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_getCapabilities_answered_for_any_version_with_x1_values);
-    RUN_TEST(test_getAuthorizationStatus_any_version_reports_slots_device_id_and_session);
-    RUN_TEST(test_version_rule_every_other_request_needs_version_1_and_gets_the_range);
+    RUN_TEST(test_getAuthorizationStatus_reports_slots_device_id_lockout_and_session);
+    RUN_TEST(test_version_rule_every_request_but_getCapabilities_needs_v1_0_and_gets_the_range);
     RUN_TEST(test_undecodable_frame_malformed_with_request_id_0_bad_length_echoes_it);
-    RUN_TEST(test_unknown_and_device_to_client_bodies_unsupported_received_error_ignored);
+    RUN_TEST(test_unknown_reserved_and_device_to_client_bodies_unsupported_received_error_ignored);
     RUN_TEST(test_secure_frame_without_session_dropped_silently);
     RUN_TEST(test_nothing_sent_unprompted_by_timers);
     RUN_TEST(test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gnss_allows);
-    RUN_TEST(test_beginEnrollment_not_armed);
+    RUN_TEST(test_enroll_begin_and_proof_refused_without_state_change);
     RUN_TEST(test_read_error_load_retried_from_poll_with_backoff_corrupt_never);
     RUN_TEST(test_factory_reset_tears_down_session_stream_and_handshake_on_next_poll);
     RUN_TEST(test_hello_missing_field_or_invalid_point_malformed_pending_kept_point_starts_spacing);
@@ -1820,8 +1876,7 @@ void setup()
     RUN_TEST(test_retransmit_cache_repeats_revoke_and_rotate_without_reexecuting);
     RUN_TEST(test_retransmit_cache_holds_last_4_and_idempotent_requests_reexecute);
     RUN_TEST(test_oversize_secure_frame_in_session_dropped_silently_and_counted);
-    RUN_TEST(test_oversize_reveal_or_complete_ends_attempt_and_counts);
-    RUN_TEST(test_reveal_or_complete_refused_for_version_or_availability_ends_attempt);
+    RUN_TEST(test_oversize_enrollment_field_malformed_at_decode_or_field_length_nothing_counted);
     RUN_TEST(test_hello_spacing_not_stuck_after_2_31_ms_idle);
     RUN_TEST(test_hello_rate_limits_checked_before_point_validation);
     RUN_TEST(test_unflagged_probe_symbols_resolve_here);

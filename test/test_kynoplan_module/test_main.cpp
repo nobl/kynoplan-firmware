@@ -9,14 +9,18 @@
 //     the GPS and button taps, the link-marker check, setupKynoPlanGnss() (the registration Modules.cpp calls).
 //   - The shared-file hooks it relies on, all behind KYNOPLAN_GNSS_STREAM: PhoneAPI::handleStartConfig() and
 //     PhoneAPI::close() (src/mesh/PhoneAPI.cpp, TYPE_BLE only) -> kynoplanGnssOnBleLinkEvent(); the client-frame hook and
-//     trySendToPhone() in src/mesh/MeshService.cpp; the ButtonThread::runOnce() ownership return
-//     (src/input/ButtonThread.cpp). The CONNECTED event comes from NRF52Bluetooth.cpp onConnect, which native builds do
-//     not compile: the suite reports it through kynoplanGnssOnBleLinkEvent() exactly as onConnect does.
+//     trySendToPhone() in src/mesh/MeshService.cpp; the ButtonThread::runOnce() button hook (src/input/ButtonThread.cpp);
+//     the Router's port-300 ingress gate (src/mesh/Router.cpp). The CONNECTED event comes from NRF52Bluetooth.cpp
+//     onConnect, which native builds do not compile: the suite reports it through kynoplanGnssOnBleLinkEvent() exactly
+//     as onConnect does.
 //   - The suite's module order is production's (Modules.cpp: the optional modules, RoutingModule last).
 //
-// Why (kynoplan-protocol tag contract-v0.1, v0.1.2 editorial wording; firmware module design 1.2, 2.4, 3 row S6, 4):
+// Why (kynoplan-protocol tag contract-v1.0; firmware module design 1.2, 2.4, 3 row S6, 4):
 //   - RISK-001 / design 1.2: the BLE task only copies; decode, crypto and the store run on the main loop.
 //   - SPEC 3.4: only the BLE PhoneAPI's client packets reach the engine (serial and every other source are refused).
+//   - ENR-1 / SPEC 3.4: the contract's non-BLE pre-session rows (KpProtocolVectorsV1.h V1_PRE_SESSION: enrollment,
+//     handshake, capabilities and secure frames on USB serial, an EnrollBegin over LoRa) are dropped at ingress with no
+//     response and no state change, while the same bytes on the BLE PhoneAPI are answered.
 //   - SPEC 3.10 / 5 / 7.4 (review DEF-101): a want_config restart and a ToRadio disconnect end the session but keep the
 //     per-connection Hello throttles (the 3-failure lock and the 2 s spacing), as the BLE connection stays up; only a
 //     new physical connection resets them; a ClientHello no answer could reach costs no crypto; a frame stamped before
@@ -37,7 +41,8 @@
 //     the module has no call path into PositionModule.)
 //   - SPEC 14.7: every session end leaves kynoplanGnssWantsReceiverAwake() false, so GPS.cpp lets the receiver sleep.
 //   - SPEC 9.2 / design 2.4: StartStream wakes a sleeping GPS thread at once (the kick), not at its next 5 s check.
-//   - SPEC 6.2 / design 4: while an enrollment owns the user button, ButtonThread produces no input event.
+//   - SPEC 6.2 (v1: enrollment is over BLE, no button step): the module never owns the user button, so clicks and long
+//     presses keep their normal ButtonThread handling.
 //   - Q1: under CORE_PORTNUMS_ONLY Capabilities still answers, with REBROADCAST_MODE, and Hello is UNAVAILABLE.
 //   - SPEC 14.2: the module reads the three guard markers, so a build without a guard fails to link.
 //   - SPEC 9.6: sendFrame() never pretends: into an exactly full phone queue (which MeshService::sendToPhone() would drop
@@ -45,10 +50,9 @@
 //   - The BLE link state is the BLE PhoneAPI's own: a serial client finishing its config (api_state = STATE_SERIAL) does
 //     not stop the BLE stream.
 //   - SPEC 6.1/6.5: the module's store is NodeDB::factoryReset()'s target, so a reset leaves the module fail-closed.
-//   - SPEC 6.2 step 4 / review DEF-001: through the button tap, a HOLD pressed before the code was shown in full is
-//     ignored (no push, not counted) even when released after it; a HOLD pressed afterwards confirms.
 //
-// Regressions guarded: a decode or reply on the BLE task; a serial, mesh or loopback packet reaching the engine; the
+// Regressions guarded: a decode or reply on the BLE task; a serial, mesh or loopback packet reaching the engine (an
+// enrollment or handshake over USB or LoRa, an answer on USB, a V1_PRE_SESSION row added without a test); the
 // want_config or close hook removed, swapped or applied to non-BLE transports; a config restart or ToRadio disconnect
 // that resets the Hello throttles, or a new connection that does not; Hello crypto for an unreachable answer; a lost
 // cross-task wake; a frame stamped at delivery instead of ingress; a send reported done that was not queued; the
@@ -56,8 +60,8 @@
 // that sends unsolicited port-300 frames; a sample sent into an occupied phone queue or displacing a mesh packet;
 // dropped_total off by one; a frame "sent" into a full queue (lost uncounted, counter spent); the link tied to the global
 // api_state; the store not registered as the factory-reset target; any mesh-side effect of a stream; the
-// wantsAwake mirror not cleared on teardown; the kick lost; the ButtonThread hook not returning while owned; a
-// rebroadcast mode silencing the module; an early press confirming (or counted) on the module path.
+// wantsAwake mirror not cleared on teardown; the kick lost; the module claiming the user button; a rebroadcast mode
+// silencing the module.
 //
 // Known limitation, pinned so a change is noticed: the phone queue is shared and close() does not flush it (a purge
 // would race the BLE task's unlocked dequeue, review RISK-102), so a response still unread at a close reaches
@@ -232,6 +236,7 @@ static void stockClientControl(void (*whileConnected)())
 #include "modules/optional/KynoPlanGnss/KynoPlanGnss.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
 #include "support/FakeGpsSerial.h"
+#include "support/KpProtocolVectorsV1.h"
 #include "support/KynoPlanTestClient.h"
 #include <memory>
 #include <string>
@@ -241,8 +246,8 @@ typedef kptest::Client KpClient; // Arduino has a Client of its own
 using kptest::decode;
 using kptest::encode;
 using kptest::frameOf;
-typedef kynoplan_gnss_v0_SecureMessage SecureMessage;
-typedef kynoplan_gnss_v0_StreamSample Sample;
+typedef kynoplan_gnss_v1_SecureMessage SecureMessage;
+typedef kynoplan_gnss_v1_StreamSample Sample;
 
 extern ButtonThread *UserButtonThread;
 
@@ -388,7 +393,7 @@ static void feedEpoch()
 
 static Sample expectSample(const SecureMessage &m)
 {
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_SecureMessage_sample_tag, m.which_body, "expected a StreamSample");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_SecureMessage_sample_tag, m.which_body, "expected a StreamSample");
     return m.body.sample;
 }
 
@@ -451,17 +456,17 @@ void test_module_reads_the_guard_markers_and_starts_available(void)
     TEST_ASSERT_NOT_NULL(kpProbeModuleRunOnce);
     TEST_ASSERT_TRUE(kpModule->markersOkForTest());
     client.reset(new KpClient(deviceSend, deviceRecv));
-    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 7));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, caps.which_body);
+    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 7));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, caps.which_body);
     TEST_ASSERT_EQUAL_UINT32(7, caps.request_id);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
 }
 
 // Design 1.2: on the BLE path the module only copies the frame. Nothing is decoded or answered until runOnce(), even for
 // a frame the codec would refuse; then exactly one answer arrives.
 void test_ble_task_path_only_fills_the_mailbox(void)
 {
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 11))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 11))));
     writePacket(*ble, port300Packet(Bytes{0xFF, 0xFF, 0xFF}));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, kpModule->mailboxDepthForTest(), "both frames wait in the mailbox");
     TEST_ASSERT_EQUAL(RejectStage::NONE, kpModule->engineForTest().lastRejectStage());
@@ -470,12 +475,12 @@ void test_ble_task_path_only_fills_the_mailbox(void)
     kpModule->runOnceForTest();
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
     kptest::Frame caps = decode(deviceRecv());
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, caps.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, caps.which_body);
     TEST_ASSERT_EQUAL_UINT32(11, caps.request_id);
     kpModule->runOnceForTest();
     kptest::Frame err = decode(deviceRecv());
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, err.which_body);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED, err.body.error.code);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, err.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, err.body.error.code);
     TEST_ASSERT_EQUAL(RejectStage::DECODE, kpModule->engineForTest().lastRejectStage());
     TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
 }
@@ -486,7 +491,7 @@ void test_ble_task_path_only_fills_the_mailbox(void)
 // mesh sender's copy reaches the phone.
 void test_non_ble_transports_and_non_client_sources_are_refused(void)
 {
-    const Bytes caps = encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 12));
+    const Bytes caps = encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 12));
     TestPhone &serial = newExtraPhone(false);
     connectPhone(serial);
     writePacket(serial, port300Packet(caps));
@@ -514,7 +519,160 @@ void test_non_ble_transports_and_non_client_sources_are_refused(void)
     runModule();
     pump(*ble);
     TEST_ASSERT_EQUAL_UINT32(1, kynoFrames.size());
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, decode(kynoFrames.front()).which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, decode(kynoFrames.front()).which_body);
+}
+
+/// What a dropped frame must leave as it was: the persisted store image and the store's counters.
+struct StoreSnapshot {
+    Bytes image;
+    bool exists;
+    size_t slots;
+    uint32_t failures;
+};
+
+static StoreSnapshot snapshotStore()
+{
+    return {storage->data, storage->exists, kpModule->storeForTest().slotsUsed(), kpModule->storeForTest().failureCount()};
+}
+
+/// The vectors' client_static key (V1_HANDSHAKE key_id) in a slot, so the fixture ClientHello names an enrolled key.
+static void seedFixtureClient()
+{
+    EnrollmentSlot s = {};
+    memcpy(s.clientPublicKey, V1KEY0_PUBLIC_KEY, ENROLL_PUBKEY_LEN);
+    memcpy(s.keyId, V1_HANDSHAKE.keyId.data, ENROLL_KEY_ID_LEN);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(s, false));
+}
+
+static Bytes rowFrame(const KpV1PreSession &row)
+{
+    return Bytes(row.inputFrame.data, row.inputFrame.data + row.inputFrame.size);
+}
+
+static size_t usbRowsDropped = 0;
+static size_t loraRowsDropped = 0;
+
+/// ENR-1: the row's bytes never reached the mailbox (the BLE ingress tap was not called), so the engine decoded,
+/// answered and stored nothing: no response on any PhoneAPI, nothing in toPhoneQueue, the store byte-identical.
+static void expectNeverReachedTheEngine(const KpV1PreSession &row, const StoreSnapshot &before, TestPhone *other)
+{
+    const char *what = row.name;
+    TEST_ASSERT_EQUAL_MESSAGE(KP_V1_RESPONSE_DROP, row.response, what);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("ingress", row.stage, what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->mailboxDepthForTest(), what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->fullDropsForTest(), what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->linkDownDropsForTest(), what);
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().lastRejectStage() == RejectStage::NONE, what);
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().handshakePending(), what);
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), what);
+    TEST_ASSERT_EQUAL_MESSAGE(0, drainPhoneQueue(), what);
+    if (other)
+        pump(*other);
+    pump(*ble);
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), what);
+    TEST_ASSERT_EQUAL_MESSAGE(0, meshFrames.size(), what);
+    TEST_ASSERT_TRUE_MESSAGE(before.image == storage->data && before.exists == storage->exists, what);
+    TEST_ASSERT_EQUAL_MESSAGE(before.slots, kpModule->storeForTest().slotsUsed(), what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(before.failures, kpModule->storeForTest().failureCount(), what);
+    if (row.transport == KP_V1_TRANSPORT_USB)
+        usbRowsDropped++;
+    else
+        loraRowsDropped++;
+}
+
+/// A LoRa frame from another node to us, as heard off the air, carrying `frame` on `port`.
+static meshtastic_MeshPacket loraFrame(const Bytes &frame, uint32_t port, PacketId id)
+{
+    meshtastic_MeshPacket p = makeDecoded(REMOTE_NODE, LOCAL_NODE, (meshtastic_PortNum)port, frame.size());
+    memcpy(p.decoded.payload.bytes, frame.data(), frame.size());
+    p.id = id;
+    p.hop_limit = p.hop_start = 3;
+    p.want_ack = true;
+    p.decoded.has_bitfield = true;
+    p.decoded.bitfield = BITFIELD_OK_TO_MQTT_MASK;
+    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    return channelEncode(p);
+}
+
+// ENR-1 (SPEC 3.4): port 300 is considered only from the BLE PhoneAPI. The contract's exact non-BLE pre-session rows
+// (KpProtocolVectorsV1.h V1_PRE_SESSION, stage "ingress": EnrollBegin, EnrollProof, ClientHello, GetCapabilities and
+// a secure envelope on USB serial; EnrollBegin over LoRa) are dropped before any routing or state change, with no
+// response: a serial PhoneAPI's frame never reaches the BLE ingress tap, and the LoRa frame is refused by the Router
+// gate before PacketHistory, ACK or relay (a port-301 control with the same bytes does enter PacketHistory). For a
+// secure envelope "no response" proves nothing by itself; the empty mailbox and the untouched engine do. Then the same
+// USB bytes on the BLE PhoneAPI reach the engine and are answered, so each drop is attributable to the transport. Every
+// non-BLE row of the table is exercised (5 USB + 1 LoRa). Guards a serial or mesh path into the engine (an enrollment
+// or handshake over USB or LoRa), an answer on USB, and a table row added without a test.
+void test_enr1_non_ble_pre_session_rows_are_dropped_at_ingress(void)
+{
+    seedFixtureClient();
+    usbRowsDropped = loraRowsDropped = 0;
+    size_t nonBleRows = 0;
+    PacketId id = 0x7E000001;
+    TestPhone &serial = newExtraPhone(false);
+    connectPhone(serial);
+    kynoFrames.clear();
+    meshFrames.clear();
+    for (const KpV1PreSession &row : V1_PRE_SESSION) {
+        if (row.transport == KP_V1_TRANSPORT_BLE)
+            continue;
+        nonBleRows++;
+        const StoreSnapshot before = snapshotStore();
+        if (row.transport == KP_V1_TRANSPORT_USB) {
+            writePacket(serial, port300Packet(rowFrame(row)));
+            expectNeverReachedTheEngine(row, before, &serial);
+        } else if (row.transport == KP_V1_TRANSPORT_LORA) {
+            pipelineRadio->reset();
+            pipelineRouting->reset();
+            const meshtastic_MeshPacket p = loraFrame(rowFrame(row), KYNOPLAN_GNSS_PORTNUM, id++);
+            runPipelineIngress(p);
+            TEST_ASSERT_FALSE_MESSAGE(pipelineRouter->historyContains(&p), "dropped before PacketHistory");
+            TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
+            TEST_ASSERT_EQUAL_UINT32(0, pipelineRouting->ackCalls);
+            TEST_ASSERT_EQUAL(0, pipelineRouter->pendingCount());
+            expectNeverReachedTheEngine(row, before, &serial);
+
+            const meshtastic_MeshPacket control = loraFrame(rowFrame(row), KYNOPLAN_GNSS_PORTNUM + 1, id++);
+            runPipelineIngress(control);
+            TEST_ASSERT_TRUE_MESSAGE(pipelineRouter->historyContains(&control), "control: port 301 is routed");
+            drainPhoneQueue();
+        } else {
+            TEST_FAIL_MESSAGE(row.name); // a transport this test does not know
+        }
+    }
+    TEST_ASSERT_EQUAL_MESSAGE(5, usbRowsDropped, "every USB row of V1_PRE_SESSION");
+    TEST_ASSERT_EQUAL_MESSAGE(1, loraRowsDropped, "every LoRa row of V1_PRE_SESSION");
+    TEST_ASSERT_EQUAL_MESSAGE(6, nonBleRows, "the table's non-BLE rows");
+
+    // Counterpart: the same USB bytes on the BLE PhoneAPI reach the engine.
+    deleteExtraPhone();
+    connectPhone(*ble);
+    kynoFrames.clear();
+    size_t onBle = 0;
+    for (const KpV1PreSession &row : V1_PRE_SESSION) {
+        if (row.transport != KP_V1_TRANSPORT_USB)
+            continue;
+        writePacket(*ble, port300Packet(rowFrame(row)));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->mailboxDepthForTest(), row.name);
+        runModule();
+        onBle++;
+        if (strcmp(row.name, "secure_on_usb") == 0) {
+            expectNoKynoFrame("no session: a secure frame is dropped silently");
+            continue;
+        }
+        const kptest::Frame r = decode(deviceRecv());
+        if (strcmp(row.name, "get_capabilities_on_usb") == 0) {
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, r.which_body);
+            TEST_ASSERT_EQUAL_UINT32(0x3d, r.request_id);
+        } else if (strcmp(row.name, "client_hello_on_usb") == 0) {
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, r.which_body, row.name);
+        } else {
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_error_tag, r.which_body, row.name);
+            TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, r.body.error.code, row.name);
+        }
+    }
+    TEST_ASSERT_EQUAL(5, onBle);
 }
 
 /// Three ClientAuth failures on this connection: the per-connection throttle (7.4) refuses the next Hello.
@@ -523,13 +681,13 @@ static void exhaustHelloThrottle()
     Time::advanceTestMillis(HELLO_MIN_INTERVAL_MS + 1); // past the 2 s spacing of the session's own Hello
     for (int i = 0; i < 3; i++) {
         kptest::Frame dc = client->hello();
-        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body);
-        kptest::Frame a = frameOf(kynoplan_gnss_v0_Frame_client_auth_tag, ++client->rid);
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body);
+        kptest::Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, ++client->rid);
         a.body.client_auth.session_id = dc.body.device_challenge.session_id ^ 1;
         a.body.client_auth.client_signature.size = 64;
         kptest::Frame r = client->request(a);
-        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, r.which_body);
-        TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_AUTH_FAILED, r.body.error.code);
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, r.body.error.code);
         Time::advanceTestMillis(HELLO_MIN_INTERVAL_MS + 1);
     }
 }
@@ -537,8 +695,8 @@ static void exhaustHelloThrottle()
 static void expectHelloRateLimited(const char *why)
 {
     kptest::Frame r = client->hello();
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_error_tag, r.which_body, why);
-    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, why);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_error_tag, r.which_body, why);
+    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, why);
     Time::advanceTestMillis(HELLO_MIN_INTERVAL_MS + 1);
 }
 
@@ -551,7 +709,7 @@ void test_want_config_ends_the_session_and_keeps_the_throttle(void)
     connectPhone(*ble);
     runModule();
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "want_config must end the session");
-    client->sendSecure(client->msgOf(kynoplan_gnss_v0_SecureMessage_keep_alive_tag));
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_keep_alive_tag));
     expectNoKynoFrame("a frame of the ended session is dropped silently");
 
     exhaustHelloThrottle();
@@ -565,7 +723,7 @@ static void sendHelloOnly(KpClient &cl)
 {
     kptest::KeyPair eph;
     eph.generate();
-    kptest::Frame f = frameOf(kynoplan_gnss_v0_Frame_client_hello_tag, ++cl.rid);
+    kptest::Frame f = frameOf(kynoplan_gnss_v1_Frame_client_hello_tag, ++cl.rid);
     auto &h = f.body.client_hello;
     h.key_id.size = 8;
     memcpy(h.key_id.bytes, cl.key.keyId, 8);
@@ -573,7 +731,7 @@ static void sendHelloOnly(KpClient &cl)
     memcpy(h.client_ephemeral_key.bytes, eph.pub, 65);
     h.client_nonce.size = 16;
     memset(h.client_nonce.bytes, 0x5A, 16);
-    h.client_version_max = 1;
+    h.client_version_max = PROTOCOL_VERSION;
     writePacket(*ble, port300Packet(encode(f)));
 }
 
@@ -591,20 +749,20 @@ void test_todisconnect_ends_the_session_and_keeps_the_throttles(void)
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "a ToRadio disconnect must end the session");
     connectPhone(*ble);
     kptest::Frame r = client->hello();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, r.which_body);
-    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the lock survives it");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the lock survives it");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, r.body.error.retry_after_ms, "still 'reconnect required'");
 
     physicalConnect(); // a real reconnect clears the lock; then the spacing alone
     connectPhone(*ble);
     kptest::Frame dc = client->hello();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body);
     Time::advanceTestMillis(500);
     disconnectPhone(*ble);
     connectPhone(*ble);
     r = client->hello();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, r.which_body);
-    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the spacing survives it");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the spacing survives it");
     TEST_ASSERT_EQUAL_UINT32(HELLO_MIN_INTERVAL_MS - 500, r.body.error.retry_after_ms);
 }
 
@@ -647,16 +805,16 @@ void test_no_hello_crypto_while_the_link_is_down(void)
 
     connectPhone(*ble);
     kptest::Frame dc = client->hello();
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_device_challenge_tag, dc.which_body,
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body,
                                      "control: no spacing was started by the unanswerable Hello");
 }
 
 // SPEC 3.10: a frame that arrived before a link event is discarded, not answered on the new link.
 void test_frame_from_an_old_link_generation_is_dropped(void)
 {
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 21))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 21))));
     connectPhone(*ble); // want_config lands before the module ran
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 22))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 22))));
     runModule();
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->staleDropsForTest());
     kptest::Frame caps = decode(deviceRecv());
@@ -664,121 +822,62 @@ void test_frame_from_an_old_link_generation_is_dropped(void)
     expectNoKynoFrame("the stale frame got no answer");
 }
 
-static void hold()
+/// A HOLD through the button tap ButtonThread calls, on the module's clock: press, the 1000 ms TICK, release. In v1 no
+/// transaction exists, so the module claims none of the edges.
+static void holdThroughTap()
 {
     const uint32_t t = Time::getMillis();
-    kynoplanGnssOnButton(true, t);
-    kynoplanGnssOnButton(false, t + 1500);
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t), "the press is not claimed");
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t + HOLD_TICK_MS), "the HOLD tick is not claimed");
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(false, t + 1500), "the release is not claimed");
+    runModule();
 }
 
-/// Runs the module in 50 ms steps until `done()` holds (at most `maxMs`), so the signal player and timers advance.
-template <typename Pred> static void runModuleUntil(Pred done, uint32_t maxMs)
+static uint32_t startStream();
+
+/// beforeEnqueueForTest_ hook: the BLE task restarts the config between linkUp() and the enqueue of the first frame.
+static void configRestartsDuringTheFirstSend()
 {
-    for (uint32_t t = 0; !done() && t < maxMs; t += 50) {
-        Time::advanceTestMillis(50);
-        runModule();
+    KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr; // once
+    wantConfig(*ble);
+}
+
+/// Stream running with one sample held back by a mesh packet in the phone queue; then StopStream, which hands the
+/// sample off and sends STOPPED in the same runOnce(). Returns the port-300 frames the phone read.
+static size_t stopStreamWithAPendingSample(PacketId meshId, void (*hook)())
+{
+    startStream();
+    pipelineService->sendToPhone(meshPacketForPhone(meshId));
+    feedEpoch();
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().stream().hasPending(), "test premise: held back by the queue");
+    KynoPlanGnssModule::beforeEnqueueForTest_ = hook;
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
+    KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
+    pump(*ble);
+    const size_t n = kynoFrames.size();
+    while (!kynoFrames.empty()) {
+        client->open(kynoFrames.front());
+        kynoFrames.pop_front();
     }
-    TEST_ASSERT_TRUE_MESSAGE(done(), "condition not reached while running the module");
+    return n;
 }
 
-/// DEF-001: a confirming HOLD counts only when pressed after the code has been shown in full once.
-static void runUntilCodeShown()
+// SPEC 5 / design 1.2: every send checks in linkUp() that no link event has happened since the engine was last told.
+// StopStream sends twice in one runOnce() (the pending sample, then STOPPED); a want_config the BLE task delivers
+// during the first send bumps the link generation the main loop has not yet seen, so the second frame is never sealed
+// or queued. Control: on an unchanged link both frames reach the phone.
+void test_send_after_an_unseen_config_restart_is_dropped(void)
 {
-    runModuleUntil([] { return kpModule->engineForTest().enrollment().codeShown(); }, 30000);
-}
-
-/// 6.2 steps 0-3 through the button tap and BLE: armed, Begin, Reveal; the code is showing. A normal arming takes
-/// Begin only HOLD_TWICE_WINDOW_MS after its HOLD (DEF-001), so the client waits that long first, as the app retries.
-/// Returns the ms from the Reveal (now) until the code has been shown in full once when nothing stalls.
-static uint32_t enrollUntilWaitingForConfirmation(KpClient &cl)
-{
-    hold();
-    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, kpModule->engineForTest().enrollment().state());
-    const uint32_t armedAt = Time::getMillis(); // hold() hands the release to the tap without advancing the clock
-    runModuleUntil([armedAt] { return Time::getMillis() - armedAt >= HOLD_TWICE_WINDOW_MS; }, HOLD_TWICE_WINDOW_MS + 100);
-    uint8_t sasNonce[16];
-    for (int i = 0; i < 16; i++)
-        sasNonce[i] = (uint8_t)(0x30 + i);
-    const char *label = "pixel";
-    kptest::Frame b = frameOf(kynoplan_gnss_v0_Frame_begin_enrollment_tag, ++cl.rid);
-    b.body.begin_enrollment.client_commitment.size = 32;
-    TEST_ASSERT_TRUE(enrollCommitment(cl.key.pub, sasNonce, (const uint8_t *)label, strlen(label), false,
-                                      b.body.begin_enrollment.client_commitment.bytes));
-    strcpy(b.body.begin_enrollment.label, label);
-    kptest::Frame pending = cl.request(b);
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_enrollment_pending_tag, pending.which_body);
-    kptest::Frame r = frameOf(kynoplan_gnss_v0_Frame_reveal_enrollment_tag, ++cl.rid);
-    r.body.reveal_enrollment.enrollment_id = pending.body.enrollment_pending.enrollment_id;
-    r.body.reveal_enrollment.client_public_key.size = 65;
-    memcpy(r.body.reveal_enrollment.client_public_key.bytes, cl.key.pub, 65);
-    r.body.reveal_enrollment.client_sas_nonce.size = 16;
-    memcpy(r.body.reveal_enrollment.client_sas_nonce.bytes, sasNonce, 16);
-    kptest::Frame waiting = cl.request(r);
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, waiting.which_body);
-    TEST_ASSERT_EQUAL(Enrollment::State::WAIT_CONFIRM, kpModule->engineForTest().enrollment().state());
-    const ComparisonCode code = comparisonCode(cl.key.pub, kpModule->storeForTest().identityPublic(), sasNonce,
-                                               pending.body.enrollment_pending.device_nonce.bytes, false);
-    return SignalPlayer::codeCycleMs(code.first, code.second) - CODE_CYCLE_PAUSE_MS;
-}
-
-// SPEC 5 / design 1.2: every send checks that no link event has happened since the engine was last told. The CONFIRMED
-// push comes from the button hook, so it can follow a want_config the main loop has not yet processed: it must not
-// reach the phone. Control: the same confirmation on an unchanged link is pushed.
-void test_confirmed_push_after_an_unseen_config_restart_is_dropped(void)
-{
-    client.reset(new KpClient(deviceSend, deviceRecv));
-    enrollUntilWaitingForConfirmation(*client);
-    runUntilCodeShown();
-    wantConfig(*ble); // the BLE task bumped the generation; runOnce() has not run
-    hold();
-    TEST_ASSERT_EQUAL(Enrollment::State::CONFIRMED, kpModule->engineForTest().enrollment().state());
-    TEST_ASSERT_TRUE(pump(*ble));
-    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "a push after an unseen link event must be dropped");
+    enrolledClient();
+    TEST_ASSERT_EQUAL_MESSAGE(2, stopStreamWithAPendingSample(0x6700, nullptr), "control: the sample and STOPPED");
+    TEST_ASSERT_EQUAL_MESSAGE(1, stopStreamWithAPendingSample(0x6701, configRestartsDuringTheFirstSend),
+                              "only the frame queued before the unseen link event");
     runModule();
-    TEST_ASSERT_EQUAL(Enrollment::State::IDLE, kpModule->engineForTest().enrollment().state());
-
-    Time::advanceTestMillis(ENDED_STATUS_SHOWN_MS + 1);
-    enrollUntilWaitingForConfirmation(*client);
-    runUntilCodeShown();
-    hold();
-    kptest::Frame push = decode(deviceRecv());
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v0_Frame_authorization_status_tag, push.which_body, "control: pushed");
-    TEST_ASSERT_EQUAL_UINT32(0, push.request_id);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_CONFIRMED,
-                      push.body.authorization_status.enrollment_state);
-}
-
-// Review DEF-001 at module level, through the button tap ButtonThread calls (kynoplanGnssOnButton) and the module's own
-// clock: a HOLD pressed 500 ms before the code has been shown in full and released 1000 ms after it is a valid HOLD
-// gesture, but its press came too early, so it confirms nothing, pushes nothing and is not counted as a failure (the
-// owner rule: an early press is ignored, never penalised); the attempt goes on. A HOLD pressed after codeShown() then
-// confirms and pushes CONFIRMED. Guards the module path feeding the engine a press time other than its press edge.
-void test_early_press_through_the_button_tap_confirms_nothing_a_later_one_confirms(void)
-{
-    client.reset(new KpClient(deviceSend, deviceRecv));
-    const uint32_t shownIn = enrollUntilWaitingForConfirmation(*client);
-    const uint32_t revealAt = Time::getMillis();
-    runModuleUntil([revealAt, shownIn] { return Time::getMillis() - revealAt >= shownIn - 500; }, shownIn);
-    TEST_ASSERT_FALSE(kpModule->engineForTest().enrollment().codeShown());
-    const uint32_t pressedAt = Time::getMillis();
-    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssOnButton(true, pressedAt), "the attempt owns the button");
-    runModuleUntil([pressedAt] { return Time::getMillis() - pressedAt >= 1500; }, 1500);
-    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().enrollment().codeShown(), "test premise: released after the code");
-    kynoplanGnssOnButton(false, Time::getMillis());
-    runModule();
-    TEST_ASSERT_EQUAL(Enrollment::State::WAIT_CONFIRM, kpModule->engineForTest().enrollment().state());
-    expectNoKynoFrame("an early press pushes nothing");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->storeForTest().failureCount(), "an early press is not a failure");
-
-    Time::advanceTestMillis(1000);
-    runModule();
-    hold();
-    TEST_ASSERT_EQUAL(Enrollment::State::CONFIRMED, kpModule->engineForTest().enrollment().state());
-    const kptest::Frame push = decode(deviceRecv());
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_authorization_status_tag, push.which_body);
-    TEST_ASSERT_EQUAL_UINT32(0, push.request_id);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_EnrollmentState_ENROLLMENT_STATE_CONFIRMED,
-                      push.body.authorization_status.enrollment_state);
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "the restart then ends the session");
+    expectNoKynoFrame("nothing follows on the new link");
 }
 
 static void stockClientActivity()
@@ -787,14 +886,13 @@ static void stockClientActivity()
         feedEpoch();
         runModule();
     }
-    hold(); // the owner arms enrollment; an arming is never announced
-    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, kpModule->engineForTest().enrollment().state());
+    holdThroughTap(); // a long press of the user button is never announced on port 300
     Time::advanceTestMillis(SESSION_TIMEOUT_MS + 1);
     runModule();
 }
 
 // SPEC 3.8: no port-300 frame is ever unsolicited outside a session. Runs the flag-independent control with the module
-// live: epochs, an arming and time passing produce nothing for a stock client.
+// live: epochs, a long press and time passing produce nothing for a stock client.
 void test_stock_ble_client_never_receives_a_port300_frame(void)
 {
     delete ble; // the stock client is the only one
@@ -807,7 +905,7 @@ void test_stock_ble_client_never_receives_a_port300_frame(void)
 // did not read before it went away reaches the next client. Pinned so a fix (or a regression into more) is noticed.
 void test_unread_answer_outlives_a_close_known_limitation(void)
 {
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 31))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 31))));
     runModule();
     disconnectPhone(*ble);
     TestPhone &next = newExtraPhone(true);
@@ -819,8 +917,8 @@ void test_unread_answer_outlives_a_close_known_limitation(void)
 static uint32_t startStream()
 {
     SecureMessage st = client->startStream(1000);
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_stream_status_tag, st.which_body);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STARTING, st.body.stream_status.state);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, st.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STARTING, st.body.stream_status.state);
     return st.body.stream_status.stream_id;
 }
 
@@ -872,7 +970,7 @@ void test_full_phone_queue_is_never_displaced_and_the_lost_sample_is_counted(voi
     feedEpoch();
     runModule();
     TEST_ASSERT_TRUE(kpModule->engineForTest().stream().hasPending());
-    client->sendSecure(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
     TEST_ASSERT_FALSE(kpModule->engineForTest().wantsReceiverAwake());
     pump(*ble);
     TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS, meshFrames.size());
@@ -881,9 +979,9 @@ void test_full_phone_queue_is_never_displaced_and_the_lost_sample_is_counted(voi
     TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "neither the hand-off nor the status fitted");
 
     // The client's retry: the frozen status, on the very next d2c counter (open() checks counter + 1).
-    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_SecureMessage_stream_status_tag, st.which_body);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
+    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, st.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
     TEST_ASSERT_EQUAL_UINT32(1, st.body.stream_status.last_seq);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, st.body.stream_status.dropped_total, "the sample that did not fit is counted");
 }
@@ -901,8 +999,8 @@ void test_serial_client_config_does_not_stop_the_ble_stream(void)
     runModule();
     const Sample s = expectSample(client->open(deviceRecv()));
     TEST_ASSERT_EQUAL_UINT32(1, s.seq);
-    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v0_SecureMessage_get_stream_status_tag));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STREAMING, st.body.stream_status.state);
+    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STREAMING, st.body.stream_status.state);
 }
 
 // SPEC 6.1/6.5 wiring: start() registers the module's store as NodeDB::factoryReset()'s target, so a factory reset
@@ -915,8 +1013,8 @@ void test_factory_reset_reaches_the_module_store(void)
     runModule();
     TEST_ASSERT_FALSE_MESSAGE(kpModule->storeForTest().hasIdentity(), "the module's store is the factory-reset target");
     TEST_ASSERT_FALSE(kpModule->storeForTest().available());
-    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 51));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_UNSPECIFIED, caps.body.capabilities.availability);
+    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 51));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED, caps.body.capabilities.availability);
 }
 
 struct MeshEffects {
@@ -1006,7 +1104,7 @@ void test_every_teardown_leaves_the_receiver_free(void)
         TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssWantsReceiverAwake(), "a stream keeps the receiver awake");
         switch (how) {
         case Teardown::END_SESSION:
-            client->secureRequest(client->msgOf(kynoplan_gnss_v0_SecureMessage_end_session_tag));
+            client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_end_session_tag));
             break;
         case Teardown::WANT_CONFIG:
             wantConfig(*ble);
@@ -1051,9 +1149,11 @@ void test_stream_start_kicks_the_sleeping_gps_thread(void)
 
 struct EventCounter {
     int events = 0;
-    int onEvent(const InputEvent *)
+    input_broker_event last = INPUT_BROKER_NONE;
+    int onEvent(const InputEvent *e)
     {
         events++;
+        last = e->inputEvent;
         return 0;
     }
 };
@@ -1083,12 +1183,29 @@ static int clickUserButton(ButtonThread &bt, uint8_t pin)
     return counter.events;
 }
 
-// SPEC 6.2 / design 4: while the enrollment owns the user button, ButtonThread::runOnce() returns before OneButton's
-// events reach anything (SEND_PING, GPS toggle, shutdown, ...). Control: the same click with nothing armed is an event.
-// UserButtonThread and the test's ButtonThread are put back in tearDown, also after a failed assertion (review TEST-104).
-void test_enrollment_owns_the_user_button(void)
+/// A long press with the real OneButton logic: held until the long-press event arrives or well past its press time.
+static EventCounter longPressUserButton(ButtonThread &bt, uint8_t pin, uint32_t pressMs)
+{
+    EventCounter counter;
+    CallbackObserver<EventCounter, const InputEvent *> obs(&counter, &EventCounter::onEvent);
+    obs.observe(&bt);
+    digitalWrite(pin, HIGH);
+    pollButtonFor(bt, pressMs + 1000, [&counter] { return counter.events > 0; });
+    digitalWrite(pin, LOW);
+    pollButtonFor(bt, 50, [] { return false; });
+    obs.unobserve(&bt);
+    return counter;
+}
+
+// v1 (SPEC 6.2: enrollment is over BLE, no button step): the module never owns the user button. The button tap
+// ButtonThread::runOnce() consults (kynoplanGnssOnButton) returns false on the press, at the HOLD tick and on the
+// release, so ButtonThread's hook never swallows an event: after a HOLD a click is still an input event, and a long
+// press reaches the normal long-press handling. Guards a module that claims the button and silences SEND_PING, the GPS
+// toggle or shutdown. UserButtonThread and the test's ButtonThread are put back in tearDown (review TEST-104).
+void test_user_button_is_never_owned(void)
 {
     constexpr uint8_t PIN = 40;
+    constexpr uint16_t LONG_PRESS_MS = 300; // far below longLongPressTime (3900 ms): one long-press event only
     testButton = new ButtonThread("UserButton");
     savedUserButton = UserButtonThread;
     UserButtonThread = testButton;
@@ -1096,14 +1213,19 @@ void test_enrollment_owns_the_user_button(void)
     cfg.activeLow = false;
     cfg.activePullup = false;
     cfg.singlePress = INPUT_BROKER_USER_PRESS;
-    cfg.longPressTime = 60000;
+    cfg.longPress = INPUT_BROKER_ALT_LONG;
+    cfg.longPressTime = LONG_PRESS_MS;
     testButton->initButton(cfg);
     digitalWrite(PIN, LOW);
 
-    TEST_ASSERT_EQUAL_MESSAGE(1, clickUserButton(*testButton, PIN), "control: an unowned click is an input event");
-    hold();
-    TEST_ASSERT_EQUAL(Enrollment::State::ARMED, kpModule->engineForTest().enrollment().state());
-    TEST_ASSERT_EQUAL_MESSAGE(0, clickUserButton(*testButton, PIN), "an owned button produces no input event");
+    TEST_ASSERT_EQUAL_MESSAGE(1, clickUserButton(*testButton, PIN), "control: a click is an input event");
+    holdThroughTap();
+    expectNoKynoFrame("a HOLD is never announced");
+    TEST_ASSERT_EQUAL_MESSAGE(1, clickUserButton(*testButton, PIN), "after a HOLD a click is still an input event");
+    const EventCounter lp = longPressUserButton(*testButton, PIN, LONG_PRESS_MS);
+    TEST_ASSERT_EQUAL_MESSAGE(1, lp.events, "a long press reaches ButtonThread's long-press handling");
+    TEST_ASSERT_EQUAL_MESSAGE(INPUT_BROKER_ALT_LONG, lp.last, "as the configured long-press event");
+    expectNoKynoFrame("nothing is announced on port 300");
 }
 
 // Q1: under CORE_PORTNUMS_ONLY the BLE client's request still reaches the module, which reports REBROADCAST_MODE and
@@ -1112,12 +1234,12 @@ void test_core_portnums_only_answers_rebroadcast_mode(void)
 {
     config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
     enrolledClient(false);
-    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 41));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, caps.which_body);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_REBROADCAST_MODE, caps.body.capabilities.availability);
+    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 41));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, caps.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_REBROADCAST_MODE, caps.body.capabilities.availability);
     kptest::Frame r = client->hello();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_error_tag, r.which_body);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_ErrorCode_ERROR_UNAVAILABLE, r.body.error.code);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, r.body.error.code);
 }
 
 // Review DEF-106: under KNOWN_ONLY the Router drops the client's packet (from 0 is no known node) in perhapsDecode(),
@@ -1126,10 +1248,10 @@ void test_known_only_answers_capabilities_and_handshake(void)
 {
     config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
     enrolledClient(false);
-    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 42));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v0_Frame_capabilities_tag, caps.which_body);
+    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 42));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, caps.which_body);
     TEST_ASSERT_EQUAL_UINT32(42, caps.request_id);
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
     client->connect(kpModule->storeForTest().identityPublic());
     TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
 }
@@ -1150,7 +1272,7 @@ class DeferralProbe : public MeshModule
         if (fired)
             return ProcessMessage::CONTINUE;
         fired = true;
-        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 61))));
+        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 61))));
         deferred = pipelineRouter->deferredLocalPending();
         wantConfig(*ble);
         return ProcessMessage::CONTINUE;
@@ -1180,7 +1302,7 @@ void test_deferred_delivery_keeps_the_ingress_link_generation(void)
     runModule();
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->staleDropsForTest());
     expectNoKynoFrame("a frame of the old link is not answered on the new one");
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 62))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 62))));
     runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(62, decode(deviceRecv()).request_id, "control: the new link's frame is answered");
 }
@@ -1216,7 +1338,7 @@ static bool dueAfterRunWith(KynoPlanGnssModule::RunPoint point, void (*work)())
 
 static void bleFrameArrives()
 {
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 71))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 71))));
 }
 
 static void bleConfigRestarts()
@@ -1257,7 +1379,7 @@ void test_queue_filled_after_link_check_reports_the_frame_unsent(void)
     runModule();
     TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().stream().hasPending(), "test premise: held back by the queue");
     KynoPlanGnssModule::beforeEnqueueForTest_ = meshPacketTakesTheLastSlot;
-    client->sendSecure(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
     KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
     pump(*ble);
     TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS, meshFrames.size());
@@ -1267,8 +1389,8 @@ void test_queue_filled_after_link_check_reports_the_frame_unsent(void)
     TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "neither the sample nor the status was queued");
 
     client->lastCounter++; // the sample was sealed under the next counter before its enqueue failed (8.2: gaps allowed)
-    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
+    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
     TEST_ASSERT_EQUAL_UINT32(1, st.body.stream_status.last_seq);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, st.body.stream_status.dropped_total, "the unqueued sample is counted");
 }
@@ -1301,7 +1423,7 @@ void test_unread_frames_at_a_close_are_bounded_by_the_phone_queue(void)
     startStream();
     feedEpoch();
     runModule(); // the sample is queued, unread
-    client->sendSecure(client->msgOf(kynoplan_gnss_v0_SecureMessage_stop_stream_tag));
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
     disconnectPhone(*ble);
     TestPhone &next = newExtraPhone(true);
     connectPhone(next);
@@ -1315,11 +1437,11 @@ void test_unread_frames_at_a_close_are_bounded_by_the_phone_queue(void)
     uint32_t rid = 80;
     for (int batch = 0; batch < 3; batch++) { // 12 requests, 4 at a time (the mailbox)
         for (size_t i = 0; i < INGRESS_MAILBOX_SLOTS; i++)
-            writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, ++rid))));
+            writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, ++rid))));
         runModule();
     }
     disconnectPhone(*ble);
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, ++rid))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, ++rid))));
     runModule();
     TestPhone &third = newExtraPhone(true);
     connectPhone(third);
@@ -1343,7 +1465,7 @@ void test_mailbox_full_and_oversize(void)
     TEST_ASSERT_TRUE(box.push(big, 1, 1, 1)); // room again
 
     for (uint32_t i = 0; i <= INGRESS_MAILBOX_SLOTS; i++)
-        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 90 + i))));
+        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 90 + i))));
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->fullDropsForTest());
     runModule();
     pump(*ble);
@@ -1371,8 +1493,8 @@ void test_setup_registers_one_healthy_module(void)
     physicalConnect();
     connectPhone(*ble);
     client.reset(new KpClient(deviceSend, deviceRecv));
-    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v0_Frame_get_capabilities_tag, 43));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v0_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
+    kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 43));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
 }
 
 #elif defined(KYNOPLAN_HARNESS)
@@ -1430,13 +1552,13 @@ void setup()
     RUN_TEST(test_module_reads_the_guard_markers_and_starts_available);
     RUN_TEST(test_ble_task_path_only_fills_the_mailbox);
     RUN_TEST(test_non_ble_transports_and_non_client_sources_are_refused);
+    RUN_TEST(test_enr1_non_ble_pre_session_rows_are_dropped_at_ingress);
     RUN_TEST(test_want_config_ends_the_session_and_keeps_the_throttle);
     RUN_TEST(test_todisconnect_ends_the_session_and_keeps_the_throttles);
     RUN_TEST(test_physical_reconnect_resets_the_throttles);
     RUN_TEST(test_no_hello_crypto_while_the_link_is_down);
     RUN_TEST(test_frame_from_an_old_link_generation_is_dropped);
-    RUN_TEST(test_confirmed_push_after_an_unseen_config_restart_is_dropped);
-    RUN_TEST(test_early_press_through_the_button_tap_confirms_nothing_a_later_one_confirms);
+    RUN_TEST(test_send_after_an_unseen_config_restart_is_dropped);
     RUN_TEST(test_stock_ble_client_never_receives_a_port300_frame);
     RUN_TEST(test_unread_answer_outlives_a_close_known_limitation);
     RUN_TEST(test_backpressure_with_mesh_packets_in_the_phone_queue);
@@ -1446,7 +1568,7 @@ void setup()
     RUN_TEST(test_mesh_side_effects_identical_with_and_without_a_stream);
     RUN_TEST(test_every_teardown_leaves_the_receiver_free);
     RUN_TEST(test_stream_start_kicks_the_sleeping_gps_thread);
-    RUN_TEST(test_enrollment_owns_the_user_button);
+    RUN_TEST(test_user_button_is_never_owned);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);

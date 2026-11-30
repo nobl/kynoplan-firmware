@@ -6,94 +6,97 @@
 #error Regenerate this file with the current version of nanopb generator.
 #endif
 
-PB_BIND(kynoplan_gnss_v0_Frame, kynoplan_gnss_v0_Frame, AUTO)
+PB_BIND(kynoplan_gnss_v1_Frame, kynoplan_gnss_v1_Frame, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_GetCapabilities, kynoplan_gnss_v0_GetCapabilities, AUTO)
+PB_BIND(kynoplan_gnss_v1_GetCapabilities, kynoplan_gnss_v1_GetCapabilities, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_Capabilities, kynoplan_gnss_v0_Capabilities, AUTO)
+PB_BIND(kynoplan_gnss_v1_Capabilities, kynoplan_gnss_v1_Capabilities, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_GetAuthorizationStatus, kynoplan_gnss_v0_GetAuthorizationStatus, AUTO)
+PB_BIND(kynoplan_gnss_v1_GetAuthorizationStatus, kynoplan_gnss_v1_GetAuthorizationStatus, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_AuthorizationStatus, kynoplan_gnss_v0_AuthorizationStatus, AUTO)
+PB_BIND(kynoplan_gnss_v1_AuthorizationStatus, kynoplan_gnss_v1_AuthorizationStatus, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_BeginEnrollment, kynoplan_gnss_v0_BeginEnrollment, AUTO)
+PB_BIND(kynoplan_gnss_v1_EnrollBegin, kynoplan_gnss_v1_EnrollBegin, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_EnrollmentPending, kynoplan_gnss_v0_EnrollmentPending, AUTO)
+PB_BIND(kynoplan_gnss_v1_EnrollChallenge, kynoplan_gnss_v1_EnrollChallenge, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_RevealEnrollment, kynoplan_gnss_v0_RevealEnrollment, AUTO)
+PB_BIND(kynoplan_gnss_v1_EnrollProof, kynoplan_gnss_v1_EnrollProof, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_CompleteEnrollment, kynoplan_gnss_v0_CompleteEnrollment, AUTO)
+PB_BIND(kynoplan_gnss_v1_EnrollStatus, kynoplan_gnss_v1_EnrollStatus, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_EnrollmentResult, kynoplan_gnss_v0_EnrollmentResult, AUTO)
+PB_BIND(kynoplan_gnss_v1_EnrollResult, kynoplan_gnss_v1_EnrollResult, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_ClientHello, kynoplan_gnss_v0_ClientHello, AUTO)
+PB_BIND(kynoplan_gnss_v1_ClientHello, kynoplan_gnss_v1_ClientHello, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_DeviceChallenge, kynoplan_gnss_v0_DeviceChallenge, AUTO)
+PB_BIND(kynoplan_gnss_v1_DeviceChallenge, kynoplan_gnss_v1_DeviceChallenge, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_ClientAuth, kynoplan_gnss_v0_ClientAuth, AUTO)
+PB_BIND(kynoplan_gnss_v1_ClientAuth, kynoplan_gnss_v1_ClientAuth, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_SecureEnvelope, kynoplan_gnss_v0_SecureEnvelope, AUTO)
+PB_BIND(kynoplan_gnss_v1_SecureEnvelope, kynoplan_gnss_v1_SecureEnvelope, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_SecureMessage, kynoplan_gnss_v0_SecureMessage, AUTO)
+PB_BIND(kynoplan_gnss_v1_SecureMessage, kynoplan_gnss_v1_SecureMessage, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_SessionEstablished, kynoplan_gnss_v0_SessionEstablished, AUTO)
+PB_BIND(kynoplan_gnss_v1_SessionEnded, kynoplan_gnss_v1_SessionEnded, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_StartStream, kynoplan_gnss_v0_StartStream, AUTO)
+PB_BIND(kynoplan_gnss_v1_SessionEstablished, kynoplan_gnss_v1_SessionEstablished, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_SetStreamRate, kynoplan_gnss_v0_SetStreamRate, AUTO)
+PB_BIND(kynoplan_gnss_v1_StartStream, kynoplan_gnss_v1_StartStream, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_GetStreamStatus, kynoplan_gnss_v0_GetStreamStatus, AUTO)
+PB_BIND(kynoplan_gnss_v1_SetStreamRate, kynoplan_gnss_v1_SetStreamRate, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_StopStream, kynoplan_gnss_v0_StopStream, AUTO)
+PB_BIND(kynoplan_gnss_v1_GetStreamStatus, kynoplan_gnss_v1_GetStreamStatus, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_KeepAlive, kynoplan_gnss_v0_KeepAlive, AUTO)
+PB_BIND(kynoplan_gnss_v1_StopStream, kynoplan_gnss_v1_StopStream, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_EndSession, kynoplan_gnss_v0_EndSession, AUTO)
+PB_BIND(kynoplan_gnss_v1_KeepAlive, kynoplan_gnss_v1_KeepAlive, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_ListEnrollments, kynoplan_gnss_v0_ListEnrollments, AUTO)
+PB_BIND(kynoplan_gnss_v1_EndSession, kynoplan_gnss_v1_EndSession, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_RevokeEnrollment, kynoplan_gnss_v0_RevokeEnrollment, AUTO)
+PB_BIND(kynoplan_gnss_v1_ListEnrollments, kynoplan_gnss_v1_ListEnrollments, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_RotateClientKey, kynoplan_gnss_v0_RotateClientKey, AUTO)
+PB_BIND(kynoplan_gnss_v1_RevokeEnrollment, kynoplan_gnss_v1_RevokeEnrollment, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_Ack, kynoplan_gnss_v0_Ack, AUTO)
+PB_BIND(kynoplan_gnss_v1_RotateClientKey, kynoplan_gnss_v1_RotateClientKey, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_Enrollments, kynoplan_gnss_v0_Enrollments, AUTO)
+PB_BIND(kynoplan_gnss_v1_Ack, kynoplan_gnss_v1_Ack, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_EnrollmentInfo, kynoplan_gnss_v0_EnrollmentInfo, AUTO)
+PB_BIND(kynoplan_gnss_v1_Enrollments, kynoplan_gnss_v1_Enrollments, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_StreamStatus, kynoplan_gnss_v0_StreamStatus, AUTO)
+PB_BIND(kynoplan_gnss_v1_EnrollmentInfo, kynoplan_gnss_v1_EnrollmentInfo, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_StreamSample, kynoplan_gnss_v0_StreamSample, AUTO)
+PB_BIND(kynoplan_gnss_v1_StreamStatus, kynoplan_gnss_v1_StreamStatus, AUTO)
 
 
-PB_BIND(kynoplan_gnss_v0_Error, kynoplan_gnss_v0_Error, AUTO)
+PB_BIND(kynoplan_gnss_v1_StreamSample, kynoplan_gnss_v1_StreamSample, AUTO)
+
+
+PB_BIND(kynoplan_gnss_v1_Error, kynoplan_gnss_v1_Error, AUTO)

@@ -2,13 +2,13 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
-#include "Enrollment.h"
 #include "EnrollmentStore.h"
 #include "FrameCodec.h"
 #include "Handshake.h"
 #include "Platform.h"
 #include "ProtocolConstants.h"
 #include "SecureChannel.h"
+#include "Signals.h"
 #include "Stream.h"
 #include "Transcripts.h"
 #include <stddef.h>
@@ -18,9 +18,10 @@ namespace kynoplan
 {
 
 // 4.3 X1 Capabilities for the given availability.
-void fillCapabilities(Availability availability, kynoplan_gnss_v0_Capabilities &out);
+void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &out);
 
-// SPEC 3.6-3.8, 4-9, 12: pre-session requests, enrollment, the throttled handshake, one session and its stream; main loop.
+// SPEC 3.6-3.8, 4-9, 12: pre-session requests, the throttled handshake, one session and its stream; main loop.
+// Enrollment bodies pass the 6.4.2 checks and are then refused with ERROR_UNAVAILABLE (no transaction yet).
 // Draws per ClientHello: random(4) session_id (big-endian, redrawn while 0 or live), random(16) nonce, ephemeralKeyPair().
 class ProtocolEngine
 {
@@ -32,14 +33,15 @@ class ProtocolEngine
     ProtocolEngine &operator=(const ProtocolEngine &) = delete;
 
     // selfTest, store load, identity (generated through Entropy when MISSING, then checked). False = unhealthy: the
-    // engine fails closed (availability UNSPECIFIED, handshake and enrollment refused); poll() retries a READ_ERROR.
+    // engine fails closed (availability UNSPECIFIED, handshake refused); poll() retries a READ_ERROR.
     bool begin();
     // One received frame of the BLE connection connGen; a new connGen is a new connection (throttles reset).
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen);
     // A link event ends the session and the pending handshake; newConnection (a new physical BLE connection, not a
     // config restart or a ToRadio disconnect) also resets the per-connection Hello throttles (7.4).
     void onLinkEvent(bool newConnection);
-    // One button sample (ButtonThread, main loop); true = the enrollment owns the button and nothing else may act on it.
+    // One button sample (ButtonThread, main loop); true = the engine owns the button and nothing else may act on it.
+    // Never owned while no enrollment transaction exists.
     bool onButton(bool pressed, uint32_t nowMs);
     // One assembled epoch (GPS drain, main loop): produces or replaces the pending sample only; poll() hands it off.
     void onEpoch(const GnssEpoch &e)
@@ -47,8 +49,8 @@ class ProtocolEngine
         applyFactoryReset();
         stream_.onEpoch(e, availability());
     }
-    // Timers, store tick, signals, heartbeat, sample hand-off (9.6: phone queue empty) and expiry; ms until the next due
-    // time: at most 10000 idle, 250 while streaming, 20 (or the expiry, if nearer) while a sample is pending.
+    // Timers, store tick, haptic signals, heartbeat, sample hand-off (9.6: phone queue empty) and expiry; ms until the next
+    // due time: at most 10000 idle, 250 while streaming, 20 (or the expiry, if nearer) while a sample is pending.
     uint32_t poll();
     // True from StartStream until StopStream or the session end (9.2: the receiver stays awake while streaming). The
     // glue kicks the GPS thread on its false -> true edge.
@@ -57,7 +59,6 @@ class ProtocolEngine
     Availability availability();
     bool sessionLive() const { return live_; }
     bool handshakePending() const { return pending_.active; }
-    const Enrollment &enrollment() const { return enrollment_; }
     const Stream &stream() const { return stream_; }
 
 #if defined(PIO_UNIT_TESTING)
@@ -65,8 +66,8 @@ class ProtocolEngine
     uint32_t clientVerifiesForTest() const { return clientVerifies_; }
     const uint8_t *lastVerifyKeyForTest() const { return lastVerifyKey_; }
     SecureChannel &channelForTest() { return channel_; }
-    // Only the u32be(device_version_max) of transcript C (handshake.json handshake_version_range uses 3); the
-    // accepted version range stays [1, 1].
+    // Only the u32be(device_version_max) of transcript C (handshake.json handshake_version_range); the accepted
+    // version range stays [PROTOCOL_VERSION_MIN, PROTOCOL_VERSION_MAX].
     void setDeviceVersionMaxForTest(uint32_t v) { deviceVersionMax_ = v; }
 #endif
 
@@ -89,11 +90,11 @@ class ProtocolEngine
         bool used;
         uint32_t requestId;
         pb_size_t requestTag;
-        kynoplan_gnss_v0_ErrorCode code; // ERROR_NONE = the response was Ack
+        kynoplan_gnss_v1_ErrorCode code; // ERROR_NONE = the response was Ack
     };
 
     bool acceptsAuthRequests();
-    // First main-loop entry after a factory reset latched: store RAM, session, stream, handshake and enrollment end.
+    // First main-loop entry after a factory reset latched: store RAM, session, stream and handshake end.
     void applyFactoryReset();
     // begin() again once due while unhealthy after a READ_ERROR load; ms until the next retry, SignalPlayer::IDLE if none.
     uint32_t retryLoad(uint32_t now);
@@ -107,22 +108,24 @@ class ProtocolEngine
     void handleHello(uint32_t now);
     void handleAuth(uint32_t now);
     void handleEnrollment();
+    // 6.4.2 step 6 beyond the lengths: presence, mode and point validation of EnrollBegin / EnrollProof.
+    RejectStage enrollmentFieldsStage();
     void handleSecure(uint32_t now);
     void handleSessionRequest();
-    kynoplan_gnss_v0_ErrorCode revoke(bool &endsSession);
-    kynoplan_gnss_v0_ErrorCode rotate();
+    kynoplan_gnss_v1_ErrorCode revoke(bool &endsSession);
+    kynoplan_gnss_v1_ErrorCode rotate();
     void handleStream();
     void handOffSample(bool ignoreQueue);
-    void fillAuthorizationStatus(kynoplan_gnss_v0_AuthorizationStatus &out);
+    void fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatus &out);
 
     void startPlain(uint32_t requestId, pb_size_t tag);
     void sendPlain();
-    void sendError(uint32_t requestId, kynoplan_gnss_v0_ErrorCode code, uint32_t retryAfterMs = 0);
+    void sendError(uint32_t requestId, kynoplan_gnss_v1_ErrorCode code, uint32_t retryAfterMs = 0);
     void startSecure(pb_size_t tag);
     bool sendSecure();
-    void sendSecureResult(kynoplan_gnss_v0_ErrorCode code);
+    void sendSecureResult(kynoplan_gnss_v1_ErrorCode code);
     const CacheEntry *findCached(uint32_t requestId, pb_size_t tag) const;
-    void remember(uint32_t requestId, pb_size_t tag, kynoplan_gnss_v0_ErrorCode code);
+    void remember(uint32_t requestId, pb_size_t tag, kynoplan_gnss_v1_ErrorCode code);
     bool verifyClient(const uint8_t pub[PUBLIC_KEY_BYTES], const void *msg, size_t len, const uint8_t sig[SIGNATURE_BYTES]);
 
     EnrollmentStore &store_;
@@ -130,8 +133,7 @@ class ProtocolEngine
     Entropy &entropy_;
     PhoneTransport &transport_;
     DeviceStatus &status_;
-    SignalOutput &signals_;
-    Enrollment enrollment_;
+    SignalPlayer signals_;
     Stream stream_;
 
     bool healthy_ = false;
@@ -163,10 +165,10 @@ class ProtocolEngine
     size_t cacheNext_ = 0;
 
     // Member scratch: no per-frame stack or heap for nanopb structs.
-    kynoplan_gnss_v0_Frame rx_ = kynoplan_gnss_v0_Frame_init_zero;
-    kynoplan_gnss_v0_Frame tx_ = kynoplan_gnss_v0_Frame_init_zero;
-    kynoplan_gnss_v0_SecureMessage in_ = kynoplan_gnss_v0_SecureMessage_init_zero;
-    kynoplan_gnss_v0_SecureMessage out_ = kynoplan_gnss_v0_SecureMessage_init_zero;
+    kynoplan_gnss_v1_Frame rx_ = kynoplan_gnss_v1_Frame_init_zero;
+    kynoplan_gnss_v1_Frame tx_ = kynoplan_gnss_v1_Frame_init_zero;
+    kynoplan_gnss_v1_SecureMessage in_ = kynoplan_gnss_v1_SecureMessage_init_zero;
+    kynoplan_gnss_v1_SecureMessage out_ = kynoplan_gnss_v1_SecureMessage_init_zero;
     uint8_t buf_[MAX_FRAME_BYTES] = {};
     uint8_t signed_[AUTH_CLIENT_MESSAGE_BYTES] = {};
 

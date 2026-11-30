@@ -1,48 +1,64 @@
-// KynoPlan Enhanced GNSS protocol - contract v0.1 (DRAFT 4, release candidate, not frozen).
+// KynoPlan Enhanced GNSS protocol - contract v1.0 (DRAFT, #31 / PR #33; not frozen).
 // SPDX-License-Identifier: Apache-2.0
 // Canonical schema. Normative semantics are in SPEC.md; where this file and SPEC.md disagree, SPEC.md wins
 // and the discrepancy is a contract bug.
 //
-// Transport: one Frame per Meshtastic MeshPacket, decoded.portnum = 300 (private range 256-511),
-// decoded.payload = serialized Frame, exchanged ONLY between the phone and its directly connected node over the
-// node's BLE PhoneAPI (to = from = the local node number). See SPEC.md section 3.
+// v1 is a new wire major (SPEC 12): protocol_version = 0x00010000, labels "KPGNSS-v1/...". Messages that v1 keeps
+// from v0 keep their field numbers and meaning. The v0 enrollment surface (HOLD arming, comparison code, radio
+// enrollment) is removed; its field numbers and names are reserved and never reused.
+//
+// Transport: one Frame per Meshtastic MeshPacket, decoded.portnum = 300, decoded.payload = serialized Frame,
+// exchanged only between the phone and its directly connected node over the BLE PhoneAPI (to = from = the local
+// node number). USB carries no KynoPlan traffic in v1.0 (firmware install and update only). See SPEC.md section 3.
 syntax = "proto3";
 
-package kynoplan.gnss.v0;
+package kynoplan.gnss.v1;
 
 // ---------------------------------------------------------------------------------------------------------
 // Outer frame (plaintext protobuf; payload of portnum 300)
 // ---------------------------------------------------------------------------------------------------------
 message Frame {
-  // (major << 16) | minor. v0.1 = 0x00000001.
+  // (major << 16) | minor. v1.0 = 0x00010000.
   uint32 protocol_version = 1;
   // Pre-session frames: client-chosen non-zero for requests, echoed in responses; 0 = unsolicited.
   // MUST be 0 on `secure` frames (the request id of encrypted traffic lives inside SecureMessage).
   uint32 request_id = 2;
 
+  // v0 enrollment bodies (BeginEnrollment, EnrollmentPending, CompleteEnrollment, EnrollmentResult,
+  // RevealEnrollment). Never reused.
+  reserved 14, 15, 16, 17, 22;
+  reserved "begin_enrollment", "enrollment_pending", "complete_enrollment", "enrollment_result",
+           "reveal_enrollment";
+
   oneof body {
-    // Pre-session (plaintext). None of these can start streaming or reveal positions.
+    // Pre-session (plaintext), BLE (SPEC 3.4). None of these can start streaming or reveal positions.
     GetCapabilities get_capabilities = 10;
     Capabilities capabilities = 11;
     GetAuthorizationStatus get_authorization_status = 12;
     AuthorizationStatus authorization_status = 13;
-    BeginEnrollment begin_enrollment = 14;
-    EnrollmentPending enrollment_pending = 15;
-    CompleteEnrollment complete_enrollment = 16;
-    EnrollmentResult enrollment_result = 17;
+
+    // Session handshake, BLE only (SPEC 3.4, 7).
     ClientHello client_hello = 18;
     DeviceChallenge device_challenge = 19;
     ClientAuth client_auth = 20;
-    Error error = 21;
-    RevealEnrollment reveal_enrollment = 22;
 
-    // Everything after authentication: AES-128-CCM protected SecureMessage.
+    Error error = 21;
+
+    // Owner enrollment, plaintext on BLE (SPEC 3.4, 6.2-6.4). Renamed from the Usb* names of the v1.0 drafts
+    // (names only; the field numbers and the wire bytes are unchanged).
+    EnrollBegin enroll_begin = 23;              // client -> device
+    EnrollChallenge enroll_challenge = 24;      // device -> client
+    EnrollProof enroll_proof = 25;              // client -> device
+    EnrollStatus enroll_status = 26;            // device -> client
+    EnrollResult enroll_result = 27;            // device -> client
+
+    // Everything after authentication: AES-128-CCM protected SecureMessage. BLE only.
     SecureEnvelope secure = 30;
   }
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Capability discovery (logical ops GetCapabilities + GetEnhancedProtocolVersion)
+// Capability discovery (BLE)
 // ---------------------------------------------------------------------------------------------------------
 message GetCapabilities {}
 
@@ -59,6 +75,15 @@ message Capabilities {
   uint32 enrollment_slots_total = 10;
   Availability availability = 11;
   uint32 receiver_native_period_ms = 12;
+  uint32 enrollment_transports = 13;         // bitmask of TransportFlag where enrollment is accepted; a HINT only,
+                                             // the client decides by the transport it is actually on (SPEC 4.2)
+}
+
+// Bits of Capabilities.enrollment_transports (SPEC 3.4, 4.2).
+enum TransportFlag {
+  TRANSPORT_FLAG_NONE = 0;
+  TRANSPORT_FLAG_USB_SERIAL = 1;             // USB serial stream API; never set by a v1.0 device (kept for later)
+  TRANSPORT_FLAG_BLE = 2;                    // BLE PhoneAPI: the v1.0 enrollment transport
 }
 
 enum RateEffect {
@@ -78,7 +103,7 @@ enum SampleField {
   SAMPLE_FIELD_HDOP = 64;
   SAMPLE_FIELD_SATS_USED = 128;
   SAMPLE_FIELD_GGA_QUALITY = 256;
-  // Reserved for receivers that expose them (NOT provided by the X1 in v0.1):
+  // Reserved for receivers that expose them (NOT provided by the X1):
   SAMPLE_FIELD_H_ACCURACY = 512;
   SAMPLE_FIELD_V_ACCURACY = 1024;
   SAMPLE_FIELD_PDOP = 2048;
@@ -100,32 +125,23 @@ enum Availability {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Authorization status and enrollment (comparison code + physical confirmation)
+// Authorization status (BLE)
 // ---------------------------------------------------------------------------------------------------------
 message GetAuthorizationStatus {
-  reserved 1;                                // was key_id (removed: enrollment oracle)
+  reserved 1;                                // was key_id (removed in v0: enrollment oracle)
+  reserved "key_id";
 }
 
 message AuthorizationStatus {
-  EnrollmentState enrollment_state = 1;
-  uint32 enrollment_id = 2;                  // pending enrollment id (0 = none)
-  reserved 3;                                // was key_enrolled (removed: enrollment oracle)
+  // 1, 2, 9: v0 arming/reveal state machine (EnrollmentState, enrollment_id, armed_for_replace_all), removed in v1.
+  // 3: was key_enrolled (removed in v0: enrollment oracle).
+  reserved 1, 2, 3, 9;
+  reserved "enrollment_state", "enrollment_id", "key_enrolled", "armed_for_replace_all";
   uint32 slots_used = 4;
   uint32 slots_total = 5;
   bytes device_id = 6;                       // 8 bytes = SHA-256(device_identity_key)[0..8]
-  uint32 lockout_remaining_ms = 7;           // enrollment arming refused for this long (persistent counter)
+  uint32 lockout_remaining_ms = 7;           // EnrollBegin refused for this long (SPEC 7.4)
   SessionState session_state = 8;
-  bool armed_for_replace_all = 9;            // meaningful while enrollment_state == ARMED
-}
-
-enum EnrollmentState {
-  ENROLLMENT_STATE_NONE = 0;
-  ENROLLMENT_STATE_ARMED = 1;                     // owner armed the device (SPEC 6.2 step 0); Begin accepted
-  ENROLLMENT_STATE_WAITING_FOR_REVEAL = 2;        // EnrollmentPending sent, waiting for RevealEnrollment
-  ENROLLMENT_STATE_WAITING_FOR_CONFIRMATION = 3;  // device shows the comparison code; owner must confirm
-  ENROLLMENT_STATE_CONFIRMED = 4;                 // confirmation seen; client may send CompleteEnrollment
-  ENROLLMENT_STATE_EXPIRED = 5;
-  ENROLLMENT_STATE_ABORTED = 6;                   // failure signal shown, arming consumed
 }
 
 enum SessionState {
@@ -135,52 +151,82 @@ enum SessionState {
   SESSION_STATE_STREAMING = 3;
 }
 
-// Step 1 (client commits; the public key is revealed only after the device nonce is known).
-message BeginEnrollment {
-  bytes client_commitment = 1;               // 32 bytes, SPEC 6.3 (binds key, nonce, label, replace_all)
-  string label = 2;                          // UTF-8, max 16 bytes
-  bool replace_all = 3;                      // recovery: on success revoke ALL other enrollments
+// ---------------------------------------------------------------------------------------------------------
+// Owner enrollment (SPEC 6.2-6.4), plaintext on BLE. Transcript U and signatures: SPEC 6.4.
+// ---------------------------------------------------------------------------------------------------------
+enum EnrollmentMode {
+  ENROLLMENT_MODE_UNSPECIFIED = 0;           // ERROR_MALFORMED
+  ENROLLMENT_MODE_INITIAL = 1;               // only while no enrollment exists (SPEC 6.2)
+  ENROLLMENT_MODE_ADD_PHONE = 2;             // only while an enrollment exists; confirmed by the hold (SPEC 6.3)
 }
 
-// Step 2.
-message EnrollmentPending {
-  uint32 enrollment_id = 1;                  // random, non-zero
+// Step 1, client -> device.
+message EnrollBegin {
+  bytes client_public_key = 1;               // 65 bytes, the candidate client key
+  bytes client_nonce = 2;                    // 16 bytes, fresh per Begin
+  string label = 3;                          // UTF-8, max 16 bytes, bound into U byte-exact
+  EnrollmentMode mode = 4;
+}
+
+// Step 2, device -> client: the device proof of possession. Answers the Begin (request_id echoed).
+message EnrollChallenge {
+  fixed32 transaction_id = 1;                // random, non-zero
   bytes device_identity_key = 2;             // 65 bytes
-  bytes device_nonce = 3;                    // 16 bytes
-  uint32 confirm_timeout_ms = 4;             // window from RevealEnrollment / code display start (45000)
-  ConfirmGesture gesture = 5;
-}
-
-// Step 3 (reveal). Device checks the commitment, then displays the comparison code.
-message RevealEnrollment {
-  uint32 enrollment_id = 1;
-  bytes client_public_key = 2;               // 65 bytes
-  bytes client_sas_nonce = 3;                // 16 bytes
-}
-
-enum ConfirmGesture {
-  CONFIRM_GESTURE_UNSPECIFIED = 0;
-  CONFIRM_GESTURE_HOLD = 1;                  // press ~1 s until the haptic tick, release before 2 s
-  CONFIRM_GESTURE_HOLD_TWICE = 2;            // two HOLDs within 5 s (arming for replace_all)
-}
-
-message CompleteEnrollment {
-  uint32 enrollment_id = 1;
-  bytes client_signature = 2;                // 64 bytes raw r||s (SPEC 6.4)
-}
-
-message EnrollmentResult {
-  bool ok = 1;
-  bytes key_id = 2;                          // 8 bytes
-  bytes device_signature = 3;                // 64 bytes raw r||s (SPEC 6.4)
-  bytes device_id = 4;                       // 8 bytes
+  bytes device_nonce = 3;                    // 16 bytes, hardware RNG, fresh per transaction
+  fixed32 node_num = 4;                      // the device's own Meshtastic node number (MyNodeInfo.my_node_num)
+  // The 8-byte hardware id (nRF FICR DEVICEID) is bound into U but NOT carried here: each side takes it from its
+  // own source (SPEC 6.4.3). Personal data: never logged.
   uint32 slots_used = 5;
   uint32 slots_total = 6;
-  ErrorCode error = 7;
+  bytes device_signature = 7;                // 64 bytes raw r||s over "KPGNSS-v1/ble-enroll-device" 0x00 || U
+}
+
+// Step 3, client -> device: the client proof of possession.
+message EnrollProof {
+  fixed32 transaction_id = 1;
+  bytes client_signature = 2;                // 64 bytes raw r||s over "KPGNSS-v1/ble-enroll-client" 0x00 || U
+                                             //   || device_signature
+}
+
+enum EnrollState {
+  ENROLL_STATE_UNSPECIFIED = 0;
+  ENROLL_STATE_WAITING_FOR_HOLD = 1;      // INITIAL or ADD_PHONE established: a hold may now confirm
+  reserved 2;                                     // was WAITING_FOR_APPROVAL (in-session approval, removed)
+  reserved "ENROLL_STATE_WAITING_FOR_APPROVAL", "USB_ENROLLMENT_STATE_WAITING_FOR_APPROVAL";
+  ENROLL_STATE_CANCELLED = 3;             // ended without storing anything and without a counted failure
+}
+
+enum CancelReason {
+  CANCEL_REASON_UNSPECIFIED = 0;
+  CANCEL_REASON_TIMEOUT = 1;                 // internal transaction timeout (SPEC 6.2)
+  CANCEL_REASON_REPLACED = 2;                // a new EnrollBegin started another transaction
+  CANCEL_REASON_CONFIG_RESTART = 3;          // BLE want_config_id
+  reserved 4;                                // was DENIED (DenyAddPhone, removed)
+  reserved "CANCEL_REASON_DENIED";
+  CANCEL_REASON_FACTORY_RESET = 5;
+  CANCEL_REASON_RELEASED_BY_BUTTON = 6;      // a HOLD whose press began before WAITING_FOR_HOLD (SPEC 3.4)
+}
+
+// Device -> client. Answers the Proof (request_id echoed) with WAITING_FOR_HOLD; CANCELLED is a push (request_id 0).
+message EnrollStatus {
+  fixed32 transaction_id = 1;
+  EnrollState state = 2;
+  CancelReason reason = 3;                   // only with CANCELLED
+}
+
+// Device -> client. Final outcome of an established or failed transaction. Unauthenticated and advisory: the
+// client verifies the enrollment over BLE (SPEC 6.2 step 7, ENR-3).
+message EnrollResult {
+  fixed32 transaction_id = 1;
+  bool ok = 2;
+  bytes key_id = 3;                          // 8 bytes, only when ok
+  uint32 slots_used = 4;
+  uint32 slots_total = 5;
+  ErrorCode error = 6;                       // only when !ok: AUTH_FAILED or STORAGE
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Session handshake (SPEC 7)
+// Session handshake (SPEC 7), BLE only
 // ---------------------------------------------------------------------------------------------------------
 message ClientHello {
   bytes key_id = 1;                          // 8 bytes
@@ -203,7 +249,7 @@ message ClientAuth {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Encrypted channel (SPEC 8)
+// Encrypted channel (SPEC 8), BLE only
 // ---------------------------------------------------------------------------------------------------------
 message SecureEnvelope {
   fixed32 session_id = 1;
@@ -214,6 +260,8 @@ message SecureEnvelope {
 message SecureMessage {
   uint32 request_id = 1;                     // client-chosen for requests, echoed in responses, 0 = unsolicited
   reserved 2;                                // padding is applied to the plaintext bytes instead (SPEC 8.6)
+  reserved 19, 20, 21, 36;                   // the in-session add-phone approval of the v1.0 drafts (removed)
+  reserved "get_pending_add_phone", "approve_add_phone", "deny_add_phone", "add_phone_pending";
   oneof body {
     // client -> device
     StartStream start_stream = 10;
@@ -232,7 +280,20 @@ message SecureMessage {
     Enrollments enrollments = 33;
     Ack ack = 34;
     Error error = 35;
+    SessionEnded session_ended = 37;                 // push (request_id 0), the session's last envelope (SPEC 8.8)
   }
+}
+
+// Device -> client, sealed, sent before the device ends the session or drops its link (SPEC 3.4, 8.8).
+message SessionEnded {
+  SessionEndReason reason = 1;
+}
+
+enum SessionEndReason {
+  SESSION_END_REASON_UNSPECIFIED = 0;
+  SESSION_END_REASON_RELEASED_BY_BUTTON = 1;   // a HOLD released the link (SPEC 3.4 Release (b))
+  SESSION_END_REASON_TAKEN_OVER = 2;           // another link authenticated (two-link rule; never sent by a v1.0 X1)
+  SESSION_END_REASON_IDLE = 3;                 // 30 s without a valid client envelope (SPEC 9.7)
 }
 
 message SessionEstablished {
@@ -352,15 +413,19 @@ message Error {
 
 enum ErrorCode {
   ERROR_NONE = 0;
+  // v0 enrollment codes, removed with the comparison code and HOLD arming. Never reused.
+  reserved 18, 20;
+  reserved "ERROR_COMMITMENT_MISMATCH", "ERROR_NOT_ARMED";
+
   ERROR_VERSION_UNSUPPORTED = 1;
   ERROR_MALFORMED = 2;
   ERROR_UNSUPPORTED_MESSAGE = 3;
   ERROR_NOT_AUTHORIZED = 4;
   ERROR_AUTH_FAILED = 5;
   ERROR_RATE_LIMITED = 6;
-  ERROR_ENROLLMENT_BUSY = 7;
-  ERROR_ENROLLMENT_NOT_CONFIRMED = 8;
-  ERROR_ENROLLMENT_EXPIRED = 9;
+  ERROR_ENROLLMENT_BUSY = 7;                 // v1: EnrollProof for a transaction that is not awaiting one
+  ERROR_ENROLLMENT_NOT_CONFIRMED = 8;        // kept: a commit attempted before the hold (SPEC 6.4.8)
+  ERROR_ENROLLMENT_EXPIRED = 9;              // v1: EnrollProof whose transaction_id names no live transaction (SPEC 6.4.1)
   ERROR_SLOTS_FULL = 10;
   ERROR_UNKNOWN_KEY = 11;                    // used only inside an established session (revoke/rotate)
   ERROR_SESSION_EXPIRED = 12;
@@ -369,7 +434,10 @@ enum ErrorCode {
   ERROR_UNAVAILABLE = 15;
   ERROR_STORAGE = 16;
   ERROR_INTERNAL = 17;
-  ERROR_COMMITMENT_MISMATCH = 18;
   ERROR_KEY_ID_COLLISION = 19;
-  ERROR_NOT_ARMED = 20;                      // BeginEnrollment without (matching) physical arming
+  ERROR_TRANSPORT = 21;                      // body not accepted on the receiving transport (SPEC 3.4)
+  ERROR_ALREADY_ENROLLED = 22;               // INITIAL while an enrollment exists (SPEC 6.2)
+  ERROR_NOT_ENROLLED = 23;                   // ADD_PHONE while no enrollment exists (SPEC 6.3)
+  reserved 24;                               // was TRANSCRIPT_MISMATCH (in-session approval, removed)
+  reserved "ERROR_TRANSCRIPT_MISMATCH";
 }

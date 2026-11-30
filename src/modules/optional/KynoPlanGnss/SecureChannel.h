@@ -45,11 +45,12 @@ class SecureChannel
     uint64_t lastAcceptedCounter() const { return lastAccepted_; } // 0: nothing accepted yet
     uint32_t consecutiveFailures() const { return failures_; }
 
-    // Encode, pad, seal into exactly 199 bytes. False: nothing to send; past max_counter the session has also ended (8.3).
-    bool seal(const kynoplan_gnss_v0_SecureMessage &msg, uint8_t frame[SECURE_FRAME_BYTES]);
+    // Encode, pad, seal into exactly secureFrameBytes(negotiated version) bytes (3.5). False: nothing to send; past
+    // max_counter the session has also ended (8.3).
+    bool seal(const kynoplan_gnss_v1_SecureMessage &msg, uint8_t frame[SECURE_FRAME_BYTES]);
     // 8.4 order from request_id on (frame already decoded). False: out zeroed, why says where; every stage except
     // session_check counts towards ENVELOPE_FAILURES_MAX, which ends the session.
-    bool open(const kynoplan_gnss_v0_Frame &frame, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why);
+    bool open(const kynoplan_gnss_v1_Frame &frame, kynoplan_gnss_v1_SecureMessage &out, RejectStage &why);
     // A secure frame decodeFrame() refused (8.4 decode stage) counts like a failed open(); no-op without a session.
     void countUndecodable();
 
@@ -62,7 +63,7 @@ class SecureChannel
 #endif
 
   private:
-    bool reject(RejectStage stage, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why);
+    bool reject(RejectStage stage, kynoplan_gnss_v1_SecureMessage &out, RejectStage &why);
     void wipeScratch();
 
     std::optional<crypto::CcmStream> tx_;
@@ -78,7 +79,7 @@ class SecureChannel
     uint8_t plain_[PLAINTEXT_BYTES] = {};
     uint8_t nonce_[CCM_NONCE_BYTES] = {};
     uint8_t aad_[ENVELOPE_AAD_BYTES] = {};
-    kynoplan_gnss_v0_Frame frame_ = kynoplan_gnss_v0_Frame_init_zero;
+    kynoplan_gnss_v1_Frame frame_ = kynoplan_gnss_v1_Frame_init_zero;
 };
 
 } // namespace kynoplan

@@ -32,12 +32,12 @@ class Stream
     // every epoch completed after StartStream counts, and a selected one becomes the pending sample.
     void onEpoch(const GnssEpoch &e, Availability availability);
     // StartStream. ERROR_NONE = answer with fillStatus(). While running it is SetStreamRate (same stream_id, 9.1).
-    kynoplan_gnss_v0_ErrorCode start(uint32_t periodMs, Availability availability, uint32_t nowMs, RejectStage &why);
-    kynoplan_gnss_v0_ErrorCode setRate(uint32_t periodMs, RejectStage &why);
+    kynoplan_gnss_v1_ErrorCode start(uint32_t periodMs, Availability availability, uint32_t nowMs, RejectStage &why);
+    kynoplan_gnss_v1_ErrorCode setRate(uint32_t periodMs, RejectStage &why);
     // RECEIVER_SILENT heartbeat (9.3): produced when more than 3 s pass without an epoch or a heartbeat.
     void checkSilence(uint32_t nowMs, Availability availability);
     // Hand-off: fills `out` (age_ms and dropped_total at this moment) or drops an expired sample.
-    Take takePending(uint32_t nowMs, kynoplan_gnss_v0_StreamSample &out);
+    Take takePending(uint32_t nowMs, kynoplan_gnss_v1_StreamSample &out);
     void sampleSent();
     // A pending sample past its 9.3 expiry is dropped and counted now; ms until it expires (0 = due), while pending.
     void dropExpired(uint32_t nowMs);
@@ -46,20 +46,20 @@ class Stream
     // dropped, then the status is frozen with state STOPPED.
     void stop(uint32_t nowMs, Availability availability);
     // Live while running, otherwise the frozen status, or {STOPPED, stream_id 0} if the session had no stream.
-    void fillStatus(uint32_t nowMs, Availability availability, kynoplan_gnss_v0_StreamStatus &out) const;
+    void fillStatus(uint32_t nowMs, Availability availability, kynoplan_gnss_v1_StreamStatus &out) const;
     // Session end (5): the stream is interrupted without STOPPED, and the frozen status goes with the session.
     void endSession();
 
-    kynoplan_gnss_v0_StreamState state() const { return state_; }
-    bool running() const { return state_ != kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED; }
+    kynoplan_gnss_v1_StreamState state() const { return state_; }
+    bool running() const { return state_ != kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED; }
     bool hasPending() const { return hasPending_; }
     // ms until the heartbeat is due (0 = due), meaningful while running.
     uint32_t msUntilSilence(uint32_t nowMs) const;
 
   private:
-    kynoplan_gnss_v0_ReceiverState receiverState(uint32_t nowMs, Availability availability) const;
-    void produce(kynoplan_gnss_v0_StreamSample &s);
-    void fillLive(uint32_t nowMs, Availability availability, kynoplan_gnss_v0_StreamStatus &out) const;
+    kynoplan_gnss_v1_ReceiverState receiverState(uint32_t nowMs, Availability availability) const;
+    void produce(kynoplan_gnss_v1_StreamSample &s);
+    void fillLive(uint32_t nowMs, Availability availability, kynoplan_gnss_v1_StreamStatus &out) const;
     uint32_t medianIntervalMs() const;
 
     Entropy &entropy_;
@@ -71,7 +71,7 @@ class Stream
     uint32_t lastEpochCounter_ = 0; // NmeaEpochAssembler epochCounter of the last epoch
 
     // The stream of the current session
-    kynoplan_gnss_v0_StreamState state_ = kynoplan_gnss_v0_StreamState_STREAM_STATE_STOPPED;
+    kynoplan_gnss_v1_StreamState state_ = kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED;
     uint32_t streamId_ = 0;
     uint32_t previousStreamId_ = 0; // a new stream never reuses the last id
     uint32_t periodMs_ = 0;
@@ -90,10 +90,10 @@ class Stream
     size_t todNext_ = 0;
 
     bool hasPending_ = false;
-    kynoplan_gnss_v0_StreamSample pending_ = kynoplan_gnss_v0_StreamSample_init_zero;
+    kynoplan_gnss_v1_StreamSample pending_ = kynoplan_gnss_v1_StreamSample_init_zero;
 
     bool frozen_ = false;
-    kynoplan_gnss_v0_StreamStatus frozenStatus_ = kynoplan_gnss_v0_StreamStatus_init_zero;
+    kynoplan_gnss_v1_StreamStatus frozenStatus_ = kynoplan_gnss_v1_StreamStatus_init_zero;
 };
 
 } // namespace kynoplan

@@ -3,6 +3,7 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "EnrollmentStore.h"
+#include "Gesture.h"
 #include "IngressMailbox.h"
 #include "KynoPlanGnssHooks.h"
 #include "NmeaEpochAssembler.h"
@@ -36,7 +37,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     void onBleLinkEvent(KynoplanBleLinkEvent ev);
     // BLE ingress (MeshService::handleToRadio()): a copy stamped with the current link, or dropped while the link is down.
     void onClientFrame(const uint8_t *data, size_t len);
-    // ButtonThread, main loop: true = the enrollment owns the button.
+    // ButtonThread, main loop: true = the engine owns the button.
     bool onButton(bool pressed, uint32_t nowMs);
     // GPS thread (main loop): every drained byte, then the end of the drain.
     void onNmeaByte(char c, uint32_t monotonicMs) { assembler.feed(c, monotonicMs); }
@@ -86,7 +87,6 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
         bool sendFrame(const uint8_t *frame, size_t len) override;
         uint32_t nodeNum() override;
         kynoplan::Availability availability() override;
-        void setLed(bool on) override;
         void haptic(kynoplan::HapticCue cue) override;
         KynoPlanGnssModule &module;
     };
@@ -133,7 +133,6 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     uint32_t loggedDrops = 0;
     uint32_t lastDropLogMs = 0;
     kynoplan::Gesture logGesture; // a second recogniser over the same samples, for logging only
-    uint8_t loggedEnrollment = 0;
     bool loggedSession = false;
     bool loggedHandshake = false;
     uint8_t loggedStream = 0;

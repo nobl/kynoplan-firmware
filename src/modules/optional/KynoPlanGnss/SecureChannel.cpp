@@ -36,22 +36,23 @@ bool unpadMessage(const uint8_t in[PLAINTEXT_BYTES], size_t &len)
 bool bodyAllowed(pb_size_t whichBody, Direction dir)
 {
     switch (whichBody) {
-    case kynoplan_gnss_v0_SecureMessage_start_stream_tag:
-    case kynoplan_gnss_v0_SecureMessage_set_stream_rate_tag:
-    case kynoplan_gnss_v0_SecureMessage_get_stream_status_tag:
-    case kynoplan_gnss_v0_SecureMessage_stop_stream_tag:
-    case kynoplan_gnss_v0_SecureMessage_keep_alive_tag:
-    case kynoplan_gnss_v0_SecureMessage_list_enrollments_tag:
-    case kynoplan_gnss_v0_SecureMessage_revoke_enrollment_tag:
-    case kynoplan_gnss_v0_SecureMessage_rotate_client_key_tag:
-    case kynoplan_gnss_v0_SecureMessage_end_session_tag:
+    case kynoplan_gnss_v1_SecureMessage_start_stream_tag:
+    case kynoplan_gnss_v1_SecureMessage_set_stream_rate_tag:
+    case kynoplan_gnss_v1_SecureMessage_get_stream_status_tag:
+    case kynoplan_gnss_v1_SecureMessage_stop_stream_tag:
+    case kynoplan_gnss_v1_SecureMessage_keep_alive_tag:
+    case kynoplan_gnss_v1_SecureMessage_list_enrollments_tag:
+    case kynoplan_gnss_v1_SecureMessage_revoke_enrollment_tag:
+    case kynoplan_gnss_v1_SecureMessage_rotate_client_key_tag:
+    case kynoplan_gnss_v1_SecureMessage_end_session_tag:
         return dir == Direction::C2D;
-    case kynoplan_gnss_v0_SecureMessage_session_established_tag:
-    case kynoplan_gnss_v0_SecureMessage_stream_status_tag:
-    case kynoplan_gnss_v0_SecureMessage_sample_tag:
-    case kynoplan_gnss_v0_SecureMessage_enrollments_tag:
-    case kynoplan_gnss_v0_SecureMessage_ack_tag:
-    case kynoplan_gnss_v0_SecureMessage_error_tag:
+    case kynoplan_gnss_v1_SecureMessage_session_established_tag:
+    case kynoplan_gnss_v1_SecureMessage_stream_status_tag:
+    case kynoplan_gnss_v1_SecureMessage_sample_tag:
+    case kynoplan_gnss_v1_SecureMessage_enrollments_tag:
+    case kynoplan_gnss_v1_SecureMessage_ack_tag:
+    case kynoplan_gnss_v1_SecureMessage_error_tag:
+    case kynoplan_gnss_v1_SecureMessage_session_ended_tag:
         return dir == Direction::D2C;
     default:
         return true;
@@ -100,7 +101,7 @@ void SecureChannel::wipeScratch()
     crypto::secureWipe(&frame_, sizeof(frame_));
 }
 
-bool SecureChannel::seal(const kynoplan_gnss_v0_SecureMessage &msg, uint8_t frame[SECURE_FRAME_BYTES])
+bool SecureChannel::seal(const kynoplan_gnss_v1_SecureMessage &msg, uint8_t frame[SECURE_FRAME_BYTES])
 {
     if (active() && nextSend_ > MAX_COUNTER)
         end(); // 8.3: end the session rather than exceed max_counter
@@ -112,15 +113,15 @@ bool SecureChannel::seal(const kynoplan_gnss_v0_SecureMessage &msg, uint8_t fram
         uint64_t counter = nextSend_++;
         envelopeNonce(txDir_, sessionId_, counter, nonce_);
         envelopeAad(version_, txDir_, sessionId_, counter, aad_);
-        frame_ = kynoplan_gnss_v0_Frame_init_zero;
+        frame_ = kynoplan_gnss_v1_Frame_init_zero;
         frame_.protocol_version = version_;
-        frame_.which_body = kynoplan_gnss_v0_Frame_secure_tag;
+        frame_.which_body = kynoplan_gnss_v1_Frame_secure_tag;
         frame_.body.secure.session_id = sessionId_;
         frame_.body.secure.counter = counter;
         frame_.body.secure.ciphertext.size = CIPHERTEXT_BYTES;
         size_t len = 0;
         ok = tx_->encrypt(nonce_, aad_, sizeof(aad_), plain_, PLAINTEXT_BYTES, frame_.body.secure.ciphertext.bytes) &&
-             encodeFrame(frame_, frame, SECURE_FRAME_BYTES, len) && len == SECURE_FRAME_BYTES;
+             encodeFrame(frame_, frame, SECURE_FRAME_BYTES, len) && len == secureFrameBytes(version_);
     }
     wipeScratch();
     if (!ok)
@@ -128,11 +129,11 @@ bool SecureChannel::seal(const kynoplan_gnss_v0_SecureMessage &msg, uint8_t fram
     return ok;
 }
 
-bool SecureChannel::reject(RejectStage stage, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why)
+bool SecureChannel::reject(RejectStage stage, kynoplan_gnss_v1_SecureMessage &out, RejectStage &why)
 {
     why = stage;
     crypto::secureWipe(&out, sizeof(out));
-    out = kynoplan_gnss_v0_SecureMessage_init_zero;
+    out = kynoplan_gnss_v1_SecureMessage_init_zero;
     wipeScratch();
     if (stage != RejectStage::SESSION_CHECK && active() && ++failures_ >= ENVELOPE_FAILURES_MAX)
         end();
@@ -145,17 +146,17 @@ void SecureChannel::countUndecodable()
         end();
 }
 
-bool SecureChannel::open(const kynoplan_gnss_v0_Frame &frame, kynoplan_gnss_v0_SecureMessage &out, RejectStage &why)
+bool SecureChannel::open(const kynoplan_gnss_v1_Frame &frame, kynoplan_gnss_v1_SecureMessage &out, RejectStage &why)
 {
     if (!active())
         return reject(RejectStage::SESSION_CHECK, out, why);
-    if (frame.which_body != kynoplan_gnss_v0_Frame_secure_tag)
+    if (frame.which_body != kynoplan_gnss_v1_Frame_secure_tag)
         return reject(RejectStage::DECODE, out, why);
     if (frame.request_id != 0)
         return reject(RejectStage::REQUEST_ID, out, why);
     if (frame.protocol_version != version_)
         return reject(RejectStage::VERSION, out, why);
-    const kynoplan_gnss_v0_SecureEnvelope &env = frame.body.secure;
+    const kynoplan_gnss_v1_SecureEnvelope &env = frame.body.secure;
     if (env.session_id != sessionId_)
         return reject(RejectStage::SESSION_CHECK, out, why);
     if (env.counter < 1 || env.counter > MAX_COUNTER || env.counter <= lastAccepted_)
