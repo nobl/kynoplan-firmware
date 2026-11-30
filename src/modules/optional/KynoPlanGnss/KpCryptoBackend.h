@@ -35,7 +35,7 @@ bool generateKeyPair(uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN]
 bool verifyDigest(const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN], const uint8_t sig[P256_SIG_LEN]);
 // The hardware RNG (portduino: OpenSSL RAND_bytes), used for micro-ecc blinding.
 bool blindingRandom(uint8_t *dest, unsigned size);
-// blindingRandom for callers outside a backend session: takes its own (CC310: cryptLock and begin(), never end()).
+// blindingRandom for callers outside a backend session: takes its own (CC310: cryptLock and begin()).
 bool randomBytes(uint8_t *dest, unsigned size);
 // uecc::signDigest(priv, digest, rng), then this backend verifies the result against pub before returning it.
 bool signDigest(const uint8_t priv[P256_SCALAR_LEN], const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN],

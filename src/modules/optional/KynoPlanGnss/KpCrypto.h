@@ -88,8 +88,8 @@ bool aes128CcmDecrypt(const uint8_t key[AES128_KEY_LEN], const uint8_t nonce[CCM
 constexpr size_t CCM_STREAM_MAX_AAD = 33;   // SPEC 8.1 AAD
 constexpr size_t CCM_STREAM_MAX_TEXT = 160; // SPEC 8.6 padded plaintext
 
-// One direction of the 1 Hz stream: key and RAM buffer live here, so frames never allocate or end() the CC310 library
-// (begin() idempotent, end() not ref-counted, LESC only begin()s); cryptLock is taken per frame only.
+// One direction of the 1 Hz stream: key and RAM buffer live here, so frames never allocate; cryptLock is taken per
+// frame only.
 class CcmStream
 {
   public:

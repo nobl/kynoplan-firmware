@@ -52,12 +52,17 @@
 // exists; the file surviving rmDir("/prefs"); the identity file deletable over the admin API.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
-// case instead: EnrollmentStore must not be linked into an unflagged build. That pins the module's flag-only guards;
-// the regression guarded is the module creeping back into every unflagged env, as it did when its guards also accepted
-// PIO_UNIT_TESTING. The full suite runs in [env:coverage-kynoplan].
+// case instead: EnrollmentStore must not be linked into an unflagged build (probed through a mangled symbol, which the
+// flagged suite proves resolves). That pins the module's flag-only guards; the regression guarded is the module
+// creeping back into every unflagged env, as it did when its guards also accepted PIO_UNIT_TESTING. The full suite runs
+// in [env:coverage-kynoplan].
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "FSCommon.h"
 #include "TestUtil.h"
+
+// Mangled name of kynoplan::defaultEnrollmentStorage() (EnrollmentStore.cpp).
+extern "C" void kpProbeDefaultEnrollmentStorage() __asm__("_ZN8kynoplan24defaultEnrollmentStorageEv") __attribute__((weak));
+
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
@@ -1689,10 +1694,18 @@ void test_real_fs_stale_tmp_and_truncated_file(void)
 
 #endif // FSCom
 
+// The flagged half of the unflagged probe: the mangled name it checks is the real symbol, so a signature change cannot
+// turn the unflagged case into a probe of a name that never exists.
+static void test_unflagged_probe_symbol_resolves_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeDefaultEnrollmentStorage != nullptr);
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
+    RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     RUN_TEST(test_missing_file_loads_empty_and_reports_missing);
     RUN_TEST(test_roundtrip_identity_slots_and_counter);
     RUN_TEST(test_identity_set_once_and_private_key_hidden_without_identity);
@@ -1753,13 +1766,7 @@ void loop() {}
 
 #else // !KYNOPLAN_GNSS_STREAM
 
-// Weak references: they resolve to null unless the module objects are linked into this binary.
 #include <unity.h>
-namespace kynoplan
-{
-class EnrollmentStorage;
-EnrollmentStorage &defaultEnrollmentStorage() __attribute__((weak));
-} // namespace kynoplan
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -1767,7 +1774,7 @@ void tearDown(void) {}
 // The store holds the identity private key; an unflagged build must carry none of its code.
 static void test_enrollment_store_not_linked_without_flag(void)
 {
-    TEST_ASSERT_TRUE_MESSAGE(&kynoplan::defaultEnrollmentStorage == nullptr, "EnrollmentStore linked into an unflagged build");
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeDefaultEnrollmentStorage == nullptr, "EnrollmentStore linked into an unflagged build");
 }
 
 void setup()

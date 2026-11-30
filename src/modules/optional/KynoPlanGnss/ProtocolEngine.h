@@ -147,7 +147,7 @@ class ProtocolEngine
     bool haveConnGen_ = false;
     uint32_t connGen_ = 0;
     uint32_t helloFailures_ = 0;
-    bool helloSpaced_ = false; // a Hello was answered at helloAtMs_; cleared once the spacing has passed
+    bool helloSpaced_ = false; // a Hello was challenged or its point refused at helloAtMs_; cleared once the spacing passed
     uint32_t helloAtMs_ = 0;
 
     Pending pending_ = {};

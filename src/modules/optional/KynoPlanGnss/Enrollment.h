@@ -15,9 +15,8 @@
 namespace kynoplan
 {
 
-// SPEC 6.2-6.4, 7.4, 13: arming by gesture, one attempt per arming, the comparison code, and the persistent failure counter.
-// Main loop only. Entropy draw order per BeginEnrollment: random(4) enrollment_id (big-endian, redrawn while 0),
-// random(16) device_nonce.
+// SPEC 6.2-6.4, 7.4, 13: gesture arming, one attempt per arming, comparison code, persistent failure counter. Main loop
+// only. Entropy order per BeginEnrollment: random(4) enrollment_id (big-endian, redrawn while 0), random(16) nonce.
 class Enrollment
 {
   public:

@@ -1,4 +1,4 @@
-// KpCrypto backend for the nRF52840 CC310 (Adafruit nRFCrypto CRYS API), every call under cryptLock inside begin()/end().
+// KpCrypto backend for the nRF52840 CC310 (Adafruit nRFCrypto CRYS API), every call under cryptLock after begin().
 // Inputs are copied to RAM first: the CC310 DMA cannot read flash.
 #include "KpCryptoBackend.h"
 
@@ -35,19 +35,14 @@ concurrency::Lock *acquire(concurrency::Lock *l)
     return l;
 }
 
-// cryptLock, then nRFCrypto.begin() (the HardwareRNG / EncryptedStorage convention); released in reverse order.
-// keepStarted (CcmStream frames): skip end(), so a library whose end() tears down is not restarted every frame.
+// cryptLock, then an idempotent nRFCrypto.begin(). Never end(): it is an on/off flag, not a count, and would stop the
+// library under Bluefruit LESC, which begins it once. The CC310 itself is powered only per operation by the library.
 class Cc310Session
 {
   public:
-    explicit Cc310Session(bool keepStarted = false)
-        : lock_(acquire(cryptLock)), started_(nRFCrypto.begin()), keepStarted_(keepStarted)
-    {
-    }
+    Cc310Session() : lock_(acquire(cryptLock)), started_(nRFCrypto.begin()) {}
     ~Cc310Session()
     {
-        if (started_ && !keepStarted_)
-            nRFCrypto.end();
         if (lock_)
             lock_->unlock();
     }
@@ -58,7 +53,6 @@ class Cc310Session
   private:
     concurrency::Lock *lock_;
     bool started_;
-    bool keepStarted_;
 };
 
 // Zeroed heap object, wiped before it is freed (CRYS contexts and temp buffers are too large for task stacks).
@@ -127,7 +121,7 @@ bool ccmLocked(SaSiAesEncryptMode_t mode, const uint8_t *key, const uint8_t *non
     return ok;
 }
 
-// streamBuf: a CcmStream's buffer (no heap, library kept started), or nullptr for a one-shot call.
+// streamBuf: a CcmStream's buffer (no heap), or nullptr for a one-shot call.
 bool ccm(SaSiAesEncryptMode_t mode, const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aadLen,
          const uint8_t *in, size_t len, uint8_t *out, uint8_t *mac, uint8_t *streamBuf, size_t streamBufLen)
 {
@@ -136,7 +130,7 @@ bool ccm(SaSiAesEncryptMode_t mode, const uint8_t *key, const uint8_t *nonce, co
     if (streamBuf) {
         if (aadLen + len > streamBufLen)
             return false;
-        Cc310Session cc(true);
+        Cc310Session cc;
         return cc.ok() && ccmLocked(mode, key, nonce, aad, aadLen, in, len, out, mac, streamBuf);
     }
     Cc310Session cc;
@@ -201,10 +195,10 @@ bool blindingRandom(uint8_t *dest, unsigned size)
     return size <= CRYS_MAX_LEN && nRFCrypto.Random.generate(dest, (uint16_t)size);
 }
 
-// Not HardwareRNG::fill(): its end() would stop the library under the CcmStream and LESC users (RISK-004).
+// Not HardwareRNG::fill(): its end() would stop the library under Bluefruit LESC.
 bool randomBytes(uint8_t *dest, unsigned size)
 {
-    Cc310Session cc(true);
+    Cc310Session cc;
     return cc.ok() && blindingRandom(dest, size);
 }
 

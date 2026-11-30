@@ -120,8 +120,8 @@ ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
     return ProcessMessage::STOP;
 }
 
-// BLE task (or the main loop on portduino): a copy only, never a decode (RISK-001). No logging here. Stamped at ingress,
-// so a frame the Router delivers late (deferred local delivery) is still recognised as stale after a link event.
+// BLE task (or the main loop on portduino): a copy only, no decode or crypto, no logging. Stamped at ingress, so a frame
+// the Router delivers late (deferred local delivery) is still recognised as stale after a link event.
 void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 {
     const uint32_t link = linkGen.load(); // link before bleUp and conn: see onBleLinkEvent()
@@ -151,7 +151,7 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev)
     wake();
 }
 
-// Cross-task wake, as NotifiedWorkerThread::notifyCommon() does it; runOnce() never overwrites it (DEF-102).
+// Cross-task wake, as NotifiedWorkerThread::notifyCommon() does it; runOnce() never overwrites it.
 void KynoPlanGnssModule::wake()
 {
     setInterval(0);
@@ -421,9 +421,8 @@ uint32_t KynoPlanGnssModule::Adapters::nodeNum()
     return nodeDB ? nodeDB->getNodeNum() : 0;
 }
 
-// SPEC 4.2: unhealthy first (the engine adds self-test, store and identity), then the rebroadcast mode, then the receiver.
-// Frames reach the module at BLE ingress in every rebroadcast mode; CORE_PORTNUMS_ONLY and event mode (which drop
-// private ports on the mesh side) report REBROADCAST_MODE by decision Q1.
+// SPEC 4.2: unhealthy (the engine adds self-test, store, identity), then rebroadcast mode, then the receiver.
+// CORE_PORTNUMS_ONLY and event mode drop private ports on the mesh side, so they report REBROADCAST_MODE.
 kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 {
     if (!module.markersOk)
@@ -460,7 +459,7 @@ void KynoPlanGnssModule::Adapters::haptic(kynoplan::HapticCue cue)
     const uint8_t effect = cue == kynoplan::HapticCue::TICK    ? HAPTIC_TICK_EFFECT
                            : cue == kynoplan::HapticCue::SHORT ? HAPTIC_SHORT_EFFECT
                                                                : HAPTIC_LONG_EFFECT;
-    drv.setWaveform(0, effect); // both slots before every go(): ExternalNotificationModule shares the driver (R4)
+    drv.setWaveform(0, effect); // both slots before every go(): ExternalNotificationModule shares the driver
     drv.setWaveform(1, 0);
     drv.go();
 #else

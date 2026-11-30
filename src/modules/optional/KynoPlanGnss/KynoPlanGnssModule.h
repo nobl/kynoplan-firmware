@@ -12,16 +12,14 @@
 #include "mesh/SinglePortModule.h"
 #include <atomic>
 
-// LOG_DEBUG diagnostics for the engineering images: state transitions, gestures, loop/BLE stack high-water marks and
-// frames that held the main loop. On with -DKYNOPLAN_GNSS_DIAG=1 (the X1 and coverage-kynoplan envs set it); a release
-// build leaves it out. Errors and the start line are logged either way.
+// LOG_DEBUG diagnostics (transitions, gestures, stack high-water marks, slow frames), on with -DKYNOPLAN_GNSS_DIAG=1 as
+// the X1 and coverage-kynoplan envs set it. Errors and the start line are logged either way.
 #ifndef KYNOPLAN_GNSS_DIAG
 #define KYNOPLAN_GNSS_DIAG 0
 #endif
 
-// Device glue for ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): MeshService::handleToRadio() hands each accepted port-300
-// frame to the client-frame tap on the BLE task, which only copies it into the mailbox; runOnce() and the GPS and
-// button hooks (main loop) do the rest. Responses go to the phone only.
+// Device glue for ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): the BLE task only copies port-300 frames into the
+// mailbox; runOnce() and the GPS and button hooks (main loop) do the rest. Responses go to the phone only.
 class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThread
 {
   public:
@@ -123,9 +121,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     std::atomic<uint32_t> connGen{0}; // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
     uint32_t processedLinkGen = 0;    // main loop: what the engine has been told about
     uint32_t processedConnGen = 0;
-    // The BLE PhoneAPI's own link, not MeshService::api_state (a serial client's config would flip that): up from its
-    // want_config, down at its close (a ToRadio disconnect too) and at a new connection, as the PhoneAPI delivers
-    // FromRadio only after a want_config.
+    // The BLE PhoneAPI's own link, not MeshService::api_state (a serial client flips that): up from its want_config
+    // (FromRadio flows only after one), down at its close and at a new connection.
     std::atomic<bool> bleUp{false};
     std::atomic<bool> awake{false}; // mirror of engine.wantsReceiverAwake() for the GPS thread
     std::atomic<uint32_t> fullDrops{0};

@@ -401,7 +401,7 @@ void ProtocolEngine::handleHello(uint32_t now)
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
         return;
     }
-    // The throttles come before the point validation, so it never runs more often than they allow (7.4).
+    // The throttles come before the point validation, and a failed validation starts the spacing (7.1, 7.4).
     if (helloFailures_ >= HANDSHAKE_FAILURES_MAX) {
         stage_ = RejectStage::RATE_LIMIT;
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_RATE_LIMITED); // no retry_after_ms: reconnect required (7.4)
@@ -418,6 +418,8 @@ void ProtocolEngine::handleHello(uint32_t now)
     }
     if (!crypto::p256PublicKeyValid(hello.client_ephemeral_key.bytes, PUBLIC_KEY_BYTES)) {
         stage_ = RejectStage::VALIDATE_POINT;
+        helloSpaced_ = true; // each point check costs CC310 time: one per 2 s, not counted as a failure
+        helloAtMs_ = now;
         sendError(rid, kynoplan_gnss_v0_ErrorCode_ERROR_MALFORMED);
         return;
     }

@@ -27,9 +27,8 @@ bool kynoplanGnssWantsReceiverAwake();
 // Main-loop context only. Implemented in GPS.cpp; does nothing while the receiver is already searching.
 void kynoplanGnssKick();
 
-// PhoneAPI.cpp, TYPE_BLE only: a want_config restart (CONFIG_START) or a close (CLOSED, also a ToRadio disconnect) ends
-// the session (SPEC 3.10, 5). NRF52Bluetooth.cpp onConnect: a new physical BLE connection (CONNECTED), the only event
-// that resets the per-connection Hello throttles (7.4).
+// BLE PhoneAPI: CONFIG_START (want_config) and CLOSED end the session (SPEC 3.10, 5). NRF52Bluetooth onConnect:
+// CONNECTED, the only event that resets the per-connection Hello throttles (7.4).
 enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED, CONNECTED };
 using KynoplanLinkFn = void (*)(KynoplanBleLinkEvent ev);
 // Register the link sink once, before BLE runs; nullptr detaches.
