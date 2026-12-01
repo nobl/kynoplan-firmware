@@ -163,10 +163,12 @@ void ProtocolEngine::onLinkEvent(LinkEvent ev)
 {
     teardownSession();
     discardPending();
-    if (ev != LinkEvent::CLOSED)
+    if (ev == LinkEvent::CONFIG_RESTART)
+        helloFailures_ = 0; // v1.0.2: the 2 s Hello spacing is kept, measured from the last accepted Hello (3.4, 7.1)
+    if (ev == LinkEvent::NEW_CONNECTION) {
         resetHelloThrottles();
-    if (ev == LinkEvent::NEW_CONNECTION)
         haveConnGen_ = false;
+    }
 }
 
 void ProtocolEngine::discardPending()

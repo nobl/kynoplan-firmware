@@ -119,7 +119,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool lastPressed = false;
     std::atomic<uint32_t> linkGen{0};   // bumped on every link event: ends sessions (SPEC 5)
     std::atomic<uint32_t> connGen{0};   // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
-    std::atomic<uint32_t> configGen{0}; // bumped on CONFIG_START: a config restart also resets the throttles (3.4)
+    std::atomic<uint32_t> configGen{0}; // bumped on CONFIG_START: a config restart also resets the failure count (3.4)
     uint32_t processedLinkGen = 0;      // main loop: what the engine has been told about
     uint32_t processedConnGen = 0;
     uint32_t processedConfigGen = 0;

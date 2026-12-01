@@ -146,7 +146,7 @@ lint:
     - linters: [ALL]
       paths:
         - src/modules/optional/KynoPlanGnss/third_party/**
-    # Contract schema vendored byte-identical to kynoplan-protocol contract-v1.0, and the nanopb output generated
+    # Contract schema vendored byte-identical to kynoplan-protocol contract-v1.0.2, and the nanopb output generated
     # from it by proto/regen.py (see proto/VENDORED.txt). regen.py itself stays linted.
     - linters: [ALL]
       paths:

@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Every number of KynoPlan GNSS contract v1.0 (kynoplan-protocol SPEC.md, tag contract-v1.0) with its section.
+// Every number of KynoPlan GNSS contract v1.0 (kynoplan-protocol SPEC.md, tag contract-v1.0.2) with its section.
 // Values marked "default" are firmware choices for points the SPEC leaves open, not contract numbers.
 namespace kynoplan
 {

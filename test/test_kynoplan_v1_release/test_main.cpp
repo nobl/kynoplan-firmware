@@ -1,5 +1,6 @@
 // Conformance of the KynoPlan GNSS v1 single-link release and handover rules at the decision level: every
-// release_traces entry of fixtures/v1/device_timing_traces.json (kynoplan-protocol tag contract-v1.0, exported as
+// release_traces entry of fixtures/v1/device_timing_traces.json (kynoplan-protocol tag contract-v1.0.2, release_traces
+// unchanged since contract-v1.0, exported as
 // test/support/KpProtocolVectorsV1.h: V1_RELEASE_TRACES / _STEPS / _OUTPUTS) replayed through LinkPolicy, plus the
 // orderings and edges no trace discriminates.
 //

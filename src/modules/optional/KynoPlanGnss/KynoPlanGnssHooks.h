@@ -28,7 +28,8 @@ bool kynoplanGnssWantsReceiverAwake();
 void kynoplanGnssKick();
 
 // BLE PhoneAPI: CONFIG_START (want_config) and CLOSED end the session (SPEC 3.10, 5); CONFIG_START also resets the
-// Hello throttles (3.4). NRF52Bluetooth onConnect: CONNECTED, a new connection with fresh throttles (7.4).
+// Hello failure count, not the 2 s Hello spacing (3.4, v1.0.2). NRF52Bluetooth onConnect: CONNECTED, a new connection
+// with fresh throttles (7.4).
 enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED, CONNECTED };
 using KynoplanLinkFn = void (*)(KynoplanBleLinkEvent ev);
 // Register the link sink once, before BLE runs; nullptr detaches.

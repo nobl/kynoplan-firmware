@@ -1,12 +1,12 @@
 KynoPlan Enhanced GNSS protocol schema, vendored for the KynoPlan GNSS module (nanopb codec).
 
 Upstream:  kynoplan-protocol (the KynoPlan protocol contract repository)
-Tag:       contract-v1.0 (annotated tag d651c56)
-Commit:    0b2bc8e17fa32496f8ec8b31f00e40e4b7863d25
-License:   Apache-2.0. LICENSE and NOTICE verbatim; byte-identical at contract-v1.0 to the copies first vendored from
+Tag:       contract-v1.0.2 (annotated tag 8f42e0a)
+Commit:    0e5f8d11001612027ac1774b596e36154cbe9cae
+License:   Apache-2.0. LICENSE and NOTICE verbatim; byte-identical at contract-v1.0.2 to the copies first vendored from
            contract-v0.1 (LICENSE) and contract-v0.1.1 (NOTICE).
 
-Files (byte-identical to contract-v1.0:proto/kynoplan/gnss/v1/<file>):
+Files (byte-identical to contract-v1.0.2:proto/kynoplan/gnss/v1/<file>, unchanged since contract-v1.0):
   kynoplan_gnss.proto    sha256 a93f91b8583dbf4ce11a413158db47c6b75009cd9ae0a7f91d28d83f4ec152c3
   kynoplan_gnss.options  sha256 821ac32b302b222973ecee653b9e14757c099a8061f6842bf0a696efd401a807
 

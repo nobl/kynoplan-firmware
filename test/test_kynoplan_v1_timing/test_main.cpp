@@ -1,9 +1,9 @@
 // Conformance of the KynoPlan GNSS device timers with contract v1.0 fixtures/v1/device_timing_traces.json (kynoplan-protocol
-// tag contract-v1.0), part 1: the session_traces (6) and stream_traces (4) tables, replayed byte for byte through
+// tag contract-v1.0.2), part 1: the session_traces (6) and stream_traces (4) tables, replayed byte for byte through
 // ProtocolEngine (src/modules/optional/KynoPlanGnss/ProtocolEngine.cpp) with Stream (Stream.cpp), SecureChannel and the
 // handshake code. The vectors are the V1_TIMING_* tables of test/support/KpProtocolVectorsV1.h, exported from the tag by
 // export_c_v1_vectors.py; regenerate, never edit. release_traces are stage S5 (LinkPolicy) and are not replayed here;
-// only the SessionEnded{IDLE} bytes of release trace session_ended_idle are used (see the deviation below).
+// only the SessionEnded{IDLE} bytes of release trace session_ended_idle are used, as a cross-check of the session trace.
 //
 // Contract pinned here:
 //  - SPEC 10.4 deadline timers: a window of T ms started at s covers [s, s + T); at s + T it has fired before any frame
@@ -16,18 +16,20 @@
 //    drop) and every `after` field (pending session id, live session id, handshake failures). Covered by name:
 //    handshake_accept_at_9999 (ClientAuth at +9 999 accepted, the idle timer from the ClientAuth),
 //    handshake_expired_at_10000 (+10 000 expired first, counted once), session_idle_edges (KeepAlives 29 999 ms apart
-//    keep the session, a failed envelope does not restart the timer, +30 000 after the last valid one finds no session),
-//    hello_spacing_edges (RATE_LIMITED with retry_after_ms 1000 and 1, a new challenge at +2 000, a ClientAuth for the
-//    replaced handshake), handshake_failures_reconnect (three expiries lock the connection until a disconnect) and
-//    config_restart_ends_session_and_throttles (want_config ends the session, the pending handshake and the throttles:
-//    a Hello 1 001 ms after the last accepted one is challenged). Every V1_TIMING_SESSIONS row is checked: its keys open
-//    the SessionEstablished the engine sealed for it;
+//    keep the session, a failed envelope does not restart the timer, +30 000 after the last valid one sends
+//    SessionEnded{IDLE} and then finds no session), hello_spacing_edges (RATE_LIMITED with retry_after_ms 1000 and 1, a
+//    new challenge at +2 000, a ClientAuth for the replaced handshake), handshake_failures_reconnect (three expiries lock
+//    the connection until a disconnect) and config_restart_resets_failures_keeps_hello_spacing (v1.0.2: want_config ends
+//    the session and the pending handshake and resets the failure count but keeps the 2 s Hello spacing: Hellos 1 001
+//    and 1 999 ms after the last accepted one get RATE_LIMITED with retry_after_ms 999 and 1, +2 000 is challenged;
+//    then three expiries lock the connection and a want_config lifts the lock). Every V1_TIMING_SESSIONS row is checked:
+//    its keys open the SessionEstablished the engine sealed for it;
 //  - the same session traces replayed with delivery lag: the main loop takes each frame up to 50 ms after its ingress
 //    (never past the next step), polling first at that later clock with the frame still queued; every output and
 //    `after` field must be identical. This is what separates the ingress instant from the pop instant;
-//  - SPEC 8.8 SessionEnded{IDLE} at the 30 s idle timeout: a push (request_id 0) sealed in the ending session under the
-//    next d2c counter, its SecureMessage and padded plaintext equal to the release trace session_ended_idle output
-//    (aa02020803), the whole 201-byte frame equal to the fixture session's own seal, sent before the teardown;
+//  - SPEC 8.8 SessionEnded{IDLE} at the 30 s idle timeout, byte-exact from session_idle_edges itself (contract-v1.0.2):
+//    the step's first output, a push (request_id 0) sealed in the ending session under the next d2c counter, its
+//    SecureMessage and padded plaintext also equal to the release trace session_ended_idle output (aa02020803);
 //  - stream_traces: all four scenarios (expiry at hand-off 1500 kept / 1501 dropped, StopStream with a pending sample at
 //    1500 handed off before STOPPED and at 1501 dropped and counted, the stream whose only sample expires, and the
 //    RECEIVER_SILENT cadence edges) with exactly the stream_model epochs, the phone queue free only at each sample
@@ -35,17 +37,15 @@
 //    and the replay matching produced_samples, heartbeat instants, periods, expected_accounting and client_view;
 //  - completeness: each table's rows are counted as they are replayed, so a short export or a skipped row fails.
 //
-// Deviation from the fixture, reported to the contract (S3): session_traces' notes say timer_events "send nothing", and
-// session_idle_edges step t = 90 098 lists no outputs, while SPEC 8.8 / 9.7 and release trace session_ended_idle require
-// SessionEnded{IDLE} at the idle timeout. The replay therefore takes exactly one SessionEnded{IDLE} frame first at a step
-// whose timer_events include session_idle_timeout (checked as above), then the fixture outputs byte-exact. That is the
-// only such step in the six traces (counted).
+// No deviation from the fixture: every output is the fixture's, byte-exact, and nothing else is sent (the S3 tolerance
+// of one SessionEnded{IDLE} not in the fixture is gone with contract-v1.0.2).
 //
 // Regressions guarded: onFrame() judging a frame at the main loop's clock instead of its ingress stamp (fails the lag
 // replay at +9 999); poll() expiring a deadline past a queued frame's instant; any deadline off by one (9 999 / 10 000,
 // 29 999 / 30 000, 1 999 / 2 000); an expiry counted twice or not at all; a failed envelope restarting the idle timer;
-// a config restart keeping the Hello spacing or failure count; a disconnect keeping them; no SessionEnded at the idle
-// timeout, one sealed after the teardown (never sent), with a request_id, another reason or counter; the Hello spacing
+// a config restart resetting the Hello spacing or keeping the failure count; a disconnect keeping either; no
+// SessionEnded at the idle timeout, a second one, one sealed after the teardown (never sent), with a request_id, another
+// reason or counter; the Hello spacing
 // started by a refused Hello; the stream expiry, StopStream hand-off and heartbeat edges of the stream traces; a fixture
 // row silently skipped.
 //
@@ -308,23 +308,14 @@ struct SessionReplay {
         return V1_TIMING_SESSIONS[0];
     }
 
-    // The idle timeout's SessionEnded{IDLE} of session sessionId (see the header: not in the fixture's step outputs).
-    void expectSessionEndedIdle(uint32_t sessionId)
+    // The idle timeout's SessionEnded{IDLE} of session sessionId: the step's first output, already compared byte-exact
+    // with the fixture. What the client reads from it: a push under the next d2c counter, reason IDLE, the SecureMessage
+    // and padded plaintext of release trace session_ended_idle.
+    void checkSessionEndedIdle(const Bytes &got, uint32_t sessionId)
     {
         const KpV1TimingSession &s = sessionRow(sessionId);
         const KpV1ReleaseOutput &ref = sessionEndedIdleFixture();
-        Bytes got = d->take(what);
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(SECURE_FRAME_BYTES, got.size(), what);
-        // Byte-exact: the fixture session's own seal of the fixture message under the next counter.
-        SecureMessage want;
-        ref.decrypted(want);
-        SecureChannel dev;
-        TEST_ASSERT_TRUE(dev.begin(sessionId, s.negotiatedVersion, s.kC2d.data, s.kD2c.data, SecureChannel::Role::DEVICE));
-        dev.setCountersForTest(lastD2c + 1, 0);
-        uint8_t frame[SECURE_FRAME_BYTES];
-        TEST_ASSERT_TRUE(dev.seal(want, frame));
-        expectBytes(got.data(), got.size(), KpV1Bytes{frame, sizeof(frame)}, what);
-        // And what the client reads: a push, reason IDLE, the fixture SecureMessage and padded plaintext.
         SecureChannel cl;
         TEST_ASSERT_TRUE(cl.begin(sessionId, s.negotiatedVersion, s.kC2d.data, s.kD2c.data, SecureChannel::Role::CLIENT));
         cl.setCountersForTest(1, lastD2c);
@@ -343,7 +334,6 @@ struct SessionReplay {
         uint8_t padded[PLAINTEXT_BYTES];
         TEST_ASSERT_TRUE(padMessage(enc, len, padded));
         expectBytes(padded, sizeof(padded), ref.paddedPlaintext, what);
-        lastD2c++;
         idleNotices++;
     }
 
@@ -394,14 +384,15 @@ struct SessionReplay {
         default:
             TEST_FAIL_MESSAGE(what);
         }
-        if (idleTimeout)
-            expectSessionEndedIdle(liveBefore);
+        TEST_ASSERT_TRUE_MESSAGE(!idleTimeout || s.outputCount > 0, what); // the fixture lists the SessionEnded{IDLE}
         for (uint32_t o = s.firstOutput; o < s.firstOutput + s.outputCount; o++) {
             const KpV1Output &out = V1_TIMING_OUTPUTS[o];
             TEST_ASSERT_EQUAL_UINT32_MESSAGE(i, out.step, what);
             TEST_ASSERT_EQUAL_MESSAGE(KP_V1_TRANSPORT_BLE, out.transport, what);
             Bytes got = d->take(what);
             expectBytes(got.data(), got.size(), out.frame, what);
+            if (idleTimeout && o == s.firstOutput)
+                checkSessionEndedIdle(got, liveBefore);
             if (out.secure)
                 lastD2c = out.counter;
             outputs++;
@@ -969,7 +960,7 @@ static void test_timing_tables_complete_and_timers_match_the_firmware(void)
     TEST_ASSERT_EQUAL_UINT32(6, countOf(V1_TIMING_SESSION_TRACES));
     TEST_ASSERT_EQUAL_UINT32(4, countOf(V1_TIMING_STREAM_TRACES));
     TEST_ASSERT_EQUAL_UINT32(4, countOf(V1_TIMING_SESSIONS));
-    TEST_ASSERT_EQUAL_UINT32(34, countOf(V1_TIMING_STEPS));
+    TEST_ASSERT_EQUAL_UINT32(42, countOf(V1_TIMING_STEPS));
     TEST_ASSERT_EQUAL_UINT32(4, countOf(V1_TIMING_STREAM_SESSIONS));
     TEST_ASSERT_TRUE(countOf(V1_RELEASE_TRACES) > 0); // S5
     const KpV1TimingTimers &t = V1_TIMING_TIMERS;
@@ -986,15 +977,15 @@ static void test_timing_tables_complete_and_timers_match_the_firmware(void)
 }
 
 // session_traces, all six, every frame handled at its arrival with no poll before it: onFrame() itself fires the
-// deadlines due at the frame's instant. Every output byte-exact (plus the SessionEnded{IDLE} of the deviation), every
-// `after` field and envelope result; all rows of the steps, outputs and sessions tables replayed.
+// deadlines due at the frame's instant. Every output byte-exact and nothing else (the SessionEnded{IDLE} included, from
+// the fixture), every `after` field and envelope result; all rows of the steps, outputs and sessions tables replayed.
 static void test_session_traces_byteExact_frames_judged_at_arrival(void)
 {
     SessionTotals t = replaySessionTraces(0);
     TEST_ASSERT_EQUAL_UINT32(countOf(V1_TIMING_STEPS), t.steps);
     TEST_ASSERT_EQUAL_UINT32(countOf(V1_TIMING_OUTPUTS), t.outputs);
     TEST_ASSERT_EQUAL_UINT32(countOf(V1_TIMING_SESSIONS), t.sessions);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, t.idleNotices, "exactly one step (session_idle_edges t=90098) ends a session idle");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, t.idleNotices, "exactly one step (session_idle_edges t=90098) sends SessionEnded{IDLE}");
 }
 
 // The same six traces with delivery lag (SPEC 10.4, plan TM-1): each frame is taken by the main loop up to 50 ms after

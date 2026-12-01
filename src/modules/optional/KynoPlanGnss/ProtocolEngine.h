@@ -39,8 +39,9 @@ class ProtocolEngine
     // One received frame of the BLE connection connGen, judged at its ingress instant atMs (10.4); a new connGen is a
     // new connection (throttles reset).
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t atMs);
-    // Every link event ends the session and the pending handshake. A config restart and a new physical connection also
-    // reset the per-connection Hello throttles (3.4, 7.4); a close without either (a ToRadio disconnect) keeps them.
+    // Every link event ends the session and the pending handshake. A new physical connection resets both per-connection
+    // Hello throttles; a config restart resets only the failure count and keeps the 2 s spacing (3.4, 7.1, 7.4, v1.0.2);
+    // a close without either (a ToRadio disconnect) keeps both.
     enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION };
     void onLinkEvent(LinkEvent ev);
     // One button sample (ButtonThread, main loop); true = the engine owns the button and nothing else may act on it.

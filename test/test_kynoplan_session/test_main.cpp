@@ -38,7 +38,8 @@
 //    (replaced) session_id gets AUTH_FAILED and neither discards nor counts against the pending handshake (7.1); three
 //    failures (bad signature, unknown key, 10 s expiry) make every further Hello RATE_LIMITED with no
 //    retry_after_ms - a close alone (LinkEvent::CLOSED, a ToRadio disconnect) keeps the count and the spacing, a
-//    config restart (3.4) or a new connection (event or generation) clears both;
+//    config restart (3.4, contract-v1.0.2) clears the count and keeps the spacing, a new connection (event or
+//    generation) clears both;
 //  - SPEC 7.1 unknown key_id: still challenged, and ClientAuth still costs exactly one verification - against the
 //    fixed dummy key - before AUTH_FAILED, even when the signature is valid for the dummy key;
 //  - SPEC 7.1/8.5 the 10 s handshake window ([0, 9999] ms accepted, 10000 refused) and SessionEstablished sealed with
@@ -71,8 +72,9 @@
 // malformed or rate-limited Hello moving the throttle or killing the pending handshake, an invalid-point Hello starting
 // the spacing again or counted as a failure (three bad points would lock the connection); the 2 s window off by one or
 // without retry_after_ms; a superseded Hello counted (three retries would lock the connection); a config restart
-// keeping the throttles (contrary to fixture config_restart_ends_session_and_throttles), a close alone clearing them
-// (DEF-101), or a new connection keeping them; a session timeout without SessionEnded{IDLE}, with it sealed after the
+// keeping the failure count or clearing the spacing (contrary to fixture
+// config_restart_resets_failures_keeps_hello_spacing), a close alone clearing either (DEF-101), or a new connection
+// keeping them; a session timeout without SessionEnded{IDLE}, with it sealed after the
 // teardown (never sent) or under another counter, or a SessionEnded on a link event; the unknown-key path
 // skipping the verification (a timing oracle for enrollment) or trusting its result; the 10 s or 30 s boundary off by
 // one or not wrap-safe; a session that survives its 3rd failure or counter exhaustion with its keys; a retransmitted
@@ -1179,10 +1181,10 @@ static void test_new_hello_replaces_pending_without_counting_a_failure(void)
     connect(cl);
 }
 
-// SPEC 3.4 / 7.4 (fixture config_restart_ends_session_and_throttles): a close without a new connection or config
-// restart (a ToRadio disconnect) keeps the count and the spacing (DEF-101); a config restart and a new connection clear
-// both.
-static void test_three_failures_lock_hello_without_retry_after_close_keeps_config_restart_and_connection_clear(void)
+// SPEC 3.4 / 7.1 / 7.4 (contract-v1.0.2, fixture config_restart_resets_failures_keeps_hello_spacing): a close without
+// a new connection or config restart (a ToRadio disconnect) keeps the count and the spacing (DEF-101); a config restart
+// clears the count but keeps the spacing of the last accepted Hello; a new connection clears both.
+static void test_three_failures_lock_hello_close_keeps_both_config_restart_clears_count_connection_clears_both(void)
 {
     using LE = ProtocolEngine::LinkEvent;
     for (LE clears : {LE::CONFIG_RESTART, LE::NEW_CONNECTION}) {
@@ -1207,7 +1209,7 @@ static void test_three_failures_lock_hello_without_retry_after_close_keeps_confi
         feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 101)));
         TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, take().which_body);
 
-        // The spacing of an accepted Hello also survives a close, and goes with the count.
+        // Both events clear the count; the spacing of an accepted Hello survives a close.
         rig->engine.onLinkEvent(clears);
         TEST_ASSERT_EQUAL_UINT32(0, rig->engine.helloFailuresForTest());
         hello(cl, 102);
@@ -1216,7 +1218,19 @@ static void test_three_failures_lock_hello_without_retry_after_close_keeps_confi
         feed(helloFrame(cl, 103));
         expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 103, HELLO_MIN_INTERVAL_MS - 1);
         rig->engine.onLinkEvent(clears);
-        connect(cl); // 1 ms after the accepted Hello: the spacing went with the restart
+        if (clears == LE::NEW_CONNECTION) {
+            connect(cl); // 1 ms after the accepted Hello: the spacing went with the connection
+            continue;
+        }
+        // v1.0.2: a config restart keeps it, measured from the accepted Hello, up to the last millisecond.
+        feed(helloFrame(cl, 104));
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 104, HELLO_MIN_INTERVAL_MS - 1);
+        advance(HELLO_MIN_INTERVAL_MS - 2);
+        feed(helloFrame(cl, 105));
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 105, 1);
+        TEST_ASSERT_EQUAL_UINT32(0, rig->engine.helloFailuresForTest()); // a refused Hello is not a failure
+        advance(1);
+        connect(cl);
     }
 }
 
@@ -1871,7 +1885,7 @@ void setup()
     RUN_TEST(test_hello_rate_limit_one_per_2s_with_exact_retry_after_pending_untouched);
     RUN_TEST(test_invalid_point_hellos_start_no_spacing_and_count_nothing);
     RUN_TEST(test_new_hello_replaces_pending_without_counting_a_failure);
-    RUN_TEST(test_three_failures_lock_hello_without_retry_after_close_keeps_config_restart_and_connection_clear);
+    RUN_TEST(test_three_failures_lock_hello_close_keeps_both_config_restart_clears_count_connection_clears_both);
     RUN_TEST(test_failure_count_is_per_connection_generation);
     RUN_TEST(test_handshake_window_9999_accepted);
     RUN_TEST(test_handshake_expires_at_10000_and_expiry_counts_as_failure);

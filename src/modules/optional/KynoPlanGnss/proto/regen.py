@@ -2,7 +2,7 @@
 """Regenerate (or check) the nanopb code for the vendored KynoPlan GNSS contract schema.
 
     ~/.platformio/penv/bin/python src/modules/optional/KynoPlanGnss/proto/regen.py [--check]
-        [--protocol-repo ../kynoplan-protocol] [--ref contract-v1.0]
+        [--protocol-repo ../kynoplan-protocol] [--ref contract-v1.0.2]
 
 Refuses unless the ref resolves to the pinned contract commit, the vendored .proto/.options are byte-equal to that
 commit, and the generator is the pinned nanopb. Writes generated/kynoplan_gnss.pb.h and .pb.c.inc; with --check it
@@ -22,8 +22,8 @@ MODULE_DIR = os.path.dirname(PROTO_DIR)
 FIRMWARE_ROOT = os.path.abspath(os.path.join(MODULE_DIR, "..", "..", "..", ".."))
 GENERATED_DIR = os.path.join(MODULE_DIR, "generated")
 
-CONTRACT_REF = "contract-v1.0"
-CONTRACT_COMMIT = "0b2bc8e17fa32496f8ec8b31f00e40e4b7863d25"
+CONTRACT_REF = "contract-v1.0.2"
+CONTRACT_COMMIT = "0e5f8d11001612027ac1774b596e36154cbe9cae"
 CONTRACT_PATH = "proto/kynoplan/gnss/v1"
 VENDORED = ("kynoplan_gnss.proto", "kynoplan_gnss.options")
 OUTPUTS = ("kynoplan_gnss.pb.h", "kynoplan_gnss.pb.c.inc")

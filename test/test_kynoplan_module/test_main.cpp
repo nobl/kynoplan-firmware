@@ -21,9 +21,9 @@
 //   - ENR-1 / SPEC 3.4: the contract's non-BLE pre-session rows (KpProtocolVectorsV1.h V1_PRE_SESSION: enrollment,
 //     handshake, capabilities and secure frames on USB serial, an EnrollBegin over LoRa) are dropped at ingress with no
 //     response and no state change, while the same bytes on the BLE PhoneAPI are answered.
-//   - SPEC 3.4 / 3.10 / 5 / 7.4 (contract v1.0 fixture config_restart_ends_session_and_throttles; review DEF-101): a
-//     want_config restart ends the session and resets the per-connection Hello throttles (the 3-failure lock and the
-//     2 s spacing), like a new physical connection; a ToRadio disconnect ends the session and keeps them, and nothing
+//   - SPEC 3.4 / 3.10 / 5 / 7.4 (contract-v1.0.2 fixture config_restart_resets_failures_keeps_hello_spacing; review
+//     DEF-101): a want_config restart ends the session and resets the 3-failure lock but keeps the 2 s Hello spacing;
+//     a new physical connection resets both; a ToRadio disconnect ends the session and keeps both, and nothing
 //     reaches the engine after it until the next want_config; a ClientHello no answer could reach costs no crypto;
 //   - SPEC 10.4 (plan TM-1): a frame's instant is its BLE ingress, stamped in IngressMailbox::push(): a ClientAuth
 //     queued 9 999 ms after the DeviceChallenge and popped at 10 050 is accepted, one queued at 10 000 finds the
@@ -59,9 +59,9 @@
 // Regressions guarded: a decode or reply on the BLE task; a serial, mesh or loopback packet reaching the engine (an
 // enrollment or handshake over USB or LoRa, an answer on USB, a V1_PRE_SESSION row added without a test); the
 // want_config or close hook removed, swapped or applied to non-BLE transports; a config restart that keeps the Hello
-// throttles, a ToRadio disconnect that resets them, or a new connection that does not; a frame judged at its pop
-// instead of its ingress, or a poll that expires a deadline before a queued frame of an earlier instant is handled;
-// Hello crypto for an unreachable answer; a lost
+// failure lock or clears the spacing, a ToRadio disconnect that resets them, or a new connection that does not; a
+// frame judged at its pop instead of its ingress, or a poll that expires a deadline before a queued frame of an
+// earlier instant is handled; Hello crypto for an unreachable answer; a lost
 // cross-task wake; a frame stamped at delivery instead of ingress; a send reported done that was not queued; the
 // mailbox overflow not counted; stale frames processed; the link-generation check dropped from linkUp(); a module
 // that sends unsolicited port-300 frames; a sample sent into an occupied phone queue or displacing a mesh packet;
@@ -708,10 +708,11 @@ static void expectHelloRateLimited(const char *why)
     Time::advanceTestMillis(HELLO_MIN_INTERVAL_MS + 1);
 }
 
-// SPEC 3.4 / 3.10 / 7.4 (fixture config_restart_ends_session_and_throttles): want_config ends the session (a secure
-// frame of it is dropped silently) and, like a disconnect, the per-connection throttles: after it the 3-failure lock is
-// gone, and so is the 2 s spacing of a Hello challenged just before it. Control: without the restart the spacing holds.
-void test_want_config_ends_the_session_and_resets_the_throttles(void)
+// SPEC 3.4 / 3.10 / 7.1 / 7.4 (contract-v1.0.2, fixture config_restart_resets_failures_keeps_hello_spacing):
+// want_config ends the session (a secure frame of it is dropped silently) and resets the 3-failure lock, but keeps the
+// 2 s spacing of a Hello challenged just before it, measured from that Hello: refused with the remaining wait before
+// and after the restart, challenged once the 2 s have passed.
+void test_want_config_ends_the_session_resets_the_lock_keeps_the_hello_spacing(void)
 {
     enrolledClient();
     TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
@@ -731,9 +732,13 @@ void test_want_config_ends_the_session_and_resets_the_throttles(void)
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(HELLO_MIN_INTERVAL_MS - 500, r.body.error.retry_after_ms, "control: the spacing runs");
     connectPhone(*ble);
+    r = client->hello();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the restart kept the spacing");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(HELLO_MIN_INTERVAL_MS - 500, r.body.error.retry_after_ms, "from the accepted Hello");
+    Time::advanceTestMillis(HELLO_MIN_INTERVAL_MS - 500);
     dc = client->hello();
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body,
-                                     "the restart cleared the spacing");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body, "2 s after the accepted Hello");
 }
 
 /// A well-formed ClientHello of `cl`, sent without waiting for an answer.
@@ -755,8 +760,8 @@ static void sendHelloOnly(KpClient &cl)
 
 // Review DEF-101 as amended by contract v1.0 (plan Q7): a ToRadio disconnect ends the session and is reported as
 // CLOSED, which keeps the throttles in the engine (test_kynoplan_session); through the BLE PhoneAPI nothing reaches the
-// engine after it until the next want_config (frames are dropped at ingress), and that config restart resets them
-// (SPEC 3.4), so the lock is gone for the next Hello. No v1 fixture has a Hello after a close without a restart.
+// engine after it until the next want_config (frames are dropped at ingress), and that config restart resets the
+// failure count (SPEC 3.4), so the lock is gone for the next Hello. No v1 fixture has a Hello after a close without a restart.
 void test_todisconnect_ends_the_session_and_the_next_want_config_resets_the_throttles(void)
 {
     enrolledClient();
@@ -1653,7 +1658,7 @@ void setup()
     RUN_TEST(test_ble_task_path_only_fills_the_mailbox);
     RUN_TEST(test_non_ble_transports_and_non_client_sources_are_refused);
     RUN_TEST(test_enr1_non_ble_pre_session_rows_are_dropped_at_ingress);
-    RUN_TEST(test_want_config_ends_the_session_and_resets_the_throttles);
+    RUN_TEST(test_want_config_ends_the_session_resets_the_lock_keeps_the_hello_spacing);
     RUN_TEST(test_todisconnect_ends_the_session_and_the_next_want_config_resets_the_throttles);
     RUN_TEST(test_physical_reconnect_resets_the_throttles);
     RUN_TEST(test_no_hello_crypto_while_the_link_is_down);
