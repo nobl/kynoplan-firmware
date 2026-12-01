@@ -1,0 +1,203 @@
+#if defined(KYNOPLAN_GNSS_STREAM)
+
+#include "LinkPolicy.h"
+#include "mesh/Throttle.h"
+#include <string.h>
+
+namespace kynoplan
+{
+
+using Kind = LinkAction::Kind;
+using Why = LinkAction::Why;
+
+void LinkPolicy::expire(uint32_t nowMs, LinkActions &out)
+{
+    if (windowOpen_ && Throttle::deadlinePassedAt(nowMs, windowUntilMs_)) {
+        windowOpen_ = false;
+        releasedKeySet_ = false;
+        releasedPeer_ = PeerIdentity();
+    }
+    if (!link_.up)
+        return;
+    // A link that connected inside a window keeps its admission deadline after the window ends.
+    if (link_.admissionArmed && !link_.admitted && Throttle::deadlinePassedAt(nowMs, link_.admissionDeadlineMs)) {
+        link_ = Link();
+        out.add(Kind::DROP_LINK, Why::ADMISSION_TIMEOUT);
+        return;
+    }
+    if (link_.idleArmed && Throttle::deadlinePassedAt(nowMs, link_.idleReleaseAtMs)) {
+        link_ = Link();
+        out.add(Kind::DROP_LINK, Why::IDLE_RELEASE);
+    }
+}
+
+bool LinkPolicy::isReleasedKey(const uint8_t keyId[KEY_ID_BYTES]) const
+{
+    return windowOpen_ && releasedKeySet_ && memcmp(keyId, releasedKey_, KEY_ID_BYTES) == 0;
+}
+
+LinkActions LinkPolicy::advance(uint32_t nowMs)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    return out;
+}
+
+LinkActions LinkPolicy::connected(uint32_t nowMs, const PeerIdentity &peer)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    link_ = Link();
+    if (windowOpen_ && peer.sameAs(releasedPeer_)) {
+        out.add(Kind::DROP_LINK, Why::RELEASED_PEER);
+        return out;
+    }
+    link_.up = true;
+    if (windowOpen_) {
+        link_.admissionArmed = true;
+        link_.admissionDeadlineMs = nowMs + ADMISSION_MS;
+    }
+    return out;
+}
+
+LinkActions LinkPolicy::disconnected(uint32_t nowMs)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    link_ = Link();
+    return out;
+}
+
+LinkActions LinkPolicy::clientHello(uint32_t nowMs, const uint8_t keyId[KEY_ID_BYTES])
+{
+    LinkActions out;
+    expire(nowMs, out);
+    if (link_.up && isReleasedKey(keyId)) {
+        link_ = Link();
+        out.add(Kind::DROP_LINK, Why::RELEASED_KEY_ID);
+    }
+    return out;
+}
+
+LinkActions LinkPolicy::sessionEstablished(uint32_t nowMs, const uint8_t keyId[KEY_ID_BYTES])
+{
+    LinkActions out;
+    expire(nowMs, out);
+    if (!link_.up)
+        return out;
+    link_.sessionLive = true;
+    memcpy(link_.sessionKey, keyId, KEY_ID_BYTES);
+    link_.stream = false;
+    link_.idleArmed = false;
+    if (!isReleasedKey(keyId))
+        link_.admitted = true;
+    return out;
+}
+
+LinkActions LinkPolicy::sessionEnded(uint32_t nowMs, bool idleTimeout)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    if (!link_.up || !link_.sessionLive)
+        return out;
+    if (idleTimeout)
+        out.add(Kind::SESSION_ENDED, Why::IDLE);
+    link_.sessionLive = false;
+    link_.stream = false;
+    link_.idleArmed = true;
+    link_.idleReleaseAtMs = nowMs + IDLE_RELEASE_MS;
+    return out;
+}
+
+LinkActions LinkPolicy::configRestart(uint32_t nowMs)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    if (!link_.up)
+        return out;
+    link_.sessionLive = false;
+    link_.stream = false;
+    link_.txn = TxnState::NONE;
+    link_.txnKeySet = false;
+    return out;
+}
+
+LinkActions LinkPolicy::stream(uint32_t nowMs, bool running)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    if (link_.up && link_.sessionLive)
+        link_.stream = running;
+    return out;
+}
+
+LinkActions LinkPolicy::transaction(uint32_t nowMs, TxnState state, const uint8_t *candidateKeyId, uint32_t generation)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    if (!link_.up)
+        return out;
+    link_.txn = state;
+    link_.txnGeneration = generation;
+    link_.txnKeySet = state != TxnState::NONE && candidateKeyId != nullptr;
+    if (link_.txnKeySet)
+        memcpy(link_.txnKey, candidateKeyId, KEY_ID_BYTES);
+    return out;
+}
+
+LinkActions LinkPolicy::press(uint32_t nowMs)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    edge_.seen = true;
+    edge_.txn = link_.up ? link_.txn : TxnState::NONE;
+    edge_.txnGeneration = link_.txnGeneration;
+    return out;
+}
+
+LinkActions LinkPolicy::hold(uint32_t nowMs, const PeerIdentity &peerAtHold)
+{
+    LinkActions out;
+    expire(nowMs, out);
+    const PressEdge edge = edge_.seen ? edge_ : PressEdge{true, link_.txn, link_.txnGeneration};
+    edge_ = PressEdge();
+    // Rule 4: no link, nothing released, no window.
+    if (!link_.up) {
+        out.add(Kind::HOLD_IGNORED, Why::NO_LINK);
+        return out;
+    }
+    // Rule 1, at the press edge: the same transaction was WAITING_FOR_HOLD then and still is.
+    if (edge.txn == TxnState::WAITING_FOR_HOLD && link_.txn == TxnState::WAITING_FOR_HOLD &&
+        edge.txnGeneration == link_.txnGeneration) {
+        out.add(Kind::HOLD_IGNORED, Why::ENROLLMENT_TRANSACTION);
+        return out;
+    }
+    // Rule 2, at the tick.
+    if (link_.stream) {
+        out.add(Kind::HOLD_IGNORED, Why::STREAM_RUNNING);
+        return out;
+    }
+    // Rule 3: CANCELLED, then SessionEnded, then the drop.
+    if (link_.txn != TxnState::NONE)
+        out.add(Kind::CANCEL_TRANSACTION, Why::HOLD_BEFORE_WAITING_FOR_HOLD);
+    if (link_.sessionLive) {
+        out.add(Kind::SESSION_ENDED, Why::RELEASED_BY_BUTTON);
+        memcpy(releasedKey_, link_.sessionKey, KEY_ID_BYTES);
+        releasedKeySet_ = true;
+    } else if (link_.txn != TxnState::NONE && link_.txnKeySet) {
+        memcpy(releasedKey_, link_.txnKey, KEY_ID_BYTES);
+        releasedKeySet_ = true;
+    } else {
+        releasedKeySet_ = false;
+    }
+    releasedPeer_ = peerAtHold;
+    windowOpen_ = true;
+    windowUntilMs_ = nowMs + RELEASE_WINDOW_MS;
+    link_ = Link();
+    out.add(Kind::DROP_LINK, Why::RELEASED_BY_BUTTON);
+    return out;
+}
+
+} // namespace kynoplan
+
+#endif // KYNOPLAN_GNSS_STREAM
