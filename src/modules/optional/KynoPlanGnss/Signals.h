@@ -22,9 +22,10 @@ class SignalPlayer
 
     explicit SignalPlayer(SignalOutput &out) : out_(out) {}
 
-    // Replaces whatever plays; the first cue is due at once.
+    // Replaces whatever plays; the first cue is due at once. A driver that plays the whole pattern (pattern()) gets it
+    // in one call and no cues follow.
     void play(Signal s, uint32_t nowMs);
-    void stop() { signal_ = Signal::NONE; }
+    void stop();
     void cue(HapticCue c) { out_.haptic(c); }
     // Plays the cues due at nowMs; ms until the next one, IDLE when nothing plays.
     uint32_t update(uint32_t nowMs);
@@ -35,6 +36,7 @@ class SignalPlayer
     Signal signal_ = Signal::NONE;
     uint32_t startMs_ = 0;
     uint8_t cuesDone_ = 0;
+    bool driverPattern_ = false; // the last play() went to out_.pattern(): stop() must reach the driver
 };
 
 } // namespace kynoplan

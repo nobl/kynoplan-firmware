@@ -44,10 +44,19 @@ struct DeviceStatus {
 
 enum class HapticCue : uint8_t { TICK, SHORT, LONG };
 
+// A whole owner signal (6.2) as one driver-timed pattern: SUCCESS = SHORT at 0 and 300 ms, FAILURE = LONG at 0 and
+// 1000 ms.
+enum class HapticPattern : uint8_t { SUCCESS, FAILURE };
+
 // Owner signals are haptic only (6.2): the X1 shows nothing on an LED.
 struct SignalOutput {
     virtual ~SignalOutput() {}
     virtual void haptic(HapticCue cue) = 0;
+    // Plays the whole pattern on the driver's own timing (the X1's DRV2605 sequencer). False = unsupported: the
+    // player then times the pattern's cues itself through haptic().
+    virtual bool pattern(HapticPattern) { return false; }
+    // Ends a pattern that pattern() started (factory reset).
+    virtual void stopPattern() {}
 };
 
 } // namespace kynoplan

@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "BondIdentity.h"
 #include "EnrollmentStore.h"
 #include "Gesture.h"
 #include "IngressMailbox.h"
@@ -51,7 +52,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool wantsReceiverAwake() const { return awake.load(); }
     // BLE PhoneAPI::available() (BLE task): the next side-queue frame as a packetPool packet the caller owns, or nullptr.
     meshtastic_MeshPacket *takeForPhone();
-    // The BLE link control the release rules use (drain-then-drop); peer identity is not resolved yet.
+    // The BLE link control the release rules use: peer identity from Bluefruit (BondIdentity.h), drain-then-drop.
     kynoplan::LinkControl &linkControl() { return linkAdapter; }
 
 #if defined(PIO_UNIT_TESTING)
@@ -70,6 +71,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // The physical drop requestDrop() ends in (Bluefruit.disconnect on the X1): counted here, then the hook, if set.
     static uint32_t physicalDropsForTest_;
     static void (*physicalDropForTest_)();
+    // The BLE stack linkControl() reads peer addresses and bonds from (null: none, every link unresolved).
+    static kynoplan::BleBondAccess *bondAccessForTest_;
     bool dropPendingForTest() const { return dropPending.load(); }
     bool linkDroppedForTest() const { return linkDropped(); }
     uint32_t staleDropsForTest() const { return staleDrops; }
@@ -106,10 +109,12 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
         bool hardwareId(uint8_t out[8]) override;
         kynoplan::Availability availability() override;
         void haptic(kynoplan::HapticCue cue) override;
+        bool pattern(kynoplan::HapticPattern p) override;
+        void stopPattern() override;
         KynoPlanGnssModule &module;
     };
 
-    // The engine's BLE LinkControl (SPEC 3.4 release: drain-then-drop; peer identities are S6b's).
+    // The engine's BLE LinkControl (SPEC 3.4 release): peer identities from the BLE stack, drain-then-drop.
     struct LinkAdapter : kynoplan::LinkControl {
         explicit LinkAdapter(KynoPlanGnssModule &m) : module(m) {}
         bool peerIdentityAtConnect(const kynoplan::PeerIdentity *released, kynoplan::PeerIdentity &out) override;

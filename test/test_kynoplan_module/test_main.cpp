@@ -453,6 +453,7 @@ void tearDown(void)
     KynoPlanGnssModule::runPointForTest_ = nullptr;
     KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
     KynoPlanGnssModule::physicalDropForTest_ = nullptr;
+    KynoPlanGnssModule::bondAccessForTest_ = nullptr;
     if (savedUserButton) {
         UserButtonThread = savedUserButton;
         savedUserButton = nullptr;
@@ -1838,6 +1839,103 @@ void test_hold_release_drains_cancelled_then_drops_the_link(void)
     myNodeInfo.device_id = savedId;
 }
 
+// A BLE stack with one bonded phone A (IRK A); the link shows an RPA that is A's or a stranger's.
+struct ReleasedPeerStack : kynoplan::BleBondAccess {
+    bool showsA = true;
+    uint8_t rpaSeed = 1;
+    int loads = 0;
+    int resolveCalls = 0;
+    static void irkA(uint8_t irk[kynoplan::BLE_IRK_BYTES]) { memset(irk, 0x3a, kynoplan::BLE_IRK_BYTES); }
+    bool peerAddress(kynoplan::BleAddress &out) override
+    {
+        out.type = kynoplan::BLE_ADDRESS_RANDOM_PRIVATE_RESOLVABLE;
+        memset(out.addr, showsA ? rpaSeed : 0xee, sizeof(out.addr)); // a fresh RPA each connection
+        return true;
+    }
+    bool resolves(const kynoplan::BleAddress &, const uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+    {
+        resolveCalls++;
+        uint8_t a[kynoplan::BLE_IRK_BYTES];
+        irkA(a);
+        return showsA && memcmp(irk, a, sizeof(a)) == 0;
+    }
+    bool loadPeerId(const kynoplan::BleAddress &, kynoplan::BleAddress &identity, uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+    {
+        loads++;
+        if (!showsA)
+            return false;
+        identity.type = kynoplan::BLE_ADDRESS_PUBLIC;
+        memset(identity.addr, 0xa1, sizeof(identity.addr));
+        irkA(irk);
+        return true;
+    }
+};
+
+/// Phone A in a session on the link; a HOLD releases it; the drop drains; A's link closes. The bond is read at the HOLD
+/// tick, from the button tap (main loop), never on the BLE task's ingress path.
+static void releaseBondedPhoneA(ReleasedPeerStack &stack)
+{
+    KynoPlanGnssModule::bondAccessForTest_ = &stack;
+    enrolledClient();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, stack.loads, "no bond read before the HOLD");
+    const uint32_t t = Time::getMillis() + 10;
+    kynoplanGnssOnButton(true, t);
+    TEST_ASSERT_EQUAL_INT(0, stack.loads);
+    kynoplanGnssOnButton(true, t + HOLD_TICK_MS);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, stack.loads, "the bond is read at the HOLD tick, in the button tap");
+    kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10);
+    TEST_ASSERT_TRUE(kpModule->linkDroppedForTest());
+    runModule();
+    pump(*ble); // SessionEnded{RELEASED_BY_BUTTON}
+    kynoFrames.clear();
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(1, KynoPlanGnssModule::physicalDropsForTest_);
+    disconnectPhone(*ble);
+    runModule();
+}
+
+/// A new physical link whose first frame (GetCapabilities) is already queued before the main loop sees the CONNECTED.
+static void reconnectWithAQueuedFrame()
+{
+    physicalConnect();
+    connectPhone(*ble);
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 51))));
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
+    runModule();
+}
+
+// SPEC 3.4 released peer through the glue: bonded A, released by a HOLD, reconnects on a fresh RPA with its first frame
+// already queued. The main loop resolves the RPA with the released IRK at the CONNECTED and drops the link before the
+// frame: no answer, a second physical drop. The bond itself is read only at the HOLD. Kills a peer check after the
+// frame, an adapter that ignores the injected stack or the released identity, and a bond read at CONNECTED.
+void test_released_peer_reconnect_with_a_queued_frame_is_dropped_before_the_frame(void)
+{
+    ReleasedPeerStack stack;
+    releaseBondedPhoneA(stack);
+    stack.rpaSeed = 2;
+    reconnectWithAQueuedFrame();
+    TEST_ASSERT_TRUE_MESSAGE(stack.resolveCalls >= 1, "the RPA was resolved against the released IRK");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, stack.loads, "CONNECTED reads no bond (resolution is ECB only)");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "the released peer is refused at CONNECTED");
+    expectNoKynoFrame("the queued frame of the released peer is never answered");
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(2, KynoPlanGnssModule::physicalDropsForTest_);
+}
+
+// The control: another phone on its own RPA in A's window is not refused; its queued frame is answered.
+void test_other_peer_reconnect_in_the_window_is_answered(void)
+{
+    ReleasedPeerStack stack;
+    releaseBondedPhoneA(stack);
+    stack.showsA = false;
+    reconnectWithAQueuedFrame();
+    TEST_ASSERT_FALSE(kpModule->linkDroppedForTest());
+    pump(*ble);
+    TEST_ASSERT_EQUAL_MESSAGE(1, kynoFrames.size(), "the stranger's Capabilities answer");
+    TEST_ASSERT_EQUAL_UINT32(51, decode(kynoFrames[0]).request_id);
+    TEST_ASSERT_EQUAL_UINT32(1, KynoPlanGnssModule::physicalDropsForTest_);
+}
+
 // Q1: under CORE_PORTNUMS_ONLY the BLE client's request still reaches the module, which reports REBROADCAST_MODE and
 // refuses the handshake with ERROR_UNAVAILABLE.
 void test_core_portnums_only_answers_rebroadcast_mode(void)
@@ -2049,6 +2147,50 @@ void test_setup_registers_one_healthy_module(void)
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE, caps.body.capabilities.availability);
 }
 
+// S6b: linkControl() reads the peer through the BLE stack the module was given (BondIdentity.h over Bluefruit on the
+// X1): the released identity reaches the RPA resolution, the bond is read at the HOLD, and without a stack every peer
+// is unresolved. Kills an adapter that ignores `released` or the stack (test_kynoplan_v1_glue covers the matching).
+void test_link_control_reads_the_peer_through_the_injected_stack(void)
+{
+    struct OneBond : kynoplan::BleBondAccess {
+        kynoplan::BleAddress shown;
+        int resolves_ = 0;
+        int loads = 0;
+        bool peerAddress(kynoplan::BleAddress &out) override
+        {
+            out = shown;
+            return true;
+        }
+        bool resolves(const kynoplan::BleAddress &, const uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+        {
+            resolves_++;
+            return irk[0] == 0x77;
+        }
+        bool loadPeerId(const kynoplan::BleAddress &, kynoplan::BleAddress &identity,
+                        uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+        {
+            loads++;
+            identity.type = kynoplan::BLE_ADDRESS_PUBLIC;
+            memset(identity.addr, 0xa5, sizeof(identity.addr));
+            memset(irk, 0x77, kynoplan::BLE_IRK_BYTES);
+            return true;
+        }
+    } stack;
+    stack.shown.type = kynoplan::BLE_ADDRESS_RANDOM_PRIVATE_RESOLVABLE;
+    kynoplan::LinkControl &lc = kpModule->linkControl();
+    kynoplan::PeerIdentity id;
+    TEST_ASSERT_FALSE_MESSAGE(lc.bondedIdentityNow(id), "no stack: unresolved");
+    KynoPlanGnssModule::bondAccessForTest_ = &stack;
+    TEST_ASSERT_TRUE(lc.bondedIdentityNow(id));
+    TEST_ASSERT_EQUAL_INT(1, stack.loads);
+    TEST_ASSERT_EQUAL_UINT(kynoplan::PEER_IDENTITY_WITH_IRK_BYTES, id.len);
+    kynoplan::PeerIdentity again;
+    TEST_ASSERT_FALSE_MESSAGE(lc.peerIdentityAtConnect(nullptr, again), "an RPA with nothing released");
+    TEST_ASSERT_TRUE(lc.peerIdentityAtConnect(&id, again));
+    TEST_ASSERT_EQUAL_INT(1, stack.resolves_);
+    TEST_ASSERT_TRUE(again.sameAs(id));
+}
+
 #elif defined(KYNOPLAN_HARNESS)
 
 void setUp(void)
@@ -2147,6 +2289,9 @@ void setup()
     RUN_TEST(test_pipelined_requests_beyond_the_side_queue_are_not_answered);
     RUN_TEST(test_mailbox_full_and_oversize);
     RUN_TEST(test_setup_registers_one_healthy_module);
+    RUN_TEST(test_link_control_reads_the_peer_through_the_injected_stack);
+    RUN_TEST(test_released_peer_reconnect_with_a_queued_frame_is_dropped_before_the_frame);
+    RUN_TEST(test_other_peer_reconnect_in_the_window_is_answered);
 #endif
 #if defined(KYNOPLAN_HARNESS)
     const int result = UNITY_END();

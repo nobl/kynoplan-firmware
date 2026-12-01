@@ -31,10 +31,20 @@ bool cueOf(Signal s, size_t i, Cue &out)
 
 void SignalPlayer::play(Signal s, uint32_t nowMs)
 {
-    signal_ = s;
     startMs_ = nowMs;
     cuesDone_ = 0;
+    driverPattern_ = (s == Signal::SUCCESS && out_.pattern(HapticPattern::SUCCESS)) ||
+                     (s == Signal::FAILURE && out_.pattern(HapticPattern::FAILURE));
+    signal_ = driverPattern_ ? Signal::NONE : s;
     update(nowMs);
+}
+
+void SignalPlayer::stop()
+{
+    signal_ = Signal::NONE;
+    if (driverPattern_)
+        out_.stopPattern();
+    driverPattern_ = false;
 }
 
 uint32_t SignalPlayer::update(uint32_t nowMs)

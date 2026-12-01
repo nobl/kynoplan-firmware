@@ -1,6 +1,8 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "KynoPlanGnssModule.h"
+#include "BondIdentity.h"
+#include "HapticProgram.h"
 #include "KpCrypto.h"
 #include "KynoPlanGnssPort.h"
 #include "MeshService.h"
@@ -15,7 +17,12 @@
 #include "gps/GPS.h"
 #endif
 #ifdef ARCH_NRF52
+#include "SPILock.h"
 #include <bluefruit.h>
+#include <utility/bonding.h>
+// BLEConnection::loadBondKey() rewrites the connection's _bonded and _bond_id_addr (BLEConnection.cpp:265-270) that the
+// BLE task reads: the module reads bonds through bond_load_keys() only. Any use below fails to compile.
+#pragma GCC poison loadBondKey
 #endif
 
 // Only NRF52Bluetooth.cpp reports CONNECTED, which keys the per-connection Hello throttles (SPEC 7.4): another BLE
@@ -31,6 +38,7 @@ void (*KynoPlanGnssModule::runPointForTest_)(RunPoint point) = nullptr;
 void (*KynoPlanGnssModule::beforeEnqueueForTest_)() = nullptr;
 uint32_t KynoPlanGnssModule::physicalDropsForTest_ = 0;
 void (*KynoPlanGnssModule::physicalDropForTest_)() = nullptr;
+kynoplan::BleBondAccess *KynoPlanGnssModule::bondAccessForTest_ = nullptr;
 #endif
 
 namespace
@@ -50,12 +58,97 @@ void *currentTask()
 }
 #endif
 
-// DRV2605 library 1 effects; starting values, to be tuned on hardware.
 #ifdef HAS_DRV2605
-constexpr uint8_t HAPTIC_TICK_EFFECT = 1;   // strong click 100%
-constexpr uint8_t HAPTIC_SHORT_EFFECT = 47; // buzz 1 100%
-constexpr uint8_t HAPTIC_LONG_EFFECT = 15;  // 750 ms alert 100%
+// The shared Adafruit_DRV2605 (main.cpp: internal trigger, library 1).
+struct Drv2605Driver : kynoplan::HapticDriver {
+    void stop() override { drv.stop(); }
+    void setWaveform(uint8_t slot, uint8_t w) override { drv.setWaveform(slot, w); }
+    void go() override { drv.go(); }
+};
+Drv2605Driver hapticDriver;
 #endif
+
+#ifdef ARCH_NRF52
+static_assert(kynoplan::BLE_ADDRESS_PUBLIC == BLE_GAP_ADDR_TYPE_PUBLIC &&
+                  kynoplan::BLE_ADDRESS_RANDOM_STATIC == BLE_GAP_ADDR_TYPE_RANDOM_STATIC &&
+                  kynoplan::BLE_ADDRESS_RANDOM_PRIVATE_RESOLVABLE == BLE_GAP_ADDR_TYPE_RANDOM_PRIVATE_RESOLVABLE &&
+                  kynoplan::BLE_ADDRESS_RANDOM_PRIVATE_NON_RESOLVABLE == BLE_GAP_ADDR_TYPE_RANDOM_PRIVATE_NON_RESOLVABLE,
+              "BleAddress types are the SoftDevice's");
+static_assert(sizeof(ble_gap_irk_t::irk) == kynoplan::BLE_IRK_BYTES && BLE_GAP_ADDR_LEN == kynoplan::BLE_ADDRESS_BYTES,
+              "IRK and address sizes");
+
+ble_gap_addr_t toGap(const kynoplan::BleAddress &a)
+{
+    ble_gap_addr_t g = {};
+    g.addr_type = a.type;
+    memcpy(g.addr, a.addr, BLE_GAP_ADDR_LEN);
+    return g;
+}
+
+// Bluefruit, main loop. The X1 accepts one link (SPEC 3.4): the first connected handle is it.
+struct BluefruitBondAccess : kynoplan::BleBondAccess {
+    bool peerAddress(kynoplan::BleAddress &out) override
+    {
+        uint16_t handle;
+        if (Bluefruit.getConnectedHandles(&handle, 1) == 0)
+            return false;
+        BLEConnection *conn = Bluefruit.Connection(handle);
+        if (!conn)
+            return false;
+        const ble_gap_addr_t a = conn->getPeerAddr(); // the identity address once the stack loaded the bond
+        out.type = a.addr_type;
+        memcpy(out.addr, a.addr, BLE_GAP_ADDR_LEN);
+        return true;
+    }
+    bool resolves(const kynoplan::BleAddress &rpa, const uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+    {
+        const ble_gap_addr_t g = toGap(rpa);
+        ble_gap_irk_t k;
+        memcpy(k.irk, irk, sizeof(k.irk));
+        const bool hit = Bluefruit.Security.resolveAddress(&g, &k); // sd_ecb_block_encrypt, no filesystem
+        kynoplan::crypto::secureWipe(&k, sizeof(k));
+        return hit;
+    }
+    // InternalFS under spiLock, the lock NodeDB's factory reset holds around the filesystem. An RPA scans every bond
+    // file with one ECB each (H9); an identity address opens its file directly.
+    bool loadPeerId(const kynoplan::BleAddress &peer, kynoplan::BleAddress &identity,
+                    uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+    {
+        ble_gap_addr_t g = toGap(peer);
+        bond_keys_t keys; // LTKs too: wiped on every path, nothing but peer_id leaves
+        memset(&keys, 0, sizeof(keys));
+        bool ok;
+        {
+            concurrency::LockGuard guard(spiLock);
+            ok = bond_load_keys(BLE_GAP_ROLE_PERIPH, &g, &keys);
+        }
+        if (ok) {
+            identity.type = keys.peer_id.id_addr_info.addr_type;
+            memcpy(identity.addr, keys.peer_id.id_addr_info.addr, BLE_GAP_ADDR_LEN);
+            memcpy(irk, keys.peer_id.id_info.irk, kynoplan::BLE_IRK_BYTES);
+        }
+        kynoplan::crypto::secureWipe(&keys, sizeof(keys));
+        return ok;
+    }
+};
+#else
+// No BLE stack: no link, no bond.
+struct BluefruitBondAccess : kynoplan::BleBondAccess {
+    bool peerAddress(kynoplan::BleAddress &) override { return false; }
+    bool resolves(const kynoplan::BleAddress &, const uint8_t *) override { return false; }
+    bool loadPeerId(const kynoplan::BleAddress &, kynoplan::BleAddress &, uint8_t *) override { return false; }
+};
+#endif
+BluefruitBondAccess bondAccess;
+
+kynoplan::BleBondAccess &linkBondAccess()
+{
+#if defined(PIO_UNIT_TESTING)
+    if (KynoPlanGnssModule::bondAccessForTest_)
+        return *KynoPlanGnssModule::bondAccessForTest_;
+#endif
+    return bondAccess;
+}
 
 static_assert(sizeof(meshtastic_Data_payload_t::bytes) <= kynoplan::MAX_FRAME_BYTES, "a payload always fits a mailbox slot");
 static_assert(kynoplan::PORTNUM == KYNOPLAN_GNSS_PORTNUM, "SPEC 3.1 port and the shared guards' port disagree");
@@ -552,29 +645,42 @@ kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 void KynoPlanGnssModule::Adapters::haptic(kynoplan::HapticCue cue)
 {
 #ifdef HAS_DRV2605
-    const uint8_t effect = cue == kynoplan::HapticCue::TICK    ? HAPTIC_TICK_EFFECT
-                           : cue == kynoplan::HapticCue::SHORT ? HAPTIC_SHORT_EFFECT
-                                                               : HAPTIC_LONG_EFFECT;
-    drv.setWaveform(0, effect); // both slots before every go(): ExternalNotificationModule shares the driver
-    drv.setWaveform(1, 0);
-    drv.go();
+    kynoplan::playHapticProgram(hapticDriver, kynoplan::hapticProgram(cue));
 #else
     (void)cue;
 #endif
 }
 
-// Peer identity (getPeerAddr + IRK resolution, bond_load_keys at the HOLD) is stage S6b: until then every peer is
-// unresolved, so the released-peer refusal is best effort only; the released key is refused either way.
-bool KynoPlanGnssModule::LinkAdapter::peerIdentityAtConnect(const kynoplan::PeerIdentity *, kynoplan::PeerIdentity &out)
+// SUCCESS / FAILURE on the DRV2605 sequencer: the chip times both pulses, the main loop does not.
+bool KynoPlanGnssModule::Adapters::pattern(kynoplan::HapticPattern p)
 {
-    out = kynoplan::PeerIdentity();
+#ifdef HAS_DRV2605
+    kynoplan::playHapticProgram(hapticDriver, kynoplan::hapticProgram(p));
+    return true;
+#else
+    (void)p;
     return false;
+#endif
 }
 
+void KynoPlanGnssModule::Adapters::stopPattern()
+{
+#ifdef HAS_DRV2605
+    drv.stop();
+#endif
+}
+
+// SPEC 3.4 released peer, main loop (syncLink(), before any frame of the link): BondIdentity.h on Bluefruit.
+bool KynoPlanGnssModule::LinkAdapter::peerIdentityAtConnect(const kynoplan::PeerIdentity *released, kynoplan::PeerIdentity &out)
+{
+    return kynoplan::peerIdentityAtConnect(linkBondAccess(), released, out);
+}
+
+// At the HOLD, main loop: the bond read under spiLock; the identity (IRK included) stays in RAM in LinkPolicy until
+// the window ends.
 bool KynoPlanGnssModule::LinkAdapter::bondedIdentityNow(kynoplan::PeerIdentity &out)
 {
-    out = kynoplan::PeerIdentity();
-    return false;
+    return kynoplan::bondedIdentityNow(linkBondAccess(), out);
 }
 
 // Drain-then-drop, main loop. The link is logically gone at once: nothing more is sealed or queued, ingress frames are

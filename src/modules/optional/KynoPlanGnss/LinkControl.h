@@ -33,9 +33,10 @@ struct PeerIdentity {
 struct LinkControl {
     virtual ~LinkControl() {}
     // At CONNECTED, before the link's first frame: its identity in the form bondedIdentityNow() returns, resolving an RPA
-    // against `released` (its IRK) when given. False = unresolvable (unbonded RPA, NO_PIN).
+    // against `released` (its IRK) when given. False = unresolvable (an RPA the released IRK does not resolve, NO_PIN).
     virtual bool peerIdentityAtConnect(const PeerIdentity *released, PeerIdentity &out) = 0;
-    // At the HOLD: the current link's identity read from its bond. False = unbonded (the refusal is then best effort).
+    // At the HOLD: the current link's identity read from its bond; unbonded, its identity address alone (best effort).
+    // False = no identity (an unbonded RPA): the peer refusal is then off.
     virtual bool bondedIdentityNow(PeerIdentity &out) = 0;
     // Terminates the current BLE link (main loop).
     virtual void requestDrop() = 0;
