@@ -66,10 +66,13 @@ class LinkPolicy
     LinkActions clientHello(uint32_t nowMs, const uint8_t keyId[KEY_ID_BYTES]);
     // A successful ClientAuth with the enrolled key keyId.
     LinkActions sessionEstablished(uint32_t nowMs, const uint8_t keyId[KEY_ID_BYTES]);
+    // RotateClientKey succeeded in the live session: a HOLD releases the new key and the one the session began with.
+    void sessionKeyRotated(const uint8_t newKeyId[KEY_ID_BYTES]);
     // The live session ended without a release: EndSession, own-key revoke, counter limit, 3 envelope failures, or the
     // idle timeout (idleTimeout: announced with SessionEnded{IDLE}). Arms the idle release.
     LinkActions sessionEnded(uint32_t nowMs, bool idleTimeout);
-    // BLE want_config_id: session, stream and transaction end; the link stays; the idle release is not armed.
+    // want_config_id or a ToRadio disconnect: session, stream and transaction end; the link, its admission deadline and
+    // an armed idle release stay; the idle release is not armed.
     LinkActions configRestart(uint32_t nowMs);
     // A factory reset ended the live session and its stream: no release, no actions, the idle release is not armed
     // (3.4 (a) lists its triggers exhaustively; contract #46). Time-free, so no timer fires before a queued frame.
@@ -101,6 +104,8 @@ class LinkPolicy
         bool up = false;
         bool sessionLive = false;
         uint8_t sessionKey[KEY_ID_BYTES] = {};
+        bool rotated = false; // the session's key was rotated: startKey is the one it was established with
+        uint8_t startKey[KEY_ID_BYTES] = {};
         bool stream = false;
         bool admitted = false;
         bool admissionArmed = false;
@@ -127,6 +132,8 @@ class LinkPolicy
     uint32_t windowUntilMs_ = 0;
     bool releasedKeySet_ = false;
     uint8_t releasedKey_[KEY_ID_BYTES] = {};
+    bool releasedStartKeySet_ = false; // a rotated session's original key, released with releasedKey_
+    uint8_t releasedStartKey_[KEY_ID_BYTES] = {};
     PeerIdentity releasedPeer_;
 };
 

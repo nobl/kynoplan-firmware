@@ -16,6 +16,7 @@ void LinkPolicy::expire(uint32_t nowMs, LinkActions &out)
     if (windowOpen_ && Throttle::deadlinePassedAt(nowMs, windowUntilMs_)) {
         windowOpen_ = false;
         releasedKeySet_ = false;
+        releasedStartKeySet_ = false;
         crypto::secureWipe(&releasedPeer_, sizeof(releasedPeer_)); // the released IRK leaves RAM (BondIdentity.h)
     }
     if (!link_.up)
@@ -34,7 +35,8 @@ void LinkPolicy::expire(uint32_t nowMs, LinkActions &out)
 
 bool LinkPolicy::isReleasedKey(const uint8_t keyId[KEY_ID_BYTES]) const
 {
-    return windowOpen_ && releasedKeySet_ && memcmp(keyId, releasedKey_, KEY_ID_BYTES) == 0;
+    return windowOpen_ && ((releasedKeySet_ && memcmp(keyId, releasedKey_, KEY_ID_BYTES) == 0) ||
+                           (releasedStartKeySet_ && memcmp(keyId, releasedStartKey_, KEY_ID_BYTES) == 0));
 }
 
 LinkActions LinkPolicy::advance(uint32_t nowMs)
@@ -88,11 +90,22 @@ LinkActions LinkPolicy::sessionEstablished(uint32_t nowMs, const uint8_t keyId[K
         return out;
     link_.sessionLive = true;
     memcpy(link_.sessionKey, keyId, KEY_ID_BYTES);
+    link_.rotated = false;
     link_.stream = false;
     link_.idleArmed = false;
     if (!isReleasedKey(keyId))
         link_.admitted = true;
     return out;
+}
+
+void LinkPolicy::sessionKeyRotated(const uint8_t newKeyId[KEY_ID_BYTES])
+{
+    if (!link_.up || !link_.sessionLive)
+        return;
+    if (!link_.rotated)
+        memcpy(link_.startKey, link_.sessionKey, KEY_ID_BYTES);
+    link_.rotated = true;
+    memcpy(link_.sessionKey, newKeyId, KEY_ID_BYTES);
 }
 
 LinkActions LinkPolicy::sessionEnded(uint32_t nowMs, bool idleTimeout)
@@ -192,11 +205,15 @@ LinkActions LinkPolicy::hold(uint32_t nowMs, const PeerIdentity &peerAtHold)
         out.add(Kind::SESSION_ENDED, Why::RELEASED_BY_BUTTON);
         memcpy(releasedKey_, link_.sessionKey, KEY_ID_BYTES);
         releasedKeySet_ = true;
+        releasedStartKeySet_ = link_.rotated;
+        memcpy(releasedStartKey_, link_.startKey, KEY_ID_BYTES);
     } else if (link_.txn != TxnState::NONE && link_.txnKeySet) {
         memcpy(releasedKey_, link_.txnKey, KEY_ID_BYTES);
         releasedKeySet_ = true;
+        releasedStartKeySet_ = false;
     } else {
         releasedKeySet_ = false;
+        releasedStartKeySet_ = false;
     }
     releasedPeer_ = peerAtHold;
     windowOpen_ = true;

@@ -45,20 +45,15 @@ class ProtocolEngine
     // One received frame of the BLE connection connGen, judged at its ingress instant atMs (10.4); a new connGen is a
     // new connection (throttles reset).
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t atMs);
-    // Every link event ends the session, the pending handshake and the enrollment transaction (nothing sent, not
-    // counted). A new physical connection resets both per-connection Hello throttles; a config restart resets only the
-    // failure count and keeps the 2 s spacing (3.4, 7.1, 7.4, v1.0.2); a close without either (a ToRadio disconnect) keeps
-    // both. atMs: the event's instant. LinkPolicy (3.4 release and handover window) sees NEW_CONNECTION as CONNECTED (the
-    // released peer is refused here, before any frame of the link), CLOSED as the link's end, CONFIG_RESTART as a config
-    // restart; a config restart or a frame after a CLOSED on the same connection brings the link back with its original
-    // CONNECTED instant (a ToRadio disconnect keeps the physical link and its admission deadline).
-    enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION };
+    // Each ends session, handshake and transaction. CLOSED (ToRadio disconnect) and CONFIG_RESTART keep the physical
+    // link; NEW_CONNECTION resets both Hello throttles (7.4), CONFIG_RESTART only the failure count.
+    enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION, DISCONNECTED };
     void onLinkEvent(LinkEvent ev, uint32_t atMs);
     // One user button sample (ButtonThread, main loop) at its instant. The press edge and the HOLD tick are LinkPolicy
     // events (3.4 precedence): rule 1 commits, rule 2 ignores, rule 3 releases (CANCELLED, SessionEnded, drop), rule 4
     // does nothing. True = the engine owns the button and nothing else may act on it: while a transaction is
     // established, and a committing or cancelling press until its release. A plain HOLD is never owned (stock shutdown
-    // stays). The transaction deadline fires only up to a queued frame's ingress instant, as in poll() (10.4); the glue
+    // stays). Due deadlines fire first, only up to a queued frame's ingress instant, as in poll() (10.4); the glue
     // handles the frames stamped at or before the sample first.
     bool onButton(bool pressed, uint32_t nowMs, bool frameQueued = false, uint32_t oldestIngressMs = 0);
     // The BLE link: peer identities for the handover window and the drop. nullptr: every peer unresolved, no drop.
@@ -224,10 +219,8 @@ class ProtocolEngine
     ButtonArbiter arbiter_;
     LinkPolicy policy_; // 3.4 release, handover window, idle release
     LinkControl *linkControl_ = nullptr;
-    bool linkKnown_ = false;                // a connection was reported (announced or by its first frame)
     bool linkAnnounced_ = false;            // onLinkEvent(NEW_CONNECTION) reported the next connGen's CONNECTED
-    bool linkDropped_ = false;              // LinkPolicy dropped the current connection: its frames are discarded
-    uint32_t connectedAtMs_ = 0;            // the current connection's CONNECTED instant
+    bool linkDropped_ = false;              // the current connection was dropped or disconnected: its frames are discarded
     TxnState fedTxnState_ = TxnState::NONE; // what LinkPolicy last heard of the transaction
     uint32_t fedTxnGeneration_ = 0;
     // A READ_ERROR load is retried from poll(): first 1 s after it, each wait doubling up to 10 min.

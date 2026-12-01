@@ -41,6 +41,7 @@ class PhoneSideQueue
         s.len = (uint8_t)len;
         s.id = id;
         count_++;
+        delivered_ = false;
         return true;
     }
 
@@ -60,11 +61,26 @@ class PhoneSideQueue
         return true;
     }
 
+    // A read found nothing to pop. ATT allows one outstanding read, so every frame popped before it has been received.
+    void noteEmptyRead()
+    {
+        concurrency::LockGuard g(&lock_);
+        if (count_ == 0)
+            delivered_ = true;
+    }
+    // Nothing queued, and every popped frame was followed by an empty read (or flushed).
+    bool delivered()
+    {
+        concurrency::LockGuard g(&lock_);
+        return delivered_;
+    }
+
     void flush()
     {
         concurrency::LockGuard g(&lock_);
         memset(slots_, 0, sizeof(slots_));
         head_ = count_ = 0;
+        delivered_ = true;
     }
 
     size_t size()
@@ -80,6 +96,7 @@ class PhoneSideQueue
     Slot slots_[PHONE_SIDE_QUEUE_SLOTS] = {};
     size_t head_ = 0;
     size_t count_ = 0;
+    bool delivered_ = true;
 };
 
 } // namespace kynoplan

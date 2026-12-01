@@ -40,8 +40,10 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // taps. False = unhealthy: the module fails closed (AVAILABILITY_UNSPECIFIED).
     bool start();
 
-    // Any task: atomic generation bumps and a main-loop wake only.
-    void onBleLinkEvent(KynoplanBleLinkEvent ev);
+    // Any task (the BLE task on the X1): queues the event in order under a short lock, then a main-loop wake.
+    void onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer = nullptr);
+    // Main loop: the peer address the processed connection had at its CONNECTED. False: no connection.
+    static bool linkPeerAddress(kynoplan::BleAddress &out);
     // BLE ingress (MeshService::handleToRadio()): a copy stamped with the current link, or dropped while the link is down.
     void onClientFrame(const uint8_t *data, size_t len);
     // ButtonThread, main loop: true = the engine owns the button.
@@ -124,10 +126,11 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     };
 
     void wake();
-    // Drain-then-drop (main loop): the physical drop once the side queue is empty or the grace is over. Returns the ms
-    // until it must be looked at again (UINT32_MAX: nothing pending).
+    // Drain-then-drop (main loop): the physical drop once the side queue is delivered or the grace is over. Returns the
+    // ms until it must be looked at again (UINT32_MAX: nothing pending).
     uint32_t serviceDrop(uint32_t nowMs);
-    static void dropBleLink();
+    // Disconnects the requested connection, only if it is still the live one (checked under linkLock).
+    void dropBleLink();
     // One queued frame, judged against the link it arrived on, at its ingress instant. False: the mailbox was empty.
     bool handleOneFrame();
     void syncLink();
@@ -144,7 +147,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     static bool tapWantsAwake();
     static void tapDrainEnd(uint32_t monotonicMs);
     static bool tapButton(bool pressed, uint32_t nowMs);
-    static void tapLink(KynoplanBleLinkEvent ev);
+    static void tapLink(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer);
     static void tapClientFrame(const uint8_t *data, size_t len);
     static meshtastic_MeshPacket *tapPhonePull();
 
@@ -159,14 +162,27 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
 
     bool markersOk = false;
     bool lastPressed = false;
-    std::atomic<uint32_t> linkGen{0};     // bumped on every link event: ends sessions (SPEC 5)
-    std::atomic<uint32_t> connGen{0};     // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
-    std::atomic<uint32_t> configGen{0};   // bumped on CONFIG_START: a config restart also resets the failure count (3.4)
-    std::atomic<uint32_t> linkEventMs{0}; // the last link event's instant
-    std::atomic<uint32_t> connectedMs{0}; // the last CONNECTED's instant: the 3.4 admission starts there
-    uint32_t processedLinkGen = 0;        // main loop: what the engine has been told about
+    // The link events not yet given to the engine, oldest first, under linkLock. Consecutive CONFIG_START / CLOSED
+    // merge; when full, the oldest connection that came and went unseen is removed.
+    struct LinkEventRecord {
+        KynoplanBleLinkEvent kind;
+        uint32_t atMs;
+        uint32_t conn;             // the connection generation it belongs to
+        kynoplan::BleAddress peer; // CONNECTED: its over-the-air address
+    };
+    static constexpr size_t LINK_EVENT_SLOTS = 8;
+    void queueLinkEvent(const LinkEventRecord &e);
+    concurrency::Lock linkLock;
+    LinkEventRecord linkEvents[LINK_EVENT_SLOTS] = {};
+    size_t linkEventCount = 0;
+    uint16_t liveHandle = 0;          // under linkLock: the live connection's handle (valid while physUp)
+    std::atomic<bool> physUp{false};  // between CONNECTED and DISCONNECTED
+    std::atomic<uint32_t> linkGen{0}; // bumped on every link event: ends sessions (SPEC 5)
+    std::atomic<uint32_t> connGen{0}; // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
+    uint32_t processedLinkGen = 0;    // main loop: what the engine has been told about
     uint32_t processedConnGen = 0;
-    uint32_t processedConfigGen = 0;
+    bool processedPhysUp = false; // main loop: the engine's connection is physically up, with processedPeer
+    kynoplan::BleAddress processedPeer;
     // The BLE PhoneAPI's own link, not MeshService::api_state (a serial client flips that): up from its want_config
     // (FromRadio flows only after one), down at its close and at a new connection.
     std::atomic<bool> bleUp{false};
@@ -177,7 +193,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     std::atomic<uint32_t> droppedConnGen{NO_DROP};
     bool linkDropped() const { return droppedConnGen.load() == connGen.load(); }
     std::atomic<bool> dropPending{false}; // the physical drop has not happened yet (read by takeForPhone())
-    uint32_t dropDeadlineMs = 0;          // main loop: the request's instant + DROP_GRACE_MS
+    bool dropDelivered() { return dropPending.load() && sideQueue.delivered(); }
+    uint32_t dropDeadlineMs = 0; // main loop: the request's instant + DROP_GRACE_MS
     std::atomic<uint32_t> fullDrops{0};
     std::atomic<uint32_t> linkDownDrops{0};
     uint32_t staleDrops = 0;

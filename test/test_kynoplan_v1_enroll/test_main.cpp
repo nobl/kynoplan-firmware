@@ -1111,7 +1111,7 @@ struct Rig {
     {
         transport.up = false;
         linkDown = true;
-        engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED);
+        engine->onLinkEvent(ProtocolEngine::LinkEvent::DISCONNECTED);
     }
     void configRestart()
     {

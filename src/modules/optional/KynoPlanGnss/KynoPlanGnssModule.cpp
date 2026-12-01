@@ -21,13 +21,12 @@
 #include "SPILock.h"
 #include <bluefruit.h>
 #include <utility/bonding.h>
-// BLEConnection::loadBondKey() rewrites the connection's _bonded and _bond_id_addr (BLEConnection.cpp:265-270) that the
-// BLE task reads: the module reads bonds through bond_load_keys() only. Any use below fails to compile.
+// The module never touches a BLEConnection (the BLE task frees it at a disconnect); this only keeps loadBondKey out.
 #pragma GCC poison loadBondKey
 #endif
 
-// Only NRF52Bluetooth.cpp reports CONNECTED, which keys the per-connection Hello throttles (SPEC 7.4): another BLE
-// stack would keep them until the next config restart. Native builds have no BLE stack (the suites inject the events).
+// Only NRF52Bluetooth.cpp reports CONNECTED and DISCONNECTED, the physical link (SPEC 3.4, 7.4). Native builds have no
+// BLE stack (the suites inject the events).
 #if !defined(ARCH_NRF52) && !defined(ARCH_PORTDUINO)
 #error "KynoPlan GNSS: KynoplanBleLinkEvent::CONNECTED is reported by NRF52Bluetooth only"
 #endif
@@ -89,21 +88,9 @@ ble_gap_addr_t toGap(const kynoplan::BleAddress &a)
     return g;
 }
 
-// Bluefruit, main loop. The X1 accepts one link (SPEC 3.4): the first connected handle is it.
+// Bluefruit, main loop. The peer address is the one the BLE task reported at CONNECTED.
 struct BluefruitBondAccess : kynoplan::BleBondAccess {
-    bool peerAddress(kynoplan::BleAddress &out) override
-    {
-        uint16_t handle;
-        if (Bluefruit.getConnectedHandles(&handle, 1) == 0)
-            return false;
-        BLEConnection *conn = Bluefruit.Connection(handle);
-        if (!conn)
-            return false;
-        const ble_gap_addr_t a = conn->getPeerAddr(); // the identity address once the stack loaded the bond
-        out.type = a.addr_type;
-        memcpy(out.addr, a.addr, BLE_GAP_ADDR_LEN);
-        return true;
-    }
+    bool peerAddress(kynoplan::BleAddress &out) override { return KynoPlanGnssModule::linkPeerAddress(out); }
     bool resolves(const kynoplan::BleAddress &rpa, const uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
     {
         const ble_gap_addr_t g = toGap(rpa);
@@ -136,9 +123,9 @@ struct BluefruitBondAccess : kynoplan::BleBondAccess {
     }
 };
 #else
-// No BLE stack: no link, no bond.
+// No BLE stack: the injected link events' addresses, no bond.
 struct BluefruitBondAccess : kynoplan::BleBondAccess {
-    bool peerAddress(kynoplan::BleAddress &) override { return false; }
+    bool peerAddress(kynoplan::BleAddress &out) override { return KynoPlanGnssModule::linkPeerAddress(out); }
     bool resolves(const kynoplan::BleAddress &, const uint8_t *) override { return false; }
     bool loadPeerId(const kynoplan::BleAddress &, kynoplan::BleAddress &, uint8_t *) override { return false; }
 };
@@ -246,23 +233,73 @@ void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 #endif
 }
 
-void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev)
+void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer)
 {
-    // the instant, bleUp and conn before link, so a reader that sees the new link generation also sees them
-    const uint32_t at = Time::getMillis();
-    linkEventMs = at;
-    if (ev == KynoplanBleLinkEvent::CONNECTED)
-        connectedMs = at; // its own stamp: a want_config right after it must not move the admission start
-    bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
-    if (ev == KynoplanBleLinkEvent::CONNECTED)
-        connGen++; // a new physical link: no longer the dropped one; serviceDrop() cancels a pending drop
-    if (ev == KynoplanBleLinkEvent::CONFIG_START)
-        configGen++;
-    linkGen++;
+    LinkEventRecord e = {};
+    e.kind = ev;
+    e.atMs = Time::getMillis();
+    {
+        concurrency::LockGuard g(&linkLock);
+        // bleUp, physUp and conn before link, so a reader that sees the new link generation also sees them
+        bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
+        if (ev == KynoplanBleLinkEvent::CONNECTED) {
+            liveHandle = peer ? peer->handle : 0;
+            physUp = true;
+            connGen++; // a new physical link: no longer the dropped one, never muted or dropped for it
+            if (peer) {
+                e.peer.type = peer->addrType;
+                memcpy(e.peer.addr, peer->addr, sizeof(e.peer.addr));
+            }
+        } else if (ev == KynoplanBleLinkEvent::DISCONNECTED) {
+            physUp = false;
+        }
+        e.conn = connGen.load();
+        queueLinkEvent(e);
+        linkGen++;
+    }
     // Every link event ends the session: what it left unread never reaches the restarted or next client (SPEC 3.4).
     // After linkGen, so a push for the old generation either landed before this flush or is refused.
     sideQueue.flush();
     wake();
+}
+
+// Under linkLock. Merging keeps the engine's result: either event ends the session and keeps the link.
+void KynoPlanGnssModule::queueLinkEvent(const LinkEventRecord &e)
+{
+    auto isRun = [](KynoplanBleLinkEvent k) {
+        return k == KynoplanBleLinkEvent::CONFIG_START || k == KynoplanBleLinkEvent::CLOSED;
+    };
+    if (isRun(e.kind) && linkEventCount && isRun(linkEvents[linkEventCount - 1].kind)) {
+        LinkEventRecord &last = linkEvents[linkEventCount - 1];
+        if (e.kind == KynoplanBleLinkEvent::CONFIG_START)
+            last.kind = e.kind; // a config restart also resets the Hello failure count
+        last.atMs = e.atMs;
+        return;
+    }
+    if (linkEventCount == LINK_EVENT_SLOTS) {
+        // A connection from CONNECTED to DISCONNECTED the engine never saw changes nothing it keeps: drop the oldest.
+        size_t from = LINK_EVENT_SLOTS, to = LINK_EVENT_SLOTS;
+        for (size_t i = 0; i < linkEventCount && to == LINK_EVENT_SLOTS; i++) {
+            if (from == LINK_EVENT_SLOTS && linkEvents[i].kind == KynoplanBleLinkEvent::CONNECTED)
+                from = i;
+            else if (from != LINK_EVENT_SLOTS && linkEvents[i].kind == KynoplanBleLinkEvent::DISCONNECTED)
+                to = i;
+        }
+        if (to == LINK_EVENT_SLOTS)
+            from = to = 0; // unreachable: CONNECTED and DISCONNECTED alternate and runs merge, so 8 hold such a span
+        memmove(&linkEvents[from], &linkEvents[to + 1], (linkEventCount - to - 1) * sizeof(LinkEventRecord));
+        linkEventCount -= to + 1 - from;
+    }
+    linkEvents[linkEventCount++] = e;
+}
+
+bool KynoPlanGnssModule::linkPeerAddress(kynoplan::BleAddress &out)
+{
+    KynoPlanGnssModule *m = instance;
+    if (!m || !m->processedPhysUp)
+        return false;
+    out = m->processedPeer;
+    return true;
 }
 
 // Cross-task wake, as NotifiedWorkerThread::notifyCommon() does it; runOnce() never overwrites it.
@@ -273,32 +310,48 @@ void KynoPlanGnssModule::wake()
     concurrency::mainDelay.interrupt();
 }
 
+// A delivered drop is work too: a wake() from takeForPhone() can be overwritten by runOnce()'s setIntervalFromNow().
 bool KynoPlanGnssModule::workPending()
 {
-    return mailbox.size() || linkGen.load() != processedLinkGen || connGen.load() != processedConnGen;
+    return mailbox.size() || linkGen.load() != processedLinkGen || dropDelivered();
 }
 
+// Every queued link event, in order, each at its own instant: before any frame of its link (3.4 released peer).
 void KynoPlanGnssModule::syncLink()
 {
     using LinkEvent = kynoplan::ProtocolEngine::LinkEvent;
-    const uint32_t link = linkGen.load();
-    const uint32_t conn = connGen.load();
-    const uint32_t restart = configGen.load();
-    const uint32_t at = linkEventMs.load(); // no earlier than the events these generations count
-    if (conn != processedConnGen) {
-        processedConnGen = conn;
-        processedConfigGen = restart;
-        processedLinkGen = link;
-        // before any frame of the new link (3.4 released peer), at its own CONNECTED instant (the admission start)
-        engine.onLinkEvent(LinkEvent::NEW_CONNECTION, connectedMs.load());
-    } else if (restart != processedConfigGen) {
-        processedConfigGen = restart;
-        processedLinkGen = link;
-        engine.onLinkEvent(LinkEvent::CONFIG_RESTART, at);
-    } else if (link != processedLinkGen) {
-        processedLinkGen = link;
-        engine.onLinkEvent(LinkEvent::CLOSED, at);
+    LinkEventRecord evs[LINK_EVENT_SLOTS];
+    size_t n;
+    uint32_t link;
+    {
+        concurrency::LockGuard g(&linkLock);
+        n = linkEventCount;
+        memcpy(evs, linkEvents, n * sizeof(LinkEventRecord));
+        linkEventCount = 0;
+        link = linkGen.load();
     }
+    for (size_t i = 0; i < n; i++) {
+        const LinkEventRecord &e = evs[i];
+        switch (e.kind) {
+        case KynoplanBleLinkEvent::CONNECTED:
+            processedConnGen = e.conn;
+            processedPeer = e.peer;
+            processedPhysUp = true;
+            engine.onLinkEvent(LinkEvent::NEW_CONNECTION, e.atMs);
+            break;
+        case KynoplanBleLinkEvent::DISCONNECTED:
+            processedPhysUp = false;
+            engine.onLinkEvent(LinkEvent::DISCONNECTED, e.atMs);
+            break;
+        case KynoplanBleLinkEvent::CONFIG_START:
+            engine.onLinkEvent(LinkEvent::CONFIG_RESTART, e.atMs);
+            break;
+        case KynoplanBleLinkEvent::CLOSED:
+            engine.onLinkEvent(LinkEvent::CLOSED, e.atMs);
+            break;
+        }
+    }
+    processedLinkGen = link;
     syncAwake();
 }
 
@@ -374,50 +427,55 @@ int32_t KynoPlanGnssModule::runOnce()
     return RUN_SAME;
 }
 
-// The drop waits for the side queue to drain (the phone reads SessionEnded / CANCELLED) or for the grace to end,
-// whichever is first. A new connection since the request means the targeted link is gone: nothing to drop.
+// The drop waits until the phone has received what the side queue held (SessionEnded / CANCELLED) or the grace ends,
+// whichever is first; dropBleLink() skips a connection that is gone or replaced.
 uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
 {
     if (!dropPending.load())
         return UINT32_MAX;
-    if (connGen.load() != droppedConnGen.load()) {
-        dropPending = false;
+    const bool delivered = sideQueue.delivered();
+    if (!delivered && !Throttle::deadlinePassedAt(nowMs, dropDeadlineMs))
+        return dropDeadlineMs - nowMs; // takeForPhone() wakes the module at the read that proves the delivery
 #if KYNOPLAN_GNSS_DIAG
-        LOG_DEBUG("KynoPlan GNSS: link drop cancelled, a new connection came first");
-#endif
-        return UINT32_MAX;
-    }
-    if (!sideQueue.empty() && !Throttle::deadlinePassedAt(nowMs, dropDeadlineMs))
-        return dropDeadlineMs - nowMs; // takeForPhone() wakes the module when it takes the last frame
-#if KYNOPLAN_GNSS_DIAG
-    LOG_DEBUG("KynoPlan GNSS: BLE link dropped (%s)", sideQueue.empty() ? "side queue drained" : "grace ended");
+    LOG_DEBUG("KynoPlan GNSS: BLE link drop due (%s)", delivered ? "side queue delivered" : "grace ended");
 #endif
     dropPending = false;
     dropBleLink();
     return UINT32_MAX;
 }
 
-// Main loop. The X1 accepts one link (SPEC 3.4): every connected handle is that link. Non-blocking; onDisconnect then
-// reports CLOSED through the PhoneAPI as for any disconnect.
+// Main loop, non-blocking. The check and the disconnect hold linkLock, so the BLE task's CONNECTED of a newer link
+// cannot slip between them; the handle is the one CONNECTED reported (no BLEConnection is read).
 void KynoPlanGnssModule::dropBleLink()
 {
+    concurrency::LockGuard g(&linkLock);
+    if (!physUp.load() || connGen.load() != droppedConnGen.load()) {
+#if KYNOPLAN_GNSS_DIAG
+        LOG_DEBUG("KynoPlan GNSS: link drop cancelled, the link is already gone");
+#endif
+        return;
+    }
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: BLE link dropped");
+#endif
 #if defined(PIO_UNIT_TESTING)
     physicalDropsForTest_++;
     if (physicalDropForTest_)
         physicalDropForTest_();
 #endif
 #ifdef ARCH_NRF52
-    uint16_t handles[BLE_MAX_CONNECTION];
-    const uint8_t n = Bluefruit.getConnectedHandles(handles, BLE_MAX_CONNECTION);
-    for (uint8_t i = 0; i < n; i++)
-        Bluefruit.disconnect(handles[i]);
+    sd_ble_gap_disconnect(liveHandle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
 #endif
 }
 
 meshtastic_MeshPacket *KynoPlanGnssModule::takeForPhone()
 {
-    if (sideQueue.empty())
+    if (sideQueue.empty()) {
+        sideQueue.noteEmptyRead(); // a later read: everything taken before it has been received
+        if (dropPending.load())
+            wake();
         return nullptr;
+    }
     meshtastic_MeshPacket *p = packetPool.allocZeroed();
     if (!p)
         return nullptr; // the frame stays queued; the next available() asks again
@@ -434,8 +492,7 @@ meshtastic_MeshPacket *KynoPlanGnssModule::takeForPhone()
     p->id = id;
     p->decoded.portnum = (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM;
     p->decoded.payload.size = len;
-    if (remaining == 0 && dropPending.load())
-        wake(); // drained: the drop need not wait for the grace
+    (void)remaining; // the drop waits for the next read, which proves this one arrived
     return p;
 }
 
@@ -558,10 +615,10 @@ bool KynoPlanGnssModule::tapButton(bool pressed, uint32_t nowMs)
     return instance && instance->onButton(pressed, nowMs);
 }
 
-void KynoPlanGnssModule::tapLink(KynoplanBleLinkEvent ev)
+void KynoPlanGnssModule::tapLink(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer)
 {
     if (KynoPlanGnssModule *m = instance)
-        m->onBleLinkEvent(ev);
+        m->onBleLinkEvent(ev, peer);
 }
 
 void KynoPlanGnssModule::tapClientFrame(const uint8_t *data, size_t len)
@@ -726,10 +783,8 @@ bool KynoPlanGnssModule::LinkAdapter::bondedIdentityNow(kynoplan::PeerIdentity &
     return ok;
 }
 
-// Drain-then-drop, main loop. The link is logically gone at once: nothing more is sealed or queued, ingress frames are
-// dropped; what is already in the side queue still drains, and runOnce() drops the link once it has or after the grace.
-// The target is the connection the main loop has processed (the one the release was decided on), never a newer one a
-// CONNECTED from the BLE task has announced since: that link is neither muted nor dropped.
+// Drain-then-drop of the connection the engine decided on (a newer one is neither muted nor dropped): logically gone
+// at once, the side queue still drains, and runOnce() drops it once delivered or after the grace.
 void KynoPlanGnssModule::LinkAdapter::requestDrop()
 {
     const uint32_t target = module.processedConnGen;

@@ -209,6 +209,7 @@ void ProtocolEngine::onLinkEvent(LinkEvent ev, uint32_t at)
 {
 #if KYNOPLAN_GNSS_DIAG
     LOG_DEBUG("KynoPlan GNSS: link event %s", ev == LinkEvent::NEW_CONNECTION   ? "connected"
+                                              : ev == LinkEvent::DISCONNECTED   ? "disconnected"
                                               : ev == LinkEvent::CONFIG_RESTART ? "config restart"
                                                                                 : "closed");
 #endif
@@ -216,26 +217,23 @@ void ProtocolEngine::onLinkEvent(LinkEvent ev, uint32_t at)
     discardPending();
     txn_.end(); // 6.2 Cancellation: not counted; CANCELLED{CONFIG_RESTART} is a MAY and not sent
     if (ev == LinkEvent::CONFIG_RESTART)
-        helloFailures_ = 0; // v1.0.2: the 2 s Hello spacing is kept, measured from the last accepted Hello (3.4, 7.1)
+        helloFailures_ = 0; // the 2 s Hello spacing is kept, measured from the last accepted Hello (3.4, 7.1)
     if (ev == LinkEvent::NEW_CONNECTION) {
         resetHelloThrottles();
         haveConnGen_ = false;
         linkAnnounced_ = true;
         linkDropped_ = false;
         connectLink(at); // before any frame of the link (3.4: the released peer is refused at CONNECTED)
-    } else if (ev == LinkEvent::CLOSED) {
+    } else if (ev == LinkEvent::DISCONNECTED) {
+        linkDropped_ = true; // nothing more of this connection is handled
         applyLink(policy_.disconnected(at));
     } else if (policy_.linkUp()) {
-        applyLink(policy_.configRestart(at)); // the idle release is not armed (3.4 (a))
-    } else if (linkKnown_ && !linkDropped_) {
-        connectLink(connectedAtMs_); // want_config after a ToRadio disconnect: the same physical link
+        applyLink(policy_.configRestart(at)); // the link stays up and the idle release is not armed (3.4 (a))
     }
 }
 
 void ProtocolEngine::connectLink(uint32_t at)
 {
-    linkKnown_ = true;
-    connectedAtMs_ = at;
     PeerIdentity peer;
     if (!linkControl_ || !linkControl_->peerIdentityAtConnect(policy_.windowOpen() ? &policy_.releasedPeer() : nullptr, peer))
         peer = PeerIdentity(); // unresolvable (unbonded RPA, NO_PIN): the refusal is best effort
@@ -363,7 +361,8 @@ void ProtocolEngine::expireTimers(uint32_t now)
         discardPending();
     }
     if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_)) {
-        applyLink(policy_.sessionEnded(now, true)); // SESSION_ENDED{IDLE}: the one notice, then the teardown (8.8)
+        // SESSION_ENDED{IDLE}: the one notice, then the teardown (8.8); the idle release counts from the deadline
+        applyLink(policy_.sessionEnded(sessionExpiresAtMs_, true));
         if (live_)
             teardownSession(); // fails closed should LinkPolicy not track the session
     }
@@ -416,10 +415,10 @@ static bool holdCancels(const LinkActions &a)
 bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
 {
     applyFactoryReset();
-    // A press is judged after the transaction deadline due at its instant (10.4), but never past a queued frame: a
-    // Proof that arrived before the deadline is still handled first. The handshake and session deadlines stay in poll().
+    // A press is judged after every deadline due at its instant (10.4), but never past a queued frame: a Proof that
+    // arrived before the transaction deadline is still handled first.
     if (pressed || arbiter_.pressed())
-        expireTransaction(timerHorizon(now, frameQueued, oldestIngressMs));
+        expireTimers(timerHorizon(now, frameQueued, oldestIngressMs));
     syncTransaction(now);
     const Gesture::Event ev = arbiter_.sample(pressed, now, txn_.established());
     if (ev == Gesture::Event::PRESS) {
@@ -583,10 +582,8 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
         newConnection(connGen, now);
     expireTimers(now);
     stage_ = RejectStage::NONE;
-    if (!policy_.linkUp() && !linkDropped_)
-        connectLink(connectedAtMs_); // a frame after a ToRadio disconnect: the same physical link (want_config came first)
     if (linkDropped_) {
-        stage_ = RejectStage::LINK_DOWN; // LinkPolicy dropped this link: nothing of it is handled or answered (3.4)
+        stage_ = RejectStage::LINK_DOWN; // dropped or disconnected: nothing of this link is handled or answered (3.4)
         return;
     }
     RejectStage why = RejectStage::NONE;
@@ -1226,6 +1223,7 @@ kynoplan_gnss_v1_ErrorCode ProtocolEngine::rotate()
     case EnrollResult::OK:
         memcpy(callerKeyId_, newId, KEY_ID_BYTES);
         memcpy(callerPub_, r.new_client_public_key.bytes, PUBLIC_KEY_BYTES);
+        policy_.sessionKeyRotated(newId); // a HOLD now releases both keys of this session (3.4 released key)
         return kynoplan_gnss_v1_ErrorCode_ERROR_NONE;
     case EnrollResult::ERROR_KEY_ID_COLLISION:
         return kynoplan_gnss_v1_ErrorCode_ERROR_KEY_ID_COLLISION;

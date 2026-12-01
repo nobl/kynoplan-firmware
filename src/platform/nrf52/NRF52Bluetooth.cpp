@@ -178,9 +178,6 @@ void onConnect(uint16_t conn_handle)
         bluetoothPhoneAPI->setAdminAuthorized(false);
     }
 #endif
-#if defined(KYNOPLAN_GNSS_STREAM)
-    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED); // a new physical link: fresh KynoPlan Hello throttles
-#endif
 
     // Notify UI (or any other interested firmware components)
     meshtastic::BluetoothStatus newStatus(meshtastic::BluetoothStatus::ConnectionState::CONNECTED);
@@ -215,6 +212,24 @@ void onDisconnect(uint16_t conn_handle, uint8_t reason)
     }
 #endif
 }
+#if defined(KYNOPLAN_GNSS_STREAM)
+// BLE task, in order with the ToRadio writes (onConnect/onDisconnect run later on the callback task). Reads the event
+// only: at DISCONNECTED the stack has already freed the BLEConnection.
+static uint16_t kynoplanConnHandle = BLE_CONN_HANDLE_INVALID;
+static void onKynoplanBleEvent(ble_evt_t *evt)
+{
+    const ble_gap_evt_t &gap = evt->evt.gap_evt;
+    if (evt->header.evt_id == BLE_GAP_EVT_CONNECTED && gap.params.connected.role == BLE_GAP_ROLE_PERIPH) {
+        kynoplanConnHandle = gap.conn_handle;
+        KynoplanBlePeer peer = {gap.conn_handle, gap.params.connected.peer_addr.addr_type, {}};
+        memcpy(peer.addr, gap.params.connected.peer_addr.addr, sizeof(peer.addr));
+        kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED, &peer);
+    } else if (evt->header.evt_id == BLE_GAP_EVT_DISCONNECTED && gap.conn_handle == kynoplanConnHandle) {
+        kynoplanConnHandle = BLE_CONN_HANDLE_INVALID;
+        kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED);
+    }
+}
+#endif
 void onCccd(uint16_t conn_hdl, BLECharacteristic *chr, uint16_t cccd_value)
 {
     // Display the raw request packet
@@ -437,6 +452,9 @@ void NRF52Bluetooth::setup()
     // Set the connect/disconnect callback handlers
     Bluefruit.Periph.setConnectCallback(onConnect);
     Bluefruit.Periph.setDisconnectCallback(onDisconnect);
+#if defined(KYNOPLAN_GNSS_STREAM)
+    Bluefruit.setEventCallback(onKynoplanBleEvent); // the only user of this single-slot callback
+#endif
 
     // Do not change Slave Latency to value other than 0 !!!
     // There is probably a bug in SoftDevice + certain Apple iOS versions being

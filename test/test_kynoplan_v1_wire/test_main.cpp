@@ -1205,6 +1205,10 @@ static void test_engine_rotation_fixture_accepted(void)
     TEST_ASSERT_NOT_NULL(slot);
     TEST_ASSERT_EQUAL_MEMORY(pubOf(r.newClientKey), slot->clientPublicKey, PUBLIC_KEY_BYTES);
     TEST_ASSERT_NULL(d.store.find(handshake(r.session).keyId.data));
+    // SPEC 3.4 released key: LinkPolicy now knows the session by its new key (a HOLD releases it, and the old one)
+    const uint8_t *policyKey = d.engine.linkPolicyForTest().sessionKeyId();
+    TEST_ASSERT_NOT_NULL_MESSAGE(policyKey, "the session is still live in LinkPolicy");
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(r.newKeyId.data, policyKey, KEY_ID_BYTES, "LinkPolicy's session key is the rotated one");
 }
 
 // negative.json unknown_key_id: the Hello with an unenrolled key_id gets the fixture's DeviceChallenge (same C,

@@ -32,10 +32,10 @@ void kynoplanGnssSetLinkTap(KynoplanLinkFn fn)
     tapOnLink = fn;
 }
 
-void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev)
+void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer)
 {
     if (KynoplanLinkFn fn = tapOnLink.load())
-        fn(ev);
+        fn(ev, peer);
 }
 
 void kynoplanGnssSetClientFrameTap(KynoplanClientFrameFn fn)

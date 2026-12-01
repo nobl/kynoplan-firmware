@@ -13,9 +13,9 @@
 //     PhoneAPI::close() (src/mesh/PhoneAPI.cpp, TYPE_BLE only) -> kynoplanGnssOnBleLinkEvent(); the TYPE_BLE side-queue
 //     pull in PhoneAPI::available() after getForPhone(); the client-frame hook in src/mesh/MeshService.cpp; the
 //     ButtonThread::runOnce() button hook (src/input/ButtonThread.cpp);
-//     the Router's port-300 ingress gate (src/mesh/Router.cpp). The CONNECTED event comes from NRF52Bluetooth.cpp
-//     onConnect, which native builds do not compile: the suite reports it through kynoplanGnssOnBleLinkEvent() exactly
-//     as onConnect does.
+//     the Router's port-300 ingress gate (src/mesh/Router.cpp). CONNECTED (with the peer address) and DISCONNECTED come
+//     from NRF52Bluetooth.cpp's BLE-task event callback, which native builds do not compile: the suite reports them
+//     through kynoplanGnssOnBleLinkEvent() as that callback does, a physical disconnect followed by onDisconnect's close().
 //   - The suite's module order is production's (Modules.cpp: the optional modules, RoutingModule last).
 //
 // Why (kynoplan-protocol tag contract-v1.0; firmware module design 1.2, 2.4, 3 row S6, 4):
@@ -43,10 +43,14 @@
 //     queue it pulls after toPhoneQueue (mesh traffic first); a serial PhoneAPI in STATE_SEND_PACKETS never sees one,
 //     toPhoneQueue never holds one, every link event (want_config, close, new connection) flushes what is unread, and a
 //     queued frame bumps fromNum so the BLE client is notified. Side queue depth 3: a fourth pipelined answer is not sent.
-//   - Plan 1.2 item 11 / REL-7: requestDrop() drops the link once the side queue has drained or after
-//     DROP_GRACE_MS (1 000 ms, not 999), whichever is first; from the request nothing more is sent or taken in; a new
-//     physical connection in the grace cancels the drop, and one the main loop has not yet seen at the request is
-//     never its target.
+//   - Plan 1.2 item 11 / REL-7: requestDrop() drops the link once the phone has received the side queue (a FromRadio
+//     read after the last take found it empty: ATT allows one outstanding read) or after DROP_GRACE_MS (1 000 ms, not
+//     999), whichever is first, also when that read lands while runOnce() runs; from the request nothing more is sent
+//     or taken in; a new physical connection or a disconnect in the grace cancels the drop, and one the main loop has
+//     not yet seen at the request is never its target.
+//   - SPEC 3.4 / 13 (review #3 link events): a ToRadio disconnect ends the session but not the link, so a HOLD still
+//     releases it; link events the main loop sees together reach the engine in order, the last one included; the
+//     released peer is matched by the address the CONNECTED event carried.
 //   - SPEC 3.8: a stock client that never sends port 300 never receives a port-300 frame.
 //   - SPEC 9.6 / 14.6: a sample waits while mesh packets occupy the phone queue, never displaces one, at most one is
 //     pending, and dropped_total counts exactly the superseded ones.
@@ -347,10 +351,45 @@ static void routingModuleLast()
     routingModule = pipelineRouting = new AuthPipelineRoutingModule();
 }
 
-/// What NRF52Bluetooth onConnect reports for a new physical BLE connection (not compiled on native).
+/// What NRF52Bluetooth's BLE-task event callback reports for a new physical BLE connection (not compiled on native).
 static void physicalConnect()
 {
     kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED);
+}
+
+/// The same, with the peer's over-the-air address (public: an identity address, its own identity when unbonded).
+static void physicalConnectFrom(uint8_t addrTag)
+{
+    KynoplanBlePeer peer = {0, kynoplan::BLE_ADDRESS_PUBLIC, {addrTag, 0x11, 0x22, 0x33, 0x44, 0x55}};
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED, &peer);
+}
+
+/// A physical disconnect in device order: the BLE task's DISCONNECTED, then onDisconnect's PhoneAPI close() on the
+/// callback task.
+static void physicalDisconnect()
+{
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED);
+    ble->close();
+}
+
+/// One FromRadio read up to and including the next port-300 frame (true), or up to an empty read (false).
+static bool readNextKyno(PhoneAPI &api)
+{
+    for (int i = 0; i < 64; i++) {
+        uint8_t buf[meshtastic_FromRadio_size];
+        const size_t n = api.getFromRadio(buf);
+        if (n == 0)
+            return false;
+        meshtastic_FromRadio fr = meshtastic_FromRadio_init_zero;
+        TEST_ASSERT_TRUE(pb_decode_from_bytes(buf, n, &meshtastic_FromRadio_msg, &fr));
+        if (fr.which_payload_variant == meshtastic_FromRadio_packet_tag && (uint32_t)fr.packet.decoded.portnum == 300) {
+            kynoFrames.emplace_back(fr.packet.decoded.payload.bytes,
+                                    fr.packet.decoded.payload.bytes + fr.packet.decoded.payload.size);
+            return true;
+        }
+    }
+    TEST_FAIL_MESSAGE("no port-300 frame and no empty read");
+    return false;
 }
 
 /// What the scheduler does once the BLE task woke the module: run until the mailbox is empty.
@@ -817,14 +856,14 @@ void test_todisconnect_ends_the_session_and_the_next_want_config_resets_the_thro
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body, "the restart cleared the lock");
 }
 
-// SPEC 5 / 7.4: a physical drop (PhoneAPI::close() from onDisconnect, then onConnect's CONNECTED for the next link)
-// ends the session and starts the next connection with fresh throttles: its Hello is answered at once.
+// SPEC 5 / 7.4: a physical drop (DISCONNECTED, then the CONNECTED of the next link) ends the session and starts the
+// next connection with fresh throttles: its Hello is answered at once.
 void test_physical_reconnect_resets_the_throttles(void)
 {
     enrolledClient();
     exhaustHelloThrottle();
     expectHelloRateLimited("3 failures on this connection");
-    ble->close(); // what onDisconnect calls
+    physicalDisconnect();
     runModule();
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "a close must end the session");
     physicalConnect();
@@ -1287,9 +1326,13 @@ static void twoUnreadAnswers()
     TEST_ASSERT_EQUAL_UINT32(2, kpModule->sideQueueDepthForTest());
 }
 
-// Plan 1.2 item 11 (REL-7: SessionEnded / CANCELLED reach the phone before the drop): requestDrop() drops the link only
-// once the side queue has drained, here well inside the grace (the clock does not move). From the request on the link
-// is logically gone: a frame the engine sends is refused, a client frame is dropped at ingress.
+// Plan 1.2 item 11 (REL-7: SessionEnded / CANCELLED reach the phone before the drop, SPEC 14 item 10): requestDrop()
+// drops the link only once the phone has received what the side queue held, here well inside the grace (the clock
+// does not move). Taking the last frame is not enough: its ATT read response may still be in flight when the main loop
+// would disconnect. Only a later FromRadio read that finds the queue empty proves it arrived (ATT allows one
+// outstanding read), and that read wakes the module. From the request on the link is logically gone: a frame the
+// engine sends is refused, a client frame is dropped at ingress. Kills a drop at the take of the last frame (the
+// SessionEnded read response could be cut by LL_TERMINATE_IND) and an empty read that does not wake the module.
 void test_drop_waits_for_the_side_queue_to_drain(void)
 {
     twoUnreadAnswers();
@@ -1304,14 +1347,21 @@ void test_drop_waits_for_the_side_queue_to_drain(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->mailboxDepthForTest(), "ingress dropped in the grace");
     TEST_ASSERT_EQUAL_UINT32(2, kpModule->sideQueueDepthForTest());
 
-    pump(*ble);
+    TEST_ASSERT_TRUE(readNextKyno(*ble));
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "one frame still unread");
+    TEST_ASSERT_TRUE(readNextKyno(*ble));
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->sideQueueDepthForTest());
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "the last frame is taken, but its read response may still be in flight");
+    TEST_ASSERT_FALSE(readNextKyno(*ble)); // the client reads until empty
     TEST_ASSERT_EQUAL_MESSAGE(2, kynoFrames.size(), "both queued answers drained, nothing after the request");
     TEST_ASSERT_EQUAL_UINT32(35, decode(kynoFrames[0]).request_id);
     TEST_ASSERT_EQUAL_UINT32(36, decode(kynoFrames[1]).request_id);
     expectPhysicalDrops(0, "the drop runs on the main loop");
-    TEST_ASSERT_TRUE_MESSAGE(kpModule->dueInForTest() <= 0, "the last pull woke the module");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->dueInForTest() <= 0, "the empty read woke the module");
     kpModule->runOnceForTest();
-    expectPhysicalDrops(1, "drained: dropped without waiting for the grace");
+    expectPhysicalDrops(1, "delivered: dropped without waiting for the grace");
     TEST_ASSERT_FALSE(kpModule->dropPendingForTest());
     kpModule->runOnceForTest();
     expectPhysicalDrops(1, "once");
@@ -1386,6 +1436,134 @@ void test_new_connection_in_the_grace_cancels_the_drop(void)
                              client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 38)).which_body);
 }
 
+// The link the drop was for disconnects by itself during the drain (DISCONNECTED from the BLE task): nothing is
+// dropped, so a later link that reuses the connection handle is never cut. Kills a drop that checks only the
+// connection generation (no new CONNECTED came) and not that the connection is still up.
+void test_drop_skips_a_link_that_already_disconnected(void)
+{
+    runModule();
+    twoUnreadAnswers();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED); // the phone went away by itself
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "the link is already gone");
+    TEST_ASSERT_FALSE(kpModule->dropPendingForTest());
+}
+
+/// A HOLD on the user button 10 ms from the test clock (press, tick, release), then the clock past it.
+static void holdAtClock()
+{
+    const uint32_t t = Time::getMillis() + 10;
+    kynoplanGnssOnButton(true, t);
+    kynoplanGnssOnButton(true, t + HOLD_TICK_MS);
+    kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10);
+    Time::setTestMillis(t + HOLD_TICK_MS + 20);
+}
+
+// SPEC 3.4 / 13 ("only a HOLD frees it") through the real BLE PhoneAPI: a ToRadio disconnect (`disconnect`, the GATT
+// connection stays up) ends the session, but the HOLD still releases the link and opens the window, and the link is
+// dropped physically. Kills a close() that LinkPolicy treats as the link's end (the HOLD would find no link, rule 4).
+void test_toradio_disconnect_then_hold_releases_the_link(void)
+{
+    enrolledClient();
+    disconnectPhone(*ble);
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "a ToRadio disconnect ends the session");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().linkPolicyForTest().linkUp(), "but not the link");
+    holdAtClock();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "rule 3 releases the link");
+    TEST_ASSERT_TRUE(kpModule->engineForTest().linkPolicyForTest().windowOpen());
+    runModule();
+    expectPhysicalDrops(1, "and drops it");
+}
+
+// The BLE task raises link events in order and the main loop may see several at once. syncLink() hands every one to
+// the engine in that order, the last one included:
+//  - a link that connected (with or without want_config) and disconnected before the main loop looked leaves no link:
+//    a HOLD then does nothing (rule 4) and opens no window;
+//  - a fast reconnect (DISCONNECTED, CONNECTED, want_config) leaves the new link up and answered;
+//  - a want_config before CONNECTED belongs to the previous link (on the X1 both come from the BLE task in order): the
+//    new link's frames are dropped until its own want_config.
+// Kills a syncLink() that reports one event per look (a trailing DISCONNECTED lost, a link left up that is gone) and
+// a CONNECTED that keeps the previous link's want_config (the new link answered before its own config).
+void test_coalesced_link_events_reach_the_engine_in_order(void)
+{
+    runModule();
+    for (int withConfig = 0; withConfig < 2; withConfig++) {
+        physicalDisconnect();
+        runModule();
+        physicalConnect(); // all three before the main loop runs
+        if (withConfig)
+            connectPhone(*ble);
+        physicalDisconnect();
+        holdAtClock();
+        TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().linkPolicyForTest().windowOpen(), "rule 4: no link, no window");
+        TEST_ASSERT_FALSE_MESSAGE(kpModule->dropPendingForTest(), "nothing to release");
+        runModule();
+        expectPhysicalDrops(0, "nothing dropped");
+    }
+
+    physicalConnect();
+    connectPhone(*ble);
+    runModule();
+    physicalDisconnect(); // a fast reconnect, all before the main loop runs
+    physicalConnect();
+    connectPhone(*ble);
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag,
+                             client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 41)).which_body);
+    TEST_ASSERT_TRUE(kpModule->engineForTest().linkPolicyForTest().linkUp());
+
+    wantConfig(*ble); // the old link's config restart, then a CONNECTED (even without its DISCONNECTED)
+    physicalConnect();
+    const uint32_t downBefore = kpModule->linkDownDropsForTest();
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 42))));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(downBefore + 1, kpModule->linkDownDropsForTest(), "no want_config on this link yet");
+    runModule();
+    expectNoKynoFrame("the frame before the new link's want_config is not answered");
+    connectPhone(*ble);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag,
+                             client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 43)).which_body);
+}
+
+// SPEC 3.4 released peer, the address read at CONNECTED: the peer address is the one the BLE task captured with that
+// connection's CONNECTED (the main loop never reads Bluefruit's BLEConnection, which the BLE task frees at a
+// disconnect). A, released by a HOLD (no bond here: its identity address), is refused when it comes back from the
+// same address; B from another address is not, also when A's short visit and B's CONNECTED reach the main loop
+// together. Kills a peer address that is not the CONNECTED event's (the old main-loop read; natively no address).
+void test_peer_address_comes_from_the_connected_event(void)
+{
+    physicalDisconnect();
+    physicalConnectFrom(0xa0);
+    connectPhone(*ble);
+    runModule();
+    holdAtClock();
+    runModule();
+    expectPhysicalDrops(1, "A released");
+    TEST_ASSERT_TRUE(kpModule->engineForTest().linkPolicyForTest().windowOpen());
+
+    physicalDisconnect();
+    physicalConnectFrom(0xa0); // A comes and goes, then B, before the main loop looks
+    physicalDisconnect();
+    physicalConnectFrom(0xb0);
+    connectPhone(*ble);
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "B is not refused");
+    expectPhysicalDrops(1, "A's refusal targeted a link that is gone");
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag,
+                             client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 44)).which_body);
+
+    physicalDisconnect();
+    physicalConnectFrom(0xa0);
+    connectPhone(*ble);
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "A from its address is refused at CONNECTED");
+    runModule();
+    expectPhysicalDrops(2, "and dropped");
+}
+
 // The BLE link is the BLE PhoneAPI's own: a USB serial client (CLI, web client) completing its config moves
 // MeshService::api_state to STATE_SERIAL, and the BLE session and stream must carry on regardless.
 void test_serial_client_config_does_not_stop_the_ble_stream(void)
@@ -1429,7 +1607,8 @@ struct MeshEffects {
 /// The same mesh traffic and receiver epochs, with or without a stream; what happened on the mesh side.
 static MeshEffects runMeshScript(bool stream, PacketId firstId)
 {
-    disconnectPhone(*ble); // a fresh connection per run: same handshake, same throttle state
+    physicalDisconnect(); // a fresh connection per run: same handshake, same throttle state
+    physicalConnect();
     connectPhone(*ble);
     client->connect(kpModule->storeForTest().identityPublic());
     if (stream)
@@ -1705,7 +1884,9 @@ void test_link_event_before_runOnce_ends_transaction_before_the_hold(void)
 {
     const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
     for (int restart = 0; restart < 2; restart++) {
-        if (restart) {
+        if (restart) { // the close kept the link, so that HOLD released it (rule 3): a new link from another phone
+            physicalDisconnect();
+            physicalConnectFrom(0xc1);
             connectPhone(*ble);
             kynoFrames.clear();
         }
@@ -1901,7 +2082,7 @@ static void releaseBondedPhoneA(ReleasedPeerStack &stack)
     kynoFrames.clear();
     runModule();
     TEST_ASSERT_EQUAL_UINT32(1, KynoPlanGnssModule::physicalDropsForTest_);
-    disconnectPhone(*ble);
+    physicalDisconnect();
     runModule();
 }
 
@@ -2076,6 +2257,37 @@ void test_cross_task_wake_during_run_is_never_lost(void)
     TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::BEFORE_SCHEDULE, bleConfigRestarts), "link event before the schedule");
     TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::AFTER_RECHECK, bleFrameArrives), "frame after the last look");
     TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::AFTER_RECHECK, bleConfigRestarts), "link event after the last look");
+}
+
+static void phoneReadsEmpty()
+{
+    TEST_ASSERT_FALSE(readNextKyno(*ble));
+}
+
+// The delivery a drain-then-drop waits for (the client's empty FromRadio read, BLE task) can land while runOnce() runs,
+// after serviceDrop() looked and before it sets its next due time: takeForPhone()'s wake() is then overwritten by the
+// grace's due time. runOnce() must see the delivered drop itself and run again at once, not up to 1 s later. Driven
+// through OSThread::run(). Kills a workPending() that does not count a delivered drop.
+void test_drop_delivered_during_run_is_not_rescheduled_away(void)
+{
+    twoUnreadAnswers();
+    kpModule->linkControl().requestDrop();
+    kpModule->runThreadForTest();
+    TEST_ASSERT_TRUE(readNextKyno(*ble));
+    TEST_ASSERT_TRUE(readNextKyno(*ble));
+    kpModule->runThreadForTest();
+    expectPhysicalDrops(0, "not delivered yet");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->dueInForTest() > 0, "test premise: the module waits on the grace");
+    injectAt = KynoPlanGnssModule::RunPoint::BEFORE_SCHEDULE;
+    injectWork = phoneReadsEmpty;
+    KynoPlanGnssModule::runPointForTest_ = injectAtRunPoint;
+    kpModule->runThreadForTest();
+    KynoPlanGnssModule::runPointForTest_ = nullptr;
+    TEST_ASSERT_NULL_MESSAGE(injectWork, "test premise: the empty read ran inside runOnce()");
+    expectPhysicalDrops(0, "the drop runs on the next pass");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->dueInForTest() <= 0, "due at once, not at the grace end");
+    kpModule->runThreadForTest();
+    expectPhysicalDrops(1, "delivered: dropped");
 }
 
 // Pinned bound (plan 1.2 item 10, side queue depth 3 < mailbox 4): requests the main loop answers faster than the
@@ -2291,11 +2503,11 @@ struct E2eStack : kynoplan::BleBondAccess {
 static E2eStack *e2eStack = nullptr;
 static uint8_t e2eConnSeed = 0;
 
-/// The current BLE link ends (the phone's ToRadio disconnect; a dropped link is already gone physically), then `p`
-/// connects (CONNECTED, want_config) and the main loop sees the CONNECTED.
+/// The current BLE link ends physically (the phone went away, or the device dropped it), then `p` connects
+/// (CONNECTED, want_config) and the main loop sees the CONNECTED.
 static void reconnectAs(const E2ePhone *p)
 {
-    disconnectPhone(*ble);
+    physicalDisconnect();
     runModule();
     e2eStack->nextConnection(p, ++e2eConnSeed);
     physicalConnect();
@@ -2598,10 +2810,10 @@ void test_priv1_diagnostics_never_log_identifiers(void)
          {"KynoPlan GNSS: enrollment transaction challenged -> waiting_for_hold", "KynoPlan GNSS: enrollment committed",
           "KynoPlan GNSS: link hold ignored (stream running)", "KynoPlan GNSS: link session ended (released by button)",
           "KynoPlan GNSS: link drop link (released by button)", "KynoPlan GNSS: handover window open",
-          "KynoPlan GNSS: BLE link dropped (side queue drained)", "KynoPlan GNSS: link drop link (admission timeout)",
-          "KynoPlan GNSS: link drop link (released peer)", "KynoPlan GNSS: link drop link (released key_id)",
-          "KynoPlan GNSS: handover window closed", "KynoPlan GNSS: link event connected", "KynoPlan GNSS: InternalFS ",
-          "KynoPlan GNSS: bond read at the HOLD took "})
+          "KynoPlan GNSS: BLE link drop due (side queue delivered)", "KynoPlan GNSS: BLE link dropped",
+          "KynoPlan GNSS: link drop link (admission timeout)", "KynoPlan GNSS: link drop link (released peer)",
+          "KynoPlan GNSS: link drop link (released key_id)", "KynoPlan GNSS: handover window closed",
+          "KynoPlan GNSS: link event connected", "KynoPlan GNSS: InternalFS ", "KynoPlan GNSS: bond read at the HOLD took "})
         TEST_ASSERT_TRUE_MESSAGE(log.find(line) != std::string::npos, line);
     TEST_ASSERT_GREATER_THAN_UINT(10, needles.items.size());
     // U embeds public fields (the node number 0x0a0a0a0a, logged by every stock node line, and the protocol version):
@@ -2773,6 +2985,10 @@ void setup()
     RUN_TEST(test_drop_after_the_grace_when_the_side_queue_does_not_drain);
     RUN_TEST(test_drop_with_nothing_queued_is_immediate_and_once);
     RUN_TEST(test_new_connection_in_the_grace_cancels_the_drop);
+    RUN_TEST(test_drop_skips_a_link_that_already_disconnected);
+    RUN_TEST(test_toradio_disconnect_then_hold_releases_the_link);
+    RUN_TEST(test_coalesced_link_events_reach_the_engine_in_order);
+    RUN_TEST(test_peer_address_comes_from_the_connected_event);
     RUN_TEST(test_drop_never_targets_a_connection_newer_than_the_decision);
     RUN_TEST(test_serial_client_config_does_not_stop_the_ble_stream);
     RUN_TEST(test_factory_reset_reaches_the_module_store);
@@ -2789,6 +3005,7 @@ void setup()
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);
     RUN_TEST(test_cross_task_wake_during_run_is_never_lost);
+    RUN_TEST(test_drop_delivered_during_run_is_not_rescheduled_away);
     RUN_TEST(test_pipelined_requests_beyond_the_side_queue_are_not_answered);
     RUN_TEST(test_mailbox_full_and_oversize);
     RUN_TEST(test_setup_registers_one_healthy_module);

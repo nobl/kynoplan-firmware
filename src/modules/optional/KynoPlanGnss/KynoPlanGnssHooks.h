@@ -28,15 +28,20 @@ bool kynoplanGnssWantsReceiverAwake();
 // Main-loop context only. Implemented in GPS.cpp; does nothing while the receiver is already searching.
 void kynoplanGnssKick();
 
-// BLE PhoneAPI: CONFIG_START (want_config) and CLOSED end the session (SPEC 3.10, 5); CONFIG_START also resets the
-// Hello failure count, not the 2 s Hello spacing (3.4, v1.0.2). NRF52Bluetooth onConnect: CONNECTED, a new connection
-// with fresh throttles (7.4).
-enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED, CONNECTED };
-using KynoplanLinkFn = void (*)(KynoplanBleLinkEvent ev);
+// PhoneAPI: CONFIG_START (want_config) and CLOSED (its close(), the link stays up) end the session (SPEC 3.10, 5).
+// NRF52Bluetooth, BLE task, in order with the ToRadio writes: CONNECTED and DISCONNECTED, the physical link.
+enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED, CONNECTED, DISCONNECTED };
+// CONNECTED's peripheral link: its handle and over-the-air peer address (BLE_GAP_ADDR_TYPE_*, LSB first).
+struct KynoplanBlePeer {
+    uint16_t handle;
+    uint8_t addrType;
+    uint8_t addr[6];
+};
+using KynoplanLinkFn = void (*)(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer);
 // Register the link sink once, before BLE runs; nullptr detaches.
 void kynoplanGnssSetLinkTap(KynoplanLinkFn fn);
-// Any task (BLE callbacks, main loop): the sink only bumps atomics and wakes the module.
-void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev);
+// Any task (BLE task, main loop): the sink queues the event under a short lock and wakes the module.
+void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer = nullptr);
 
 // MeshService::handleToRadio(), BLE PhoneAPI task: the payload of a port-300 packet it accepted (SPEC 3.4), at ingress,
 // before any routing, so the module stamps it with the link generation it arrived on. The sink copies only.

@@ -42,7 +42,9 @@
 // through setStreamForTest() without a StreamStatus (the fixture's SessionEnded is d2c counter 2, which a real
 // StreamStatus would have used; the wire path of the stream rule is test_kynoplan_v1_enroll's rule 2 cases). Plus, in
 // the engine: CONNECTED of the released peer with a frame queued drops before the frame; a real ClientHello/ClientAuth
-// admits inside the window; a CLOSED then want_config on the same connection keeps the link and its admission deadline;
+// admits inside the window; a ToRadio disconnect (CLOSED) keeps the link, its admission deadline, an armed idle release
+// and an admission already earned, while a physical DISCONNECTED ends the link; a HOLD at the session's idle deadline
+// fires that deadline first; the idle release counts from the idle deadline; a rotated session releases both its keys;
 // poll()'s due time includes the admission and idle-release deadlines. Stage S7: a factory reset that ends the session
 // does not arm the idle release (SPEC 3.4 (a) is exhaustive, contract #46) and ends LinkPolicy's stream; the engine's
 // own peer-identity copies (CONNECTED, HOLD) are wiped before the actions run (the IRK stays in RAM in LinkPolicy only).
@@ -855,7 +857,7 @@ void replayThroughEngine(size_t ti, uint32_t lag)
         }
         case KP_V1_RELEASE_EVENT_DISCONNECTED:
             rig.transport.up = false;
-            rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, t);
+            rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::DISCONNECTED, t);
             break;
         case KP_V1_RELEASE_EVENT_CLIENT_HELLO: {
             uint8_t nonce[NONCE_BYTES];
@@ -1163,49 +1165,162 @@ static void test_engine_real_client_auth_admits_inside_the_window(void)
     TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
 }
 
-// A CLOSED without a physical disconnect (a ToRadio disconnect) then want_config on the same connection: the HOLD must
-// still release that link, and its admission deadline stays the one from its CONNECTED (no restart by cycling). A
-// CLOSED alone leaves no link (rule 4: a HOLD does nothing). Kills a config restart that does not bring the link back
-// and one that restarts the admission deadline.
-static void test_engine_close_then_config_restart_keeps_the_link(void)
+static void sessionOnLink(EngineRig &rig, uint32_t t, const PeerIdentity &p, SecureChannel &cl);
+
+// A HOLD from press to tick at `pressAt`, then the release; the effects it produced.
+static EffectLog holdThroughEngine(EngineRig &rig, uint32_t pressAt)
+{
+    rig.engine->onButton(true, pressAt);
+    rig.engine->onButton(true, pressAt + HOLD_TICK_MS);
+    rig.engine->onButton(false, pressAt + HOLD_TICK_MS);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    return l;
+}
+
+// SPEC 3.4 (CONNECTED is the link-up event, only a BLE disconnect ends the link) and 13 ("only a HOLD frees it"): a
+// ToRadio disconnect (LinkEvent::CLOSED, the PhoneAPI close() without a physical disconnect) ends the session but not
+// the link, so a HOLD still releases it (rule 3) and opens the window. Control: after a physical DISCONNECTED the same
+// HOLD finds no link (rule 4: nothing, no window). Kills a CLOSED that calls LinkPolicy::disconnected() (a PIN-knowing
+// peer writing `disconnect` could then keep the X1's only link against the owner's HOLD) and a DISCONNECTED that does not.
+static void test_engine_toradio_disconnect_keeps_the_link_for_the_hold(void)
 {
     {
         EngineRig rig({&v1Key("client_static")});
         rig.connect(1000, PEER_A);
         rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 2000);
-        rig.engine->onButton(true, 3000);
-        rig.engine->onButton(true, 4000);
-        rig.engine->onButton(false, 4000);
-        EffectLog l;
-        std::vector<Bytes> sent;
-        rig.take(l, sent);
-        TEST_ASSERT_TRUE_MESSAGE(l.empty(), "after a CLOSED alone: no link, nothing released");
-        TEST_ASSERT_FALSE(rig.engine->linkPolicyForTest().windowOpen());
-        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART, 5000);
-        TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
-        rig.engine->onButton(true, 6000);
-        rig.engine->onButton(true, 7000);
-        rig.engine->onButton(false, 7000);
-        rig.take(l, sent);
+        TEST_ASSERT_TRUE_MESSAGE(rig.engine->linkPolicyForTest().linkUp(), "a ToRadio disconnect keeps the link");
         const EffectLog want = {"drop"};
-        TEST_ASSERT_TRUE_MESSAGE(l == want, "the same physical link is released");
+        TEST_ASSERT_TRUE_MESSAGE(holdThroughEngine(rig, 3000) == want, "the HOLD releases the link after a CLOSED");
+        TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().windowOpen());
     }
     {
         EngineRig rig({&v1Key("client_static")});
-        releaseThroughEngine(rig, 10000);
-        rig.connect(11000, PeerIdentity()); // admission until 41 000
-        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 30000);
-        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART, 35000);
-        EffectLog l;
-        std::vector<Bytes> sent;
-        rig.engine->poll(40999, false, 0);
-        rig.take(l, sent);
-        TEST_ASSERT_TRUE(l.empty());
-        rig.engine->poll(41000, false, 0);
-        rig.take(l, sent);
-        const EffectLog want = {"drop"};
-        TEST_ASSERT_TRUE_MESSAGE(l == want, "the admission deadline from the original CONNECTED");
+        rig.connect(1000, PEER_A);
+        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::DISCONNECTED, 2000);
+        TEST_ASSERT_FALSE(rig.engine->linkPolicyForTest().linkUp());
+        TEST_ASSERT_TRUE_MESSAGE(holdThroughEngine(rig, 3000).empty(), "after a physical disconnect: rule 4");
+        TEST_ASSERT_FALSE(rig.engine->linkPolicyForTest().windowOpen());
     }
+}
+
+// SPEC 3.4 admission: a link that connected inside the window keeps its 30 000 ms deadline across a ToRadio disconnect
+// (not dropped at 40 999, dropped at 41 000). Kills a CLOSED that wipes the armed admission (the new link would escape
+// the handover lock-out by writing `disconnect` once).
+static void test_engine_toradio_disconnect_keeps_the_admission_deadline(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    releaseThroughEngine(rig, 10000);
+    rig.connect(11000, PeerIdentity()); // admission until 41 000
+    rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 12000);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.engine->poll(40999, false, 0);
+    rig.take(l, sent);
+    TEST_ASSERT_TRUE(l.empty());
+    rig.engine->poll(41000, false, 0);
+    rig.take(l, sent);
+    const EffectLog want = {"drop"};
+    TEST_ASSERT_TRUE_MESSAGE(l == want, "the admission deadline from the CONNECTED survives the CLOSED");
+}
+
+// SPEC 3.4 (a): an idle release armed by an EndSession survives a later ToRadio disconnect and fires at +60 000, and
+// the CLOSED arms nothing itself. Kills a CLOSED that clears the armed idle release.
+static void test_engine_toradio_disconnect_keeps_the_idle_release(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    SecureChannel cl;
+    sessionOnLink(rig, 1000, PEER_A, cl);
+    rig.frame(sealed(cl, kynoplan_gnss_v1_SecureMessage_end_session_tag, 60), 2000); // idle release at 62 000
+    rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 3000);
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().idleReleaseArmed());
+    TEST_ASSERT_EQUAL_UINT32(2000 + IDLE_RELEASE_MS, rig.engine->linkPolicyForTest().idleReleaseAtMs());
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    rig.engine->poll(2000 + IDLE_RELEASE_MS - 1, false, 0);
+    rig.take(l, sent);
+    TEST_ASSERT_TRUE(l.empty());
+    rig.engine->poll(2000 + IDLE_RELEASE_MS, false, 0);
+    rig.take(l, sent);
+    const EffectLog want = {"drop"};
+    TEST_ASSERT_TRUE_MESSAGE(l == want, "the idle release fires after the CLOSED");
+
+    EngineRig stock({&v1Key("client_static")});
+    stock.connect(1000, PEER_A);
+    stock.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 2000);
+    TEST_ASSERT_FALSE_MESSAGE(stock.engine->linkPolicyForTest().idleReleaseArmed(), "a CLOSED arms no idle release");
+}
+
+// SPEC 3.4 admission ("a link that completed such a ClientAuth is not affected further"): phone B admitted inside the
+// window, then a ToRadio disconnect and want_config on the same connection, is not dropped once its original 30 s
+// deadline has passed. Kills the old want_config fallback that re-ran CONNECTED (a fresh, unadmitted link with the
+// original deadline, dropped at the next poll).
+static void test_engine_config_restart_after_toradio_disconnect_keeps_the_admission(void)
+{
+    EngineRig rig({&v1Key("client_static"), &v1Key("client_new")});
+    releaseThroughEngine(rig, 10000);
+    rig.connect(11000, PeerIdentity()); // admission until 41 000
+    const KpV1ReleaseSession &s1 = V1_RELEASE_SESSIONS[V1_RELEASE_TRACES[0].firstSession];
+    uint8_t b[KEY_ID_BYTES];
+    shortKeyId(v1Key("client_new").publicKey.data, b);
+    TEST_ASSERT_TRUE(rig.engine->establishSessionForTest(s1.sessionId, s1.negotiatedVersion, s1.kC2d.data, s1.kD2c.data, b, 22,
+                                                         rig.conn, 20000));
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().admitted());
+    rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 50000);
+    rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART, 51000);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    rig.engine->poll(51001, false, 0);
+    rig.take(l, sent);
+    TEST_ASSERT_TRUE_MESSAGE(l.empty(), "the admitted link is not dropped");
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().admitted());
+}
+
+// SPEC 10.4 (a timer due at an instant fires before the input) and 3.4 ("a session that had already ended (idle)
+// releases no key"): a HOLD whose tick lands at the session's idle deadline with no poll() in between first ends the
+// session with SessionEnded{IDLE}, then releases the link with no released key. Kills an onButton() that fires only the
+// transaction deadline (the client would get RELEASED_BY_BUTTON and wait 120 s, and its key would be released).
+static void test_engine_hold_at_the_idle_deadline_fires_it_first(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    SecureChannel cl;
+    sessionOnLink(rig, 1000, PEER_A, cl); // the session from 1 500: idle at 31 500
+    const uint32_t idleAt = 1500 + SESSION_TIMEOUT_MS;
+    rig.engine->onButton(true, idleAt - HOLD_TICK_MS);
+    rig.engine->onButton(true, idleAt);
+    rig.engine->onButton(false, idleAt);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    // SessionEstablished from sessionOnLink(), then the idle notice and the release
+    const EffectLog want = {"send:secure", "send:secure", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(l == want, "SessionEnded, then the drop");
+    TEST_ASSERT_EQUAL_UINT32(2, sent.size());
+    openWith(cl, sent[0], "SessionEstablished");
+    const SecureMessage ended = openWith(cl, sent[1], "the notice");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_ended_tag, ended.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE, ended.body.session_ended.reason);
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().windowOpen());
+    TEST_ASSERT_NULL_MESSAGE(rig.engine->linkPolicyForTest().releasedKeyId(), "an idle-ended session releases no key");
+}
+
+// SPEC 3.4 (a) idle release "60 s after an Enhanced session on this link ended": the idle timeout handled 500 ms late
+// still arms the release at its own deadline + 60 000, not at the handling instant. Kills an idle release anchored at
+// the poll instant.
+static void test_engine_idle_release_counts_from_the_idle_deadline(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    SecureChannel cl;
+    sessionOnLink(rig, 1000, PEER_A, cl);
+    const uint32_t idleAt = 1500 + SESSION_TIMEOUT_MS;
+    rig.engine->poll(idleAt + 500, false, 0);
+    TEST_ASSERT_FALSE(rig.engine->sessionLive());
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().idleReleaseArmed());
+    TEST_ASSERT_EQUAL_UINT32(idleAt + IDLE_RELEASE_MS, rig.engine->linkPolicyForTest().idleReleaseAtMs());
 }
 
 // poll()'s due time includes the admission and idle-release deadlines, so the device drops on time, not up to the
@@ -1359,6 +1474,34 @@ static void releaseA(LinkPolicy &p, uint32_t t)
     p.sessionEstablished(t - 500, KEY_A);
     assertActions(p.hold(t, PEER_A), {{Kind::SESSION_ENDED, Why::RELEASED_BY_BUTTON}, {Kind::DROP_LINK, Why::RELEASED_BY_BUTTON}},
                   "release");
+}
+
+// SPEC 3.4 released key ("that session's key") with 6.5 rotation (the client keeps the old key until a handshake with
+// the new one succeeds): a HOLD after RotateClientKey releases the session's current key and the one it was
+// established with, so a ClientHello naming either is refused inside the window; any other key is not. Kills a policy
+// that never hears of the rotation (only the old key refused) and one that forgets the old key (only the new one).
+static void test_rotated_session_releases_both_keys(void)
+{
+    LinkPolicy p;
+    p.connected(0, PEER_A);
+    p.sessionEstablished(500, KEY_A);
+    p.sessionKeyRotated(KEY_B);
+    TEST_ASSERT_EQUAL_MEMORY(KEY_B, p.sessionKeyId(), KEY_ID_BYTES);
+    assertActions(p.hold(2000, PEER_A),
+                  {{Kind::SESSION_ENDED, Why::RELEASED_BY_BUTTON}, {Kind::DROP_LINK, Why::RELEASED_BY_BUTTON}}, "release");
+    TEST_ASSERT_EQUAL_MEMORY(KEY_B, p.releasedKeyId(), KEY_ID_BYTES);
+    p.connected(3000, PEER_B);
+    assertActions(p.clientHello(3100, KEY_B), {{Kind::DROP_LINK, Why::RELEASED_KEY_ID}}, "the rotated-to key");
+    p.connected(3200, PEER_B);
+    assertActions(p.clientHello(3300, KEY_A), {{Kind::DROP_LINK, Why::RELEASED_KEY_ID}}, "the key the session began with");
+    p.connected(3400, PEER_B);
+    assertActions(p.clientHello(3500, KEY_C), {}, "another key");
+    p.sessionEstablished(3600, KEY_C);
+    assertActions(p.hold(4000, PEER_B),
+                  {{Kind::SESSION_ENDED, Why::RELEASED_BY_BUTTON}, {Kind::DROP_LINK, Why::RELEASED_BY_BUTTON}},
+                  "an unrotated session's release");
+    p.connected(4100, PEER_A);
+    assertActions(p.clientHello(4200, KEY_A), {}, "the new window releases only C");
 }
 
 static void test_window_ends_at_exactly_120000_after_the_hold(void)
@@ -1575,7 +1718,13 @@ void setup()
     RUN_TEST(test_engine_trace_session_ended_idle);
     RUN_TEST(test_engine_released_peer_dropped_before_its_queued_frame);
     RUN_TEST(test_engine_real_client_auth_admits_inside_the_window);
-    RUN_TEST(test_engine_close_then_config_restart_keeps_the_link);
+    RUN_TEST(test_engine_toradio_disconnect_keeps_the_link_for_the_hold);
+    RUN_TEST(test_engine_toradio_disconnect_keeps_the_admission_deadline);
+    RUN_TEST(test_engine_toradio_disconnect_keeps_the_idle_release);
+    RUN_TEST(test_engine_config_restart_after_toradio_disconnect_keeps_the_admission);
+    RUN_TEST(test_engine_hold_at_the_idle_deadline_fires_it_first);
+    RUN_TEST(test_engine_idle_release_counts_from_the_idle_deadline);
+    RUN_TEST(test_rotated_session_releases_both_keys);
     RUN_TEST(test_engine_poll_due_time_includes_admission_and_idle_release);
     RUN_TEST(test_engine_factory_reset_does_not_arm_the_idle_release);
     RUN_TEST(test_engine_wipes_its_peer_identity_copies);
