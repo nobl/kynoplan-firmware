@@ -29,8 +29,8 @@ struct Entropy {
 struct PhoneTransport {
     virtual ~PhoneTransport() {}
     virtual bool linkUp() = 0;     // BLE PhoneAPI connected and link generation unchanged
-    virtual bool queueEmpty() = 0; // service->isToPhoneQueueEmpty()
-    // Phone-only path. True only if the frame is queued for the phone; false otherwise (the sample then stays pending).
+    virtual bool queueEmpty() = 0; // toPhoneQueue and the module's BLE side queue both empty
+    // BLE-link-only path. True only if the frame is queued for the BLE link; false otherwise (the sample stays pending).
     virtual bool sendFrame(const uint8_t *frame, size_t len) = 0;
     virtual uint32_t nodeNum() = 0;
     // 6.4.3 hardware_id: MyNodeInfo.device_id[0..8]. False if device_id is shorter than 8 bytes (enrollment unavailable).

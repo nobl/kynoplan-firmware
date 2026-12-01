@@ -1841,6 +1841,10 @@ bool PhoneAPI::available()
 
         if (!packetForPhone)
             packetForPhone = service->getForPhone();
+#if defined(KYNOPLAN_GNSS_STREAM)
+        if (!packetForPhone && api_type == TYPE_BLE)
+            packetForPhone = kynoplanGnssTakeForPhone(); // SPEC 3.4: port 300 to the BLE link only, after mesh traffic
+#endif
         hasPacket = !!packetForPhone;
         if (hasPacket)
             return true;

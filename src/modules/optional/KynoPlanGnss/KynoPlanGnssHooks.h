@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "mesh/generated/meshtastic/mesh.pb.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -42,6 +43,12 @@ void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev);
 using KynoplanClientFrameFn = void (*)(const uint8_t *data, size_t len);
 void kynoplanGnssSetClientFrameTap(KynoplanClientFrameFn fn);
 void kynoplanGnssOnClientFrame(const uint8_t *data, size_t len);
+
+// PhoneAPI::available(), BLE PhoneAPI only, after MeshService::getForPhone() came back empty: the next port-300 frame
+// for the BLE link (SPEC 3.4 Routing), from packetPool, owned by the caller (releasePhonePacket()); nullptr if none.
+using KynoplanPhonePullFn = meshtastic_MeshPacket *(*)();
+void kynoplanGnssSetPhonePullTap(KynoplanPhonePullFn fn);
+meshtastic_MeshPacket *kynoplanGnssTakeForPhone();
 
 // ButtonThread.cpp, user button, main loop: every sample; true = the module owns the button (no other action).
 using KynoplanButtonFn = bool (*)(bool pressed, uint32_t nowMs);

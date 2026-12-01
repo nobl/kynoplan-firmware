@@ -12,8 +12,20 @@ KynoplanGnssAwakeFn tapWantsAwake = nullptr;
 KynoplanGnssDrainEndFn tapOnDrainEnd = nullptr;
 std::atomic<KynoplanLinkFn> tapOnLink{nullptr};               // read from the BLE task
 std::atomic<KynoplanClientFrameFn> tapOnClientFrame{nullptr}; // read from the BLE task
+std::atomic<KynoplanPhonePullFn> tapPhonePull{nullptr};       // read from the BLE task
 KynoplanButtonFn tapOnButton = nullptr;
 } // namespace
+
+void kynoplanGnssSetPhonePullTap(KynoplanPhonePullFn fn)
+{
+    tapPhonePull = fn;
+}
+
+meshtastic_MeshPacket *kynoplanGnssTakeForPhone()
+{
+    KynoplanPhonePullFn fn = tapPhonePull.load();
+    return fn ? fn() : nullptr;
+}
 
 void kynoplanGnssSetLinkTap(KynoplanLinkFn fn)
 {

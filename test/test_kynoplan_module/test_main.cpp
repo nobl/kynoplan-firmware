@@ -4,12 +4,15 @@
 //   - KynoPlanGnssModule (src/modules/optional/KynoPlanGnss/KynoPlanGnssModule.cpp): onClientFrame() as the BLE task
 //     runs it from MeshService::handleToRadio() (copy into IngressMailbox only, stamped at ingress), handleReceived()
 //     (consumes the routed copy), runOnce() (link generations, one frame per run, ProtocolEngine::poll(), the cross-task
-//     wake kept through OSThread::run()), the platform adapters (linkUp/queueEmpty/sendFrame over
-//     MeshService::trySendToPhone, availability, clock), the wantsReceiverAwake mirror with its kynoplanGnssKick() edge,
-//     the GPS and button taps, the link-marker check, setupKynoPlanGnss() (the registration Modules.cpp calls).
+//     wake kept through OSThread::run()), the platform adapters (linkUp/queueEmpty/sendFrame over the module's
+//     PhoneSideQueue, availability, clock), takeForPhone() (the side queue as packetPool packets), the LinkControl
+//     adapter's drain-then-drop (requestDrop(), serviceDrop(), the physical drop counted natively), the
+//     wantsReceiverAwake mirror with its kynoplanGnssKick() edge, the GPS and button taps, the link-marker check,
+//     setupKynoPlanGnss() (the registration Modules.cpp calls).
 //   - The shared-file hooks it relies on, all behind KYNOPLAN_GNSS_STREAM: PhoneAPI::handleStartConfig() and
-//     PhoneAPI::close() (src/mesh/PhoneAPI.cpp, TYPE_BLE only) -> kynoplanGnssOnBleLinkEvent(); the client-frame hook and
-//     trySendToPhone() in src/mesh/MeshService.cpp; the ButtonThread::runOnce() button hook (src/input/ButtonThread.cpp);
+//     PhoneAPI::close() (src/mesh/PhoneAPI.cpp, TYPE_BLE only) -> kynoplanGnssOnBleLinkEvent(); the TYPE_BLE side-queue
+//     pull in PhoneAPI::available() after getForPhone(); the client-frame hook in src/mesh/MeshService.cpp; the
+//     ButtonThread::runOnce() button hook (src/input/ButtonThread.cpp);
 //     the Router's port-300 ingress gate (src/mesh/Router.cpp). The CONNECTED event comes from NRF52Bluetooth.cpp
 //     onConnect, which native builds do not compile: the suite reports it through kynoplanGnssOnBleLinkEvent() exactly
 //     as onConnect does.
@@ -32,11 +35,17 @@
 //     a link event is discarded, also when the Router delivers it late (DEF-105), and nothing the engine sends after a
 //     link event it has not yet seen reaches the phone; frames after a close and before want_config are dropped.
 //   - Review DEF-102: a wake() from another task while runOnce() runs is never overwritten by its return.
-//   - Review DEF-104: a frame that does not fit the phone queue at the enqueue is reported unsent, even when the queue
-//     filled after linkUp(); nothing queued is displaced.
+//   - Review DEF-104: a frame that does not fit the side queue is reported unsent; nothing queued is displaced; a link
+//     event between linkUp() and the push refuses the push (the main loop is the side queue's only producer, so the
+//     old "queue filled by another producer" race no longer exists).
 //   - Review DEF-106: under KNOWN_ONLY the client's GetCapabilities is answered (the copy is taken at BLE ingress).
-//   - Review DEF-103 (pinned bound, see the contract note): what the client left unread at a close reaches the next
-//     client - at most the phone queue's capacity, and nothing is queued after the close.
+//   - SPEC 3.4 Routing / TR-2 (closes review DEF-103): port-300 frames reach only the BLE PhoneAPI, through the side
+//     queue it pulls after toPhoneQueue (mesh traffic first); a serial PhoneAPI in STATE_SEND_PACKETS never sees one,
+//     toPhoneQueue never holds one, every link event (want_config, close, new connection) flushes what is unread, and a
+//     queued frame bumps fromNum so the BLE client is notified. Side queue depth 3: a fourth pipelined answer is not sent.
+//   - Plan 1.2 item 11 / REL-7: requestDrop() drops the link once the side queue has drained or after
+//     DROP_GRACE_MS (1 000 ms, not 999), whichever is first; from the request nothing more is sent or taken in; a new
+//     physical connection in the grace cancels the drop.
 //   - SPEC 3.8: a stock client that never sends port 300 never receives a port-300 frame.
 //   - SPEC 9.6 / 14.6: a sample waits while mesh packets occupy the phone queue, never displaces one, at most one is
 //     pending, and dropped_total counts exactly the superseded ones.
@@ -53,8 +62,9 @@
 //     EnrollBegin ERROR_UNAVAILABLE. A HOLD release asks the drop hook (counted; the Bluefruit drop is S6).
 //   - Q1: under CORE_PORTNUMS_ONLY Capabilities still answers, with REBROADCAST_MODE, and Hello is UNAVAILABLE.
 //   - SPEC 14.2: the module reads the three guard markers, so a build without a guard fails to link.
-//   - SPEC 9.6: sendFrame() never pretends: into an exactly full phone queue (which MeshService::sendToPhone() would drop
-//     silently) nothing is sealed or sent, no counter is spent and the lost StopStream sample is counted in dropped_total.
+//   - SPEC 9.6: sendFrame() never pretends: into a full side queue nothing is queued and the sample stays pending;
+//     queueEmpty() covers the side queue, so an unread port-300 response holds a sample back like a mesh packet; a
+//     full toPhoneQueue neither blocks the StopStream hand-off nor loses a mesh packet.
 //   - The BLE link state is the BLE PhoneAPI's own: a serial client finishing its config (api_state = STATE_SERIAL) does
 //     not stop the BLE stream.
 //   - SPEC 6.1/6.5: the module's store is NodeDB::factoryReset()'s target, so a reset leaves the module fail-closed.
@@ -68,14 +78,16 @@
 // cross-task wake; a frame stamped at delivery instead of ingress; a send reported done that was not queued; the
 // mailbox overflow not counted; stale frames processed; the link-generation check dropped from linkUp(); a module
 // that sends unsolicited port-300 frames; a sample sent into an occupied phone queue or displacing a mesh packet;
-// dropped_total off by one; a frame "sent" into a full queue (lost uncounted, counter spent); the link tied to the global
-// api_state; the store not registered as the factory-reset target; any mesh-side effect of a stream; the
-// wantsAwake mirror not cleared on teardown; the kick lost; the module claiming the user button; a rebroadcast mode
-// silencing the module.
+// dropped_total off by one; a frame "sent" into a full queue; the link tied to the global api_state; the store not
+// registered as the factory-reset target; any mesh-side effect of a stream; the wantsAwake mirror not cleared on
+// teardown; the kick lost; the module claiming the user button; a rebroadcast mode silencing the module; the side-queue
+// pull without its TYPE_BLE check or ahead of getForPhone(); port 300 still sent through toPhoneQueue; no flush at a
+// close or want_config; queueEmpty() ignoring the side queue; no fromNum bump; a drop before the side queue drained or
+// the grace ended, a frame accepted after the request, or a new connection dropped for the old one.
 //
-// Known limitation, pinned so a change is noticed: the phone queue is shared and close() does not flush it (a purge
-// would race the BLE task's unlocked dequeue, review RISK-102), so a response still unread at a close reaches
-// whichever client reads the queue next.
+// Known limitation: toPhoneQueue is shared and close() does not flush it (a purge would race the BLE task's unlocked
+// dequeue, review RISK-102), but port 300 never enters it; one port-300 packet already pulled into a PhoneAPI's
+// packetForPhone is released at its close(), not at a want_config restart (stock PhoneAPI behaviour).
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled: the suite checks that it is not
 // linked and runs the flag-independent stock-client control, so its persisted-state footprint (state-manifest.tsv) is the
@@ -125,6 +137,7 @@ static void deleteExtraPhone()
 }
 static std::deque<Bytes> kynoFrames;                  // port-300 payloads the phone read
 static std::vector<meshtastic_MeshPacket> meshFrames; // every other packet the phone read
+static std::vector<uint32_t> readPorts;               // the port of every packet the phone read, in reading order
 
 static void writeToRadio(PhoneAPI &api, const meshtastic_ToRadio &tr)
 {
@@ -186,6 +199,7 @@ static bool pump(PhoneAPI &api)
         if (fr.which_payload_variant != meshtastic_FromRadio_packet_tag)
             continue;
         const meshtastic_MeshPacket &p = fr.packet;
+        readPorts.push_back((uint32_t)p.decoded.portnum);
         if (p.which_payload_variant == meshtastic_MeshPacket_decoded_tag && (uint32_t)p.decoded.portnum == 300)
             kynoFrames.emplace_back(p.decoded.payload.bytes, p.decoded.payload.bytes + p.decoded.payload.size);
         else
@@ -218,6 +232,7 @@ static void baseSetUp()
     Time::setTestMillis(T0);
     kynoFrames.clear();
     meshFrames.clear();
+    readPorts.clear();
 }
 
 // Flag-independent control (both envs): a stock BLE client gets its config and the mesh packets for the phone, and in
@@ -428,12 +443,15 @@ void setUp(void)
     connectPhone(*ble);
     kynoFrames.clear();
     meshFrames.clear();
+    readPorts.clear();
+    KynoPlanGnssModule::physicalDropsForTest_ = 0;
 }
 
 void tearDown(void)
 {
     KynoPlanGnssModule::runPointForTest_ = nullptr;
     KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
+    KynoPlanGnssModule::physicalDropForTest_ = nullptr;
     if (savedUserButton) {
         UserButtonThread = savedUserButton;
         savedUserButton = nullptr;
@@ -802,21 +820,26 @@ void test_physical_reconnect_resets_the_throttles(void)
     TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
 }
 
-// Review DEF-101 defence in depth: a ClientHello whose challenge could not be queued (the phone queue is full, so
-// linkUp() is false) gets no point validation, key generation or sign, and no pending handshake or spacing. Frames that
-// arrive after a ToRadio disconnect, before the next want_config (the PhoneAPI then delivers nothing), are dropped at
-// ingress and change nothing. Control: with room again the same client's Hello is answered.
+// Review DEF-101 defence in depth: a ClientHello whose challenge could not be queued (the side queue holds three unread
+// answers, so linkUp() is false) gets no point validation, key generation or sign, and no pending handshake or
+// spacing. Frames that arrive after a ToRadio disconnect, before the next want_config (the PhoneAPI then delivers
+// nothing), are dropped at ingress and change nothing. Control: with room again the same client's Hello is answered.
 void test_no_hello_crypto_while_the_link_is_down(void)
 {
     client.reset(new KpClient(deviceSend, deviceRecv));
-    for (PacketId id = 0x6300; id < 0x6300 + PHONE_QUEUE_SLOTS; id++)
-        pipelineService->sendToPhone(meshPacketForPhone(id));
+    for (uint32_t rid = 60; rid < 60 + PHONE_SIDE_QUEUE_SLOTS; rid++)
+        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, rid))));
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(PHONE_SIDE_QUEUE_SLOTS, kpModule->sideQueueDepthForTest());
     sendHelloOnly(*client);
     runModule();
     TEST_ASSERT_EQUAL(RejectStage::LINK_DOWN, kpModule->engineForTest().lastRejectStage());
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().handshakePending(), "no challenge was built");
     pump(*ble);
-    TEST_ASSERT_EQUAL(0, kynoFrames.size());
+    TEST_ASSERT_EQUAL(PHONE_SIDE_QUEUE_SLOTS, kynoFrames.size());
+    for (const Bytes &f : kynoFrames)
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_capabilities_tag, decode(f).which_body, "no challenge");
+    kynoFrames.clear();
 
     disconnectPhone(*ble);
     sendHelloOnly(*client);
@@ -945,7 +968,8 @@ static void holdThroughTap()
 
 static uint32_t startStream();
 
-/// beforeEnqueueForTest_ hook: the BLE task restarts the config between linkUp() and the enqueue of the first frame.
+/// beforeEnqueueForTest_ hook: the BLE task restarts the config between linkUp() and the side-queue push of the first
+/// frame.
 static void configRestartsDuringTheFirstSend()
 {
     KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr; // once
@@ -973,16 +997,18 @@ static size_t stopStreamWithAPendingSample(PacketId meshId, void (*hook)())
     return n;
 }
 
-// SPEC 5 / design 1.2: every send checks in linkUp() that no link event has happened since the engine was last told.
-// StopStream sends twice in one runOnce() (the pending sample, then STOPPED); a want_config the BLE task delivers
-// during the first send bumps the link generation the main loop has not yet seen, so the second frame is never sealed
-// or queued. Control: on an unchanged link both frames reach the phone.
+// SPEC 5 / 3.4 / design 1.2: every send checks in linkUp() that no link event has happened since the engine was last
+// told, and the side-queue push re-checks it under the queue lock. StopStream sends twice in one runOnce() (the pending
+// sample, then STOPPED); a want_config the BLE task delivers between the first send's linkUp() and its push flushes the
+// side queue and bumps the link generation, so the first frame is refused at the push (it would otherwise land after
+// the flush, on the restarted link) and the second is never sealed or queued. Control: on an unchanged link both
+// frames reach the phone.
 void test_send_after_an_unseen_config_restart_is_dropped(void)
 {
     enrolledClient();
     TEST_ASSERT_EQUAL_MESSAGE(2, stopStreamWithAPendingSample(0x6700, nullptr), "control: the sample and STOPPED");
-    TEST_ASSERT_EQUAL_MESSAGE(1, stopStreamWithAPendingSample(0x6701, configRestartsDuringTheFirstSend),
-                              "only the frame queued before the unseen link event");
+    TEST_ASSERT_EQUAL_MESSAGE(0, stopStreamWithAPendingSample(0x6701, configRestartsDuringTheFirstSend),
+                              "nothing from the old link reaches the restarted one");
     runModule();
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "the restart then ends the session");
     expectNoKynoFrame("nothing follows on the new link");
@@ -1009,16 +1035,32 @@ void test_stock_ble_client_never_receives_a_port300_frame(void)
     ble = new TestPhone(true);
 }
 
-// Known limitation (see the header): close() does not flush the shared phone queue, so an answer the KynoPlan client
-// did not read before it went away reaches the next client. Pinned so a fix (or a regression into more) is noticed.
-void test_unread_answer_outlives_a_close_known_limitation(void)
+// SPEC 3.4 Routing (closes review DEF-103): the BLE PhoneAPI's close() flushes the side queue, so an answer the
+// KynoPlan client did not read before it went away reaches no other client. The other BLE instance is already in
+// STATE_SEND_PACKETS before the close, so nothing but the CLOSED flush (no want_config) stands between it and the frame.
+void test_unread_answer_is_flushed_at_a_close(void)
 {
+    TestPhone &other = newExtraPhone(true);
+    connectPhone(other);
     writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 31))));
     runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->sideQueueDepthForTest(), "test premise: the answer waits unread");
     disconnectPhone(*ble);
-    TestPhone &next = newExtraPhone(true);
-    connectPhone(next);
-    TEST_ASSERT_EQUAL_MESSAGE(1, kynoFrames.size(), "the unread Capabilities reach the next client");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->sideQueueDepthForTest());
+    pump(other);
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "the unread Capabilities reach no other client");
+}
+
+// SPEC 3.4 / 3.10: a want_config restart flushes the side queue too; the restarted client never reads what the
+// session before the restart left unread.
+void test_unread_answer_is_flushed_at_a_config_restart(void)
+{
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 32))));
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->sideQueueDepthForTest(), "test premise: the answer waits unread");
+    connectPhone(*ble);
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->sideQueueDepthForTest());
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "nothing from before the restart");
 }
 
 /// Start a 1 Hz stream on a live session; returns its stream_id.
@@ -1064,12 +1106,10 @@ void test_backpressure_with_mesh_packets_in_the_phone_queue(void)
     TEST_ASSERT_EQUAL_UINT32(2, next.dropped_total);
 }
 
-// SPEC 9.6: StopStream hands a pending sample off whatever the queue holds - but MeshService::sendToPhone() drops a
-// port-300 packet into an exactly full queue without telling anyone. The module sees the full queue first (linkUp() is
-// false), so nothing is sealed or sent: every mesh packet arrives, in order, no d2c counter is spent (the client's next
-// frame is counter + 1), and the sample that could not go out is counted, so the frozen STOPPED status a retry returns
-// has last_seq 1 with dropped_total 1 - the seq gap and dropped_total agree.
-void test_full_phone_queue_is_never_displaced_and_the_lost_sample_is_counted(void)
+// SPEC 9.6 / 3.4: StopStream hands a pending sample off whatever the queues hold. The frames go to the side queue, so
+// an exactly full toPhoneQueue neither refuses them nor loses a mesh packet: every mesh packet is read first, in
+// order, then the sample and STOPPED, on consecutive d2c counters.
+void test_full_phone_queue_neither_blocks_nor_loses_the_hand_off(void)
 {
     enrolledClient();
     startStream();
@@ -1080,18 +1120,236 @@ void test_full_phone_queue_is_never_displaced_and_the_lost_sample_is_counted(voi
     TEST_ASSERT_TRUE(kpModule->engineForTest().stream().hasPending());
     client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
     TEST_ASSERT_FALSE(kpModule->engineForTest().wantsReceiverAwake());
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->sideQueueDepthForTest());
+    readPorts.clear();
     pump(*ble);
     TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS, meshFrames.size());
     for (size_t i = 0; i < meshFrames.size(); i++)
         TEST_ASSERT_EQUAL_HEX32_MESSAGE(0x6200 + i, meshFrames[i].id, "a full queue keeps every mesh packet");
-    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "neither the hand-off nor the status fitted");
-
-    // The client's retry: the frozen status, on the very next d2c counter (open() checks counter + 1).
-    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, st.which_body);
+    TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS + 2, readPorts.size());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(300, readPorts[PHONE_QUEUE_SLOTS], "port 300 only after the mesh traffic");
+    TEST_ASSERT_EQUAL(2, kynoFrames.size());
+    const Sample s = expectSample(client->open(kynoFrames[0]));
+    TEST_ASSERT_EQUAL_UINT32(1, s.seq);
+    const SecureMessage st = client->open(kynoFrames[1]);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
-    TEST_ASSERT_EQUAL_UINT32(1, st.body.stream_status.last_seq);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, st.body.stream_status.dropped_total, "the sample that did not fit is counted");
+    TEST_ASSERT_EQUAL_UINT32(0, st.body.stream_status.dropped_total);
+}
+
+// SPEC 9.6 with the side queue full (three unread responses): sendFrame() refuses (false) and queues nothing, a sample
+// is not handed off but stays pending (dropped_total unchanged), and once the client read the three it follows.
+void test_side_queue_full_refuses_the_frame_and_the_sample_stays_pending(void)
+{
+    enrolledClient();
+    startStream();
+    for (size_t i = 0; i < PHONE_SIDE_QUEUE_SLOTS; i++)
+        client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag));
+    TEST_ASSERT_EQUAL_UINT32(PHONE_SIDE_QUEUE_SLOTS, kpModule->sideQueueDepthForTest());
+    const uint8_t probe[8] = {};
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->transportForTest().sendFrame(probe, sizeof(probe)), "full: refused");
+    TEST_ASSERT_EQUAL_UINT32(PHONE_SIDE_QUEUE_SLOTS, kpModule->sideQueueDepthForTest());
+    TEST_ASSERT_TRUE_MESSAGE(pipelineService->isToPhoneQueueEmpty(), "never spilled into toPhoneQueue");
+    feedEpoch();
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().stream().hasPending(), "the sample stays pending");
+
+    pump(*ble);
+    TEST_ASSERT_EQUAL(PHONE_SIDE_QUEUE_SLOTS, kynoFrames.size());
+    while (!kynoFrames.empty()) {
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, client->open(kynoFrames.front()).which_body);
+        kynoFrames.pop_front();
+    }
+    runModule();
+    const Sample s = expectSample(client->open(deviceRecv()));
+    TEST_ASSERT_EQUAL_UINT32(1, s.seq);
+    TEST_ASSERT_EQUAL_UINT32(0, s.dropped_total);
+}
+
+// SPEC 9.6: queueEmpty() covers the side queue. An unread port-300 response with toPhoneQueue empty holds the next
+// sample back just as a mesh packet does; once it is read, the sample follows.
+void test_unread_response_in_the_side_queue_holds_the_sample_back(void)
+{
+    enrolledClient();
+    startStream();
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag));
+    TEST_ASSERT_TRUE_MESSAGE(pipelineService->isToPhoneQueueEmpty(), "test premise: no mesh traffic");
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->sideQueueDepthForTest());
+    feedEpoch();
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().stream().hasPending(), "the sample waits for the side queue");
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->sideQueueDepthForTest());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, client->open(deviceRecv()).which_body);
+    expectNoKynoFrame("no sample while the response was unread");
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(1, expectSample(client->open(deviceRecv())).seq);
+}
+
+// SPEC 3.4 Routing (TR-2), two PhoneAPI instances in STATE_SEND_PACKETS, BLE and USB serial: the DeviceChallenge,
+// the session's responses and the samples reach the BLE instance only, never the serial one (pumped first each time),
+// and never pass through the shared toPhoneQueue.
+void test_port300_reaches_only_the_ble_instance(void)
+{
+    TestPhone &serial = newExtraPhone(false);
+    connectPhone(serial);
+    size_t bleReads = 0;
+    auto serialFirst = [&]() {
+        TEST_ASSERT_TRUE_MESSAGE(pipelineService->isToPhoneQueueEmpty(), "port 300 never in toPhoneQueue");
+        TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(0, kpModule->sideQueueDepthForTest(), "it waits in the side queue");
+        pump(serial);
+        TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "the serial instance never receives port 300");
+        bleReads++;
+        return deviceRecv();
+    };
+    client.reset(new KpClient(deviceSend, serialFirst));
+    EnrollmentSlot slot = {};
+    memcpy(slot.clientPublicKey, client->key.pub, 65);
+    memcpy(slot.keyId, client->key.keyId, 8);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(slot, false));
+    client->connect(kpModule->storeForTest().identityPublic()); // DeviceChallenge, SessionEstablished
+    startStream();
+    for (int i = 0; i < 2; i++) {
+        feedEpoch();
+        runModule();
+        TEST_ASSERT_EQUAL_UINT32(i + 1, expectSample(client->open(serialFirst())).seq);
+    }
+    TEST_ASSERT_EQUAL_MESSAGE(5, bleReads, "challenge, established, STARTING, two samples");
+    pump(serial);
+    TEST_ASSERT_EQUAL(0, kynoFrames.size());
+}
+
+// SPEC 3.4 / 9.6: the BLE PhoneAPI pulls the side queue only once toPhoneQueue is empty, so mesh traffic queued
+// before a port-300 response is read before it.
+void test_mesh_traffic_is_read_before_port300(void)
+{
+    for (PacketId id = 0x6800; id < 0x6802; id++)
+        pipelineService->sendToPhone(meshPacketForPhone(id));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 33))));
+    runModule();
+    pump(*ble);
+    TEST_ASSERT_EQUAL(3, readPorts.size());
+    TEST_ASSERT_EQUAL_UINT32(meshtastic_PortNum_TEXT_MESSAGE_APP, readPorts[0]);
+    TEST_ASSERT_EQUAL_UINT32(meshtastic_PortNum_TEXT_MESSAGE_APP, readPorts[1]);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(300, readPorts[2], "port 300 after the mesh traffic");
+}
+
+class FromNumWatch : public Observer<uint32_t>
+{
+  public:
+    int notified = 0;
+    int onNotify(uint32_t) override
+    {
+        notified++;
+        return 0;
+    }
+};
+
+// A queued port-300 frame bumps fromNum, so MeshService::loop() notifies the BLE client to read FromRadio (on the X1
+// the FROMNUM characteristic); without it a phone that does not poll never reads the response.
+void test_a_queued_frame_notifies_the_ble_client(void)
+{
+    FromNumWatch watch;
+    watch.observe(&pipelineService->fromNumChanged);
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 34))));
+    pipelineService->loop(); // whatever the ingress itself announced (the request's QueueStatus)
+    watch.notified = 0;
+    pipelineService->loop();
+    TEST_ASSERT_EQUAL_MESSAGE(0, watch.notified, "test premise: nothing pending before the answer");
+    runModule();
+    pipelineService->loop();
+    TEST_ASSERT_EQUAL_MESSAGE(1, watch.notified, "the answer moved fromNum");
+    TEST_ASSERT_EQUAL(1, kpModule->sideQueueDepthForTest());
+}
+
+static void expectPhysicalDrops(uint32_t n, const char *why)
+{
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(n, KynoPlanGnssModule::physicalDropsForTest_, why);
+}
+
+/// Two Capabilities answers waiting unread in the side queue.
+static void twoUnreadAnswers()
+{
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 35))));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 36))));
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->sideQueueDepthForTest());
+}
+
+// Plan 1.2 item 11 (REL-7: SessionEnded / CANCELLED reach the phone before the drop): requestDrop() drops the link only
+// once the side queue has drained, here well inside the grace (the clock does not move). From the request on the link
+// is logically gone: a frame the engine sends is refused, a client frame is dropped at ingress.
+void test_drop_waits_for_the_side_queue_to_drain(void)
+{
+    twoUnreadAnswers();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "two frames still unread");
+    TEST_ASSERT_TRUE(kpModule->dropPendingForTest());
+
+    const uint8_t probe[8] = {};
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->transportForTest().sendFrame(probe, sizeof(probe)), "discarded in the grace");
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 37))));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->mailboxDepthForTest(), "ingress dropped in the grace");
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->sideQueueDepthForTest());
+
+    pump(*ble);
+    TEST_ASSERT_EQUAL_MESSAGE(2, kynoFrames.size(), "both queued answers drained, nothing after the request");
+    TEST_ASSERT_EQUAL_UINT32(35, decode(kynoFrames[0]).request_id);
+    TEST_ASSERT_EQUAL_UINT32(36, decode(kynoFrames[1]).request_id);
+    expectPhysicalDrops(0, "the drop runs on the main loop");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->dueInForTest() <= 0, "the last pull woke the module");
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(1, "drained: dropped without waiting for the grace");
+    TEST_ASSERT_FALSE(kpModule->dropPendingForTest());
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(1, "once");
+}
+
+// Plan 1.2 item 11: a client that never reads does not keep the link: the drop happens DROP_GRACE_MS after the
+// request (not at 999 ms), with the frame still unread.
+void test_drop_after_the_grace_when_the_side_queue_does_not_drain(void)
+{
+    twoUnreadAnswers();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    Time::advanceTestMillis(KynoPlanGnssModule::DROP_GRACE_MS - 1);
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "999 ms: still in the grace");
+    Time::advanceTestMillis(1);
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(1, "1000 ms: the grace is over");
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->sideQueueDepthForTest());
+}
+
+// An empty side queue: the drop happens at the next runOnce(). A second request on the same link adds nothing.
+void test_drop_with_nothing_queued_is_immediate_and_once(void)
+{
+    kpModule->linkControl().requestDrop();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(1, "nothing to drain");
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(1, "the link is already gone");
+}
+
+// A new physical connection during the grace: the link the drop was for is gone, so the new one is not dropped, and
+// it is live again (the CONNECTED flush also took the old link's unread frames).
+void test_new_connection_in_the_grace_cancels_the_drop(void)
+{
+    twoUnreadAnswers();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    physicalConnect();
+    connectPhone(*ble);
+    kpModule->runOnceForTest();
+    Time::advanceTestMillis(KynoPlanGnssModule::DROP_GRACE_MS);
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "the new link is not dropped");
+    TEST_ASSERT_FALSE(kpModule->linkDroppedForTest());
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "the old link's answers were flushed");
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag,
+                             client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 38)).which_body);
 }
 
 // The BLE link is the BLE PhoneAPI's own: a USB serial client (CLI, web client) completing its config moves
@@ -1626,93 +1884,32 @@ void test_cross_task_wake_during_run_is_never_lost(void)
     TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::AFTER_RECHECK, bleConfigRestarts), "link event after the last look");
 }
 
-static void meshPacketTakesTheLastSlot()
+// Pinned bound (plan 1.2 item 10, side queue depth 3 < mailbox 4): requests the main loop answers faster than the
+// client reads fill the side queue and no further; a response that does not fit is not sent (the client's request
+// times out and it retries, SPEC 3.7) and never displaces a queued one. Four pipelined GetCapabilities: the first three
+// are answered in order, the fourth is not. A sample and STOPPED left unread at a close reach no later client.
+void test_pipelined_requests_beyond_the_side_queue_are_not_answered(void)
 {
-    pipelineService->sendToPhone(meshPacketForPhone(0x64FF));
-}
-
-// Review DEF-104 (TEST-103): StopStream hands the pending sample off whatever the queue holds; linkUp() sees one free
-// slot, then another task's producer takes it before the enqueue. trySendToPhone() reports the frame unsent (released,
-// nothing displaced), so the sample is counted as dropped and the frozen STOPPED status agrees with the seq gap; every
-// mesh packet arrives in order. Before the fix sendToPhone() dropped it silently while sendFrame() returned true: the
-// sample was lost uncounted.
-void test_queue_filled_after_link_check_reports_the_frame_unsent(void)
-{
-    enrolledClient();
-    startStream();
-    for (PacketId id = 0x6400; id < 0x6400 + PHONE_QUEUE_SLOTS - 1; id++)
-        pipelineService->sendToPhone(meshPacketForPhone(id));
-    feedEpoch();
+    for (uint32_t rid = 81; rid < 81 + INGRESS_MAILBOX_SLOTS; rid++)
+        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, rid))));
     runModule();
-    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().stream().hasPending(), "test premise: held back by the queue");
-    KynoPlanGnssModule::beforeEnqueueForTest_ = meshPacketTakesTheLastSlot;
-    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
-    KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
+    TEST_ASSERT_EQUAL_UINT32(PHONE_SIDE_QUEUE_SLOTS, kpModule->sideQueueDepthForTest());
     pump(*ble);
-    TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS, meshFrames.size());
-    for (size_t i = 0; i + 1 < meshFrames.size(); i++)
-        TEST_ASSERT_EQUAL_HEX32(0x6400 + i, meshFrames[i].id);
-    TEST_ASSERT_EQUAL_HEX32(0x64FF, meshFrames.back().id);
-    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "neither the sample nor the status was queued");
+    TEST_ASSERT_EQUAL(PHONE_SIDE_QUEUE_SLOTS, kynoFrames.size());
+    for (size_t i = 0; i < kynoFrames.size(); i++)
+        TEST_ASSERT_EQUAL_UINT32(81 + i, decode(kynoFrames[i]).request_id);
+    kynoFrames.clear();
 
-    client->lastCounter++; // the sample was sealed under the next counter before its enqueue failed (8.2: gaps allowed)
-    const SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
-    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
-    TEST_ASSERT_EQUAL_UINT32(1, st.body.stream_status.last_seq);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, st.body.stream_status.dropped_total, "the unqueued sample is counted");
-}
-
-// MeshService::trySendToPhone() itself: into a full queue it returns false (the packet is released) and leaves every
-// queued packet in place, unlike sendToPhone(), which displaces the oldest for text; with room it queues and returns
-// true.
-void test_try_send_to_phone_never_displaces(void)
-{
-    for (PacketId id = 0x6500; id < 0x6500 + PHONE_QUEUE_SLOTS; id++)
-        pipelineService->sendToPhone(meshPacketForPhone(id));
-    TEST_ASSERT_FALSE(pipelineService->trySendToPhone(meshPacketForPhone(0x65FF)));
-    pump(*ble);
-    TEST_ASSERT_EQUAL(PHONE_QUEUE_SLOTS, meshFrames.size());
-    for (size_t i = 0; i < meshFrames.size(); i++)
-        TEST_ASSERT_EQUAL_HEX32(0x6500 + i, meshFrames[i].id);
-    TEST_ASSERT_TRUE(pipelineService->trySendToPhone(meshPacketForPhone(0x6600)));
-    pump(*ble);
-    TEST_ASSERT_EQUAL_HEX32(0x6600, meshFrames.back().id);
-}
-
-// Review DEF-103, pinned bound (the contract's "at most one queued encrypted frame" does not hold; see the contract
-// note): a close does not flush the shared phone queue, so whatever the client left unread reaches the next client. A
-// StopStream right after a handed-off sample leaves two encrypted frames; pipelined pre-session requests fill the queue
-// up to its capacity and no further (linkUp() refuses a frame that does not fit), so the bound is the phone queue's
-// capacity; after the close nothing more is queued.
-void test_unread_frames_at_a_close_are_bounded_by_the_phone_queue(void)
-{
     enrolledClient();
     startStream();
     feedEpoch();
     runModule(); // the sample is queued, unread
     client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->sideQueueDepthForTest());
     disconnectPhone(*ble);
     TestPhone &next = newExtraPhone(true);
     connectPhone(next);
-    TEST_ASSERT_EQUAL_MESSAGE(2, kynoFrames.size(), "the sample and STOPPED reach the next client");
-    for (const Bytes &f : kynoFrames)
-        TEST_ASSERT_EQUAL_UINT32(SECURE_FRAME_BYTES, f.size());
-    kynoFrames.clear();
-    deleteExtraPhone();
-
-    connectPhone(*ble);
-    uint32_t rid = 80;
-    for (int batch = 0; batch < 3; batch++) { // 12 requests, 4 at a time (the mailbox)
-        for (size_t i = 0; i < INGRESS_MAILBOX_SLOTS; i++)
-            writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, ++rid))));
-        runModule();
-    }
-    disconnectPhone(*ble);
-    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, ++rid))));
-    runModule();
-    TestPhone &third = newExtraPhone(true);
-    connectPhone(third);
-    TEST_ASSERT_EQUAL_MESSAGE(PHONE_QUEUE_SLOTS, kynoFrames.size(), "bounded by the phone queue's capacity");
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), "nothing the old client left unread");
 }
 
 // Review TEST-102: the mailbox refuses an oversized frame and a fifth frame while four wait; through the module the
@@ -1734,8 +1931,11 @@ void test_mailbox_full_and_oversize(void)
     for (uint32_t i = 0; i <= INGRESS_MAILBOX_SLOTS; i++)
         writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 90 + i))));
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->fullDropsForTest());
-    runModule();
-    pump(*ble);
+    for (size_t i = 0; i < INGRESS_MAILBOX_SLOTS; i++) { // the client reads between runs (the side queue holds 3)
+        kpModule->runOnceForTest();
+        pump(*ble);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
     TEST_ASSERT_EQUAL(INGRESS_MAILBOX_SLOTS, kynoFrames.size());
     for (size_t i = 0; i < kynoFrames.size(); i++)
         TEST_ASSERT_EQUAL_UINT32(90 + i, decode(kynoFrames[i]).request_id);
@@ -1830,9 +2030,19 @@ void setup()
     RUN_TEST(test_poll_never_fires_a_deadline_past_a_queued_frame);
     RUN_TEST(test_send_after_an_unseen_config_restart_is_dropped);
     RUN_TEST(test_stock_ble_client_never_receives_a_port300_frame);
-    RUN_TEST(test_unread_answer_outlives_a_close_known_limitation);
+    RUN_TEST(test_unread_answer_is_flushed_at_a_close);
+    RUN_TEST(test_unread_answer_is_flushed_at_a_config_restart);
     RUN_TEST(test_backpressure_with_mesh_packets_in_the_phone_queue);
-    RUN_TEST(test_full_phone_queue_is_never_displaced_and_the_lost_sample_is_counted);
+    RUN_TEST(test_full_phone_queue_neither_blocks_nor_loses_the_hand_off);
+    RUN_TEST(test_side_queue_full_refuses_the_frame_and_the_sample_stays_pending);
+    RUN_TEST(test_unread_response_in_the_side_queue_holds_the_sample_back);
+    RUN_TEST(test_port300_reaches_only_the_ble_instance);
+    RUN_TEST(test_mesh_traffic_is_read_before_port300);
+    RUN_TEST(test_a_queued_frame_notifies_the_ble_client);
+    RUN_TEST(test_drop_waits_for_the_side_queue_to_drain);
+    RUN_TEST(test_drop_after_the_grace_when_the_side_queue_does_not_drain);
+    RUN_TEST(test_drop_with_nothing_queued_is_immediate_and_once);
+    RUN_TEST(test_new_connection_in_the_grace_cancels_the_drop);
     RUN_TEST(test_serial_client_config_does_not_stop_the_ble_stream);
     RUN_TEST(test_factory_reset_reaches_the_module_store);
     RUN_TEST(test_mesh_side_effects_identical_with_and_without_a_stream);
@@ -1846,9 +2056,7 @@ void setup()
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);
     RUN_TEST(test_cross_task_wake_during_run_is_never_lost);
-    RUN_TEST(test_queue_filled_after_link_check_reports_the_frame_unsent);
-    RUN_TEST(test_try_send_to_phone_never_displaces);
-    RUN_TEST(test_unread_frames_at_a_close_are_bounded_by_the_phone_queue);
+    RUN_TEST(test_pipelined_requests_beyond_the_side_queue_are_not_answered);
     RUN_TEST(test_mailbox_full_and_oversize);
     RUN_TEST(test_setup_registers_one_healthy_module);
 #endif

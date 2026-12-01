@@ -14,6 +14,9 @@
 #if !MESHTASTIC_EXCLUDE_GPS
 #include "gps/GPS.h"
 #endif
+#ifdef ARCH_NRF52
+#include <bluefruit.h>
+#endif
 
 // Only NRF52Bluetooth.cpp reports CONNECTED, which keys the per-connection Hello throttles (SPEC 7.4): another BLE
 // stack would keep them until the next config restart. Native builds have no BLE stack (the suites inject the events).
@@ -26,6 +29,8 @@ KynoPlanGnssModule *KynoPlanGnssModule::instance = nullptr;
 #if defined(PIO_UNIT_TESTING)
 void (*KynoPlanGnssModule::runPointForTest_)(RunPoint point) = nullptr;
 void (*KynoPlanGnssModule::beforeEnqueueForTest_)() = nullptr;
+uint32_t KynoPlanGnssModule::physicalDropsForTest_ = 0;
+void (*KynoPlanGnssModule::physicalDropForTest_)() = nullptr;
 #endif
 
 namespace
@@ -70,7 +75,7 @@ bool linkMarkersInstalled()
 
 KynoPlanGnssModule::KynoPlanGnssModule(kynoplan::EnrollmentStorage &storage)
     : SinglePortModule("KynoPlanGnss", (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM), concurrency::OSThread("KynoPlanGnss"),
-      store(storage), adapters(*this), engine(store, adapters, adapters, adapters, adapters, adapters)
+      store(storage), adapters(*this), linkAdapter(*this), engine(store, adapters, adapters, adapters, adapters, adapters)
 {
     engine.setLinkDrop(&adapters);
 }
@@ -78,6 +83,7 @@ KynoPlanGnssModule::KynoPlanGnssModule(kynoplan::EnrollmentStorage &storage)
 KynoPlanGnssModule::~KynoPlanGnssModule()
 {
     if (instance == this) {
+        kynoplanGnssSetPhonePullTap(nullptr);
         kynoplanGnssSetClientFrameTap(nullptr);
         kynoplanGnssSetLinkTap(nullptr);
         kynoplanGnssSetButtonTap(nullptr);
@@ -109,6 +115,7 @@ bool KynoPlanGnssModule::start()
     kynoplanGnssSetButtonTap(tapButton);
     kynoplanGnssSetLinkTap(tapLink);
     kynoplanGnssSetClientFrameTap(tapClientFrame);
+    kynoplanGnssSetPhonePullTap(tapPhonePull);
     LOG_INFO("KynoPlan GNSS module started, availability %d", (int)engine.availability());
     return healthy;
 }
@@ -125,8 +132,8 @@ ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
 void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 {
     const uint32_t link = linkGen.load(); // link before bleUp and conn: see onBleLinkEvent()
-    if (!bleUp.load()) {
-        linkDownDrops++; // no want_config since the close: nothing could reach the client, so nothing may change
+    if (!bleUp.load() || linkDropped.load()) {
+        linkDownDrops++; // no want_config since the close, or a drop requested: nothing may change
         return;
     }
     const uint32_t conn = connGen.load();
@@ -145,11 +152,16 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev)
 {
     // bleUp and conn before link, so a reader that sees the new link generation also sees both
     bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
-    if (ev == KynoplanBleLinkEvent::CONNECTED)
+    if (ev == KynoplanBleLinkEvent::CONNECTED) {
         connGen++;
+        linkDropped = false; // a new physical link; a drop still pending for the old one is cancelled in serviceDrop()
+    }
     if (ev == KynoplanBleLinkEvent::CONFIG_START)
         configGen++;
     linkGen++;
+    // Every link event ends the session: what it left unread never reaches the restarted or next client (SPEC 3.4).
+    // After linkGen, so a push for the old generation either landed before this flush or is refused.
+    sideQueue.flush();
     wake();
 }
 
@@ -226,7 +238,10 @@ int32_t KynoPlanGnssModule::runOnce()
     const uint32_t now = adapters.nowMs();
     uint32_t oldestMs = 0;
     const bool queued = mailbox.oldestIngressMs(oldestMs);
-    const uint32_t next = engine.poll(now, queued, oldestMs);
+    uint32_t next = engine.poll(now, queued, oldestMs);
+    const uint32_t dropDue = serviceDrop(now);
+    if (dropDue < next)
+        next = dropDue;
     syncAwake();
     logDrops();
     logStacks();
@@ -244,6 +259,65 @@ int32_t KynoPlanGnssModule::runOnce()
         runPointForTest_(RunPoint::AFTER_RECHECK);
 #endif
     return RUN_SAME;
+}
+
+// The drop waits for the side queue to drain (the phone reads SessionEnded / CANCELLED) or for the grace to end,
+// whichever is first. A new connection since the request means the targeted link is gone: nothing to drop.
+uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
+{
+    if (!dropPending.load())
+        return UINT32_MAX;
+    if (connGen.load() != dropConnGen) {
+        dropPending = false;
+        return UINT32_MAX;
+    }
+    if (!sideQueue.empty() && !Throttle::deadlinePassedAt(nowMs, dropDeadlineMs))
+        return dropDeadlineMs - nowMs; // takeForPhone() wakes the module when it takes the last frame
+    dropPending = false;
+    dropBleLink();
+    return UINT32_MAX;
+}
+
+// Main loop. The X1 accepts one link (SPEC 3.4): every connected handle is that link. Non-blocking; onDisconnect then
+// reports CLOSED through the PhoneAPI as for any disconnect.
+void KynoPlanGnssModule::dropBleLink()
+{
+#if defined(PIO_UNIT_TESTING)
+    physicalDropsForTest_++;
+    if (physicalDropForTest_)
+        physicalDropForTest_();
+#endif
+#ifdef ARCH_NRF52
+    uint16_t handles[BLE_MAX_CONNECTION];
+    const uint8_t n = Bluefruit.getConnectedHandles(handles, BLE_MAX_CONNECTION);
+    for (uint8_t i = 0; i < n; i++)
+        Bluefruit.disconnect(handles[i]);
+#endif
+}
+
+meshtastic_MeshPacket *KynoPlanGnssModule::takeForPhone()
+{
+    if (sideQueue.empty())
+        return nullptr;
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    if (!p)
+        return nullptr; // the frame stays queued; the next available() asks again
+    size_t len = 0, remaining = 0;
+    uint32_t id = 0;
+    if (!sideQueue.pop(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), len, id, remaining)) {
+        packetPool.release(p); // a link event flushed it meanwhile
+        return nullptr;
+    }
+    // The shape the phone has always received: from and to this node, decoded, hop limit 0, a fresh id
+    p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p->from = p->to = nodeDB ? nodeDB->getNodeNum() : 0;
+    p->hop_limit = 0;
+    p->id = id;
+    p->decoded.portnum = (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM;
+    p->decoded.payload.size = len;
+    if (remaining == 0 && dropPending.load())
+        wake(); // drained: the drop need not wait for the grace
+    return p;
 }
 
 // One line per change of the handshake, session and stream state; never keys or coordinates.
@@ -354,6 +428,12 @@ void KynoPlanGnssModule::tapClientFrame(const uint8_t *data, size_t len)
         m->onClientFrame(data, len);
 }
 
+meshtastic_MeshPacket *KynoPlanGnssModule::tapPhonePull()
+{
+    KynoPlanGnssModule *m = instance;
+    return m ? m->takeForPhone() : nullptr;
+}
+
 uint32_t KynoPlanGnssModule::Adapters::nowMs()
 {
     return Time::getMillis();
@@ -384,37 +464,36 @@ bool KynoPlanGnssModule::Adapters::ephemeralKeyPair(uint8_t priv[32], uint8_t pu
     return kynoplan::crypto::p256GenerateKeyPair(priv, pub);
 }
 
-// BLE link up, no link event the engine has not seen (SPEC 3.10, 5), and phone queue room, so nothing is sealed for a
-// frame that cannot be queued. Down: nothing sealed, a pending sample stays (counted as dropped at StopStream).
+// BLE link up and not dropped, no link event the engine has not seen (SPEC 3.10, 5), and side-queue room, so nothing
+// is sealed for a frame that cannot be queued. Down: nothing sealed, a pending sample stays (counted at StopStream).
 bool KynoPlanGnssModule::Adapters::linkUp()
 {
-    return service && module.bleUp.load() && module.linkGen.load() == module.processedLinkGen && service->hasToPhoneQueueSpace();
+    return service && module.bleUp.load() && !module.linkDropped.load() && module.linkGen.load() == module.processedLinkGen &&
+           module.sideQueue.hasSpace();
 }
 
+// SPEC 9.6: a sample waits while anything for the phone is unread, mesh traffic or an earlier port-300 frame.
 bool KynoPlanGnssModule::Adapters::queueEmpty()
 {
-    return service && service->isToPhoneQueueEmpty();
+    return service && service->isToPhoneQueueEmpty() && module.sideQueue.empty();
 }
 
-// Phone only: never sendToMesh() or Router::send() (SPEC 3.4, 11). True only if the frame is really queued: no link, a
-// full phone queue (also one another task filled after linkUp()) or no packet available is false (fails closed).
+// The BLE link only: the side queue the BLE PhoneAPI pulls, never toPhoneQueue, sendToMesh() or Router::send() (SPEC
+// 3.4, 11). True only if the frame is queued: no link, a drop requested, a full side queue or a link event since the
+// engine's last look is false (fails closed; the sample stays pending).
 bool KynoPlanGnssModule::Adapters::sendFrame(const uint8_t *frame, size_t len)
 {
-    if (len > kynoplan::MAX_FRAME_BYTES || !linkUp() || !router || !nodeDB)
+    if (len > kynoplan::MAX_FRAME_BYTES || !linkUp())
         return false;
-    meshtastic_MeshPacket *p = router->allocForSending();
-    if (!p)
-        return false;
-    p->from = p->to = nodeDB->getNodeNum();
-    p->hop_limit = 0;
-    p->decoded.portnum = (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM;
-    p->decoded.payload.size = len;
-    memcpy(p->decoded.payload.bytes, frame, len);
+    const uint32_t id = generatePacketId(); // main loop, as allocForSending() drew it
 #if defined(PIO_UNIT_TESTING)
     if (beforeEnqueueForTest_)
-        beforeEnqueueForTest_(); // another task's producer taking the last slot after linkUp()
+        beforeEnqueueForTest_(); // another task's link event after linkUp()
 #endif
-    return service->trySendToPhone(p);
+    if (!module.sideQueue.push(frame, len, id, module.processedLinkGen, module.linkGen))
+        return false;
+    service->nudgeFromNum(); // the BLE client is notified (fromNum) and reads FromRadio
+    return true;
 }
 
 uint32_t KynoPlanGnssModule::Adapters::nodeNum()
@@ -473,6 +552,32 @@ void KynoPlanGnssModule::Adapters::haptic(kynoplan::HapticCue cue)
 #else
     (void)cue;
 #endif
+}
+
+// Peer identity (getPeerAddr + IRK resolution, bond_load_keys at the HOLD) is stage S6b: until then every peer is
+// unresolved, so the released-peer refusal is best effort only.
+bool KynoPlanGnssModule::LinkAdapter::peerIdentityAtConnect(const kynoplan::PeerIdentity *, kynoplan::PeerIdentity &out)
+{
+    out = kynoplan::PeerIdentity();
+    return false;
+}
+
+bool KynoPlanGnssModule::LinkAdapter::bondedIdentityNow(kynoplan::PeerIdentity &out)
+{
+    out = kynoplan::PeerIdentity();
+    return false;
+}
+
+// Drain-then-drop, main loop. The link is logically gone at once: nothing more is sealed or queued, ingress frames are
+// dropped; what is already in the side queue still drains, and runOnce() drops the link once it has or after the grace.
+void KynoPlanGnssModule::LinkAdapter::requestDrop()
+{
+    if (module.linkDropped.exchange(true))
+        return; // one drop per link
+    module.dropConnGen = module.connGen.load();
+    module.dropDeadlineMs = module.adapters.nowMs() + DROP_GRACE_MS;
+    module.dropPending = true;
+    module.wake();
 }
 
 #endif // KYNOPLAN_GNSS_STREAM

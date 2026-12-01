@@ -608,20 +608,6 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
     fromNum++;
 }
 
-#if defined(KYNOPLAN_GNSS_STREAM)
-bool MeshService::trySendToPhone(meshtastic_MeshPacket *p)
-{
-    // The enqueue's own result, not an earlier numFree() look another producer may have overtaken. Port 300 is opaque
-    // here, so sendToPhone()'s decode, user-id and payload checks have nothing to do.
-    if (!toPhoneQueue.enqueue(p, 0)) {
-        releaseToPool(p);
-        return false;
-    }
-    fromNum++;
-    return true;
-}
-#endif
-
 void MeshService::sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage *m)
 {
     LOG_DEBUG("Send mqtt msg on topic '%s' to proxy client", m->topic);

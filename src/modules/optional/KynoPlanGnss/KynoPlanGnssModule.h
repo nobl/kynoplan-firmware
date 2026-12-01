@@ -6,7 +6,9 @@
 #include "Gesture.h"
 #include "IngressMailbox.h"
 #include "KynoPlanGnssHooks.h"
+#include "LinkControl.h"
 #include "NmeaEpochAssembler.h"
+#include "PhoneSideQueue.h"
 #include "Platform.h"
 #include "ProtocolEngine.h"
 #include "concurrency/OSThread.h"
@@ -20,10 +22,14 @@
 #endif
 
 // Device glue for ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): the BLE task only copies port-300 frames into the
-// mailbox; runOnce() and the GPS and button hooks (main loop) do the rest. Responses go to the phone only.
+// mailbox; runOnce() and the GPS and button hooks (main loop) do the rest. Responses go to the BLE PhoneAPI only,
+// through the side queue it pulls after the shared toPhoneQueue.
 class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThread
 {
   public:
+    // requestDrop(): how long the side queue may drain (SessionEnded, CANCELLED) before the link is dropped anyway.
+    static constexpr uint32_t DROP_GRACE_MS = 1000;
+
     explicit KynoPlanGnssModule(kynoplan::EnrollmentStorage &storage = kynoplan::defaultEnrollmentStorage());
     ~KynoPlanGnssModule() override;
     KynoPlanGnssModule(const KynoPlanGnssModule &) = delete;
@@ -43,6 +49,10 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     void onNmeaByte(char c, uint32_t monotonicMs) { assembler.feed(c, monotonicMs); }
     void onDrainEnd(uint32_t monotonicMs);
     bool wantsReceiverAwake() const { return awake.load(); }
+    // BLE PhoneAPI::available() (BLE task): the next side-queue frame as a packetPool packet the caller owns, or nullptr.
+    meshtastic_MeshPacket *takeForPhone();
+    // The BLE link control the release rules use (drain-then-drop); peer identity is not resolved yet.
+    kynoplan::LinkControl &linkControl() { return linkAdapter; }
 
 #if defined(PIO_UNIT_TESTING)
     int32_t runOnceForTest() { return runOnce(); }
@@ -55,6 +65,13 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // Called in sendFrame() between its linkUp() check and the enqueue.
     static void (*beforeEnqueueForTest_)();
     size_t mailboxDepthForTest() { return mailbox.size(); }
+    size_t sideQueueDepthForTest() { return sideQueue.size(); }
+    kynoplan::PhoneTransport &transportForTest() { return adapters; }
+    // The physical drop requestDrop() ends in (Bluefruit.disconnect on the X1): counted here, then the hook, if set.
+    static uint32_t physicalDropsForTest_;
+    static void (*physicalDropForTest_)();
+    bool dropPendingForTest() const { return dropPending.load(); }
+    bool linkDroppedForTest() const { return linkDropped.load(); }
     uint32_t staleDropsForTest() const { return staleDrops; }
     uint32_t fullDropsForTest() const { return fullDrops.load(); }
     uint32_t linkDownDropsForTest() const { return linkDownDrops.load(); }
@@ -91,11 +108,24 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
         bool hardwareId(uint8_t out[8]) override;
         kynoplan::Availability availability() override;
         void haptic(kynoplan::HapticCue cue) override;
+        void requestDrop() override; // LinkDropHook (S4): counted only until LinkControl is wired (S5b)
+        KynoPlanGnssModule &module;
+    };
+
+    // The BLE LinkControl (drain-then-drop); separate from Adapters so the engine's LinkDropHook stays S4's until S5b.
+    struct LinkAdapter : kynoplan::LinkControl {
+        explicit LinkAdapter(KynoPlanGnssModule &m) : module(m) {}
+        bool peerIdentityAtConnect(const kynoplan::PeerIdentity *released, kynoplan::PeerIdentity &out) override;
+        bool bondedIdentityNow(kynoplan::PeerIdentity &out) override;
         void requestDrop() override;
         KynoPlanGnssModule &module;
     };
 
     void wake();
+    // Drain-then-drop (main loop): the physical drop once the side queue is empty or the grace is over. Returns the ms
+    // until it must be looked at again (UINT32_MAX: nothing pending).
+    uint32_t serviceDrop(uint32_t nowMs);
+    static void dropBleLink();
     void syncLink();
     void syncAwake();
     // A frame or a link event the main loop has not taken yet (a wake() from another task may have announced it).
@@ -111,12 +141,15 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     static bool tapButton(bool pressed, uint32_t nowMs);
     static void tapLink(KynoplanBleLinkEvent ev);
     static void tapClientFrame(const uint8_t *data, size_t len);
+    static meshtastic_MeshPacket *tapPhonePull();
 
     kynoplan::EnrollmentStore store;
     Adapters adapters;
+    LinkAdapter linkAdapter;
     kynoplan::ProtocolEngine engine;
     kynoplan::NmeaEpochAssembler assembler;
     kynoplan::IngressMailbox mailbox;
+    kynoplan::PhoneSideQueue sideQueue;
     kynoplan::IngressMailbox::Frame rxFrame = {}; // main-loop scratch for the frame being processed
 
     bool markersOk = false;
@@ -131,6 +164,11 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // (FromRadio flows only after one), down at its close and at a new connection.
     std::atomic<bool> bleUp{false};
     std::atomic<bool> awake{false}; // mirror of engine.wantsReceiverAwake() for the GPS thread
+    // requestDrop(): the link is logically gone from the request (nothing sent or taken in) until the next CONNECTED.
+    std::atomic<bool> linkDropped{false};
+    std::atomic<bool> dropPending{false}; // the physical drop has not happened yet (read by takeForPhone())
+    uint32_t dropDeadlineMs = 0;          // main loop: the request's instant + DROP_GRACE_MS
+    uint32_t dropConnGen = 0;             // main loop: the connection the drop is for; a newer one cancels it
     std::atomic<uint32_t> fullDrops{0};
     std::atomic<uint32_t> linkDownDrops{0};
     uint32_t staleDrops = 0;
