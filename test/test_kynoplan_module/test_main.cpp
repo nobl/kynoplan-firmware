@@ -2526,12 +2526,18 @@ void test_link_control_reads_the_peer_through_the_injected_stack(void)
 
 // ---- S7 integration: end to end over the real PhoneAPI pair, factory reset over BLE admin, PRIV-1 log capture
 
+/// While set, every captured log byte checks whether linkLock is held at that moment (tearDown clears it).
+static bool probeLinkLockInLog = false;
+static uint32_t logBytesUnderLinkLock = 0;
+
 /// The debug log as the console prints it, while a case captures it (tearDown stops a capture a failure left behind).
 class LogSink : public Print
 {
   public:
     size_t write(uint8_t c) override
     {
+        if (probeLinkLockInLog && kpModule && kpModule->linkLockHeldForTest())
+            logBytesUnderLinkLock++;
         text.push_back((char)c);
         return 1;
     }
@@ -2934,6 +2940,47 @@ void test_priv1_diagnostics_never_log_identifiers(void)
         expectNotInLog(log, n.first, n.second, n.first.compare(0, 2, "U ") == 0 ? 8 : 4);
 }
 
+static bool linkLockHeldInDropHook = false;
+
+// No log line while linkLock is held: with the log radio on, a log line waits for an HVC event that only the BLE
+// task handles, and the BLE task may itself be waiting for linkLock in onBleLinkEvent(), so both would hang until the
+// watchdog. Both outcomes of dropBleLink() run inside one capture: a drop cancelled because the link disconnected by
+// itself (the test_drop_skips_a_link_that_already_disconnected sequence), then a drop of a new live link. The control:
+// the drop hook, which runs under linkLock, sees the probe report it held, so the probe is not vacuous (a no-op lock
+// would fail here). Both lines are there with KYNOPLAN_GNSS_DIAG and absent without it. Kills either DIAG line of
+// dropBleLink() written inside the locked section.
+void test_drop_logs_nothing_while_link_lock_is_held(void)
+{
+    linkLockHeldInDropHook = false;
+    KynoPlanGnssModule::physicalDropForTest_ = [] { linkLockHeldInDropHook = kpModule->linkLockHeldForTest(); };
+    logBytesUnderLinkLock = 0;
+    probeLinkLockInLog = true;
+    startLogCapture();
+
+    runModule();
+    twoUnreadAnswers();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED);
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "the link is already gone");
+
+    physicalConnect();
+    connectPhone(*ble);
+    kpModule->runOnceForTest();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(1, "the new live link is dropped");
+
+    probeLinkLockInLog = false;
+    const std::string log = stopLogCapture();
+    TEST_ASSERT_TRUE_MESSAGE(linkLockHeldInDropHook, "control: the probe sees linkLock held inside the drop");
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkLockHeldForTest(), "control: linkLock is free again");
+    for (const char *line : {"KynoPlan GNSS: link drop cancelled, the link is already gone", "KynoPlan GNSS: BLE link dropped"})
+        TEST_ASSERT_TRUE_MESSAGE((log.find(line) != std::string::npos) == (KYNOPLAN_GNSS_DIAG != 0), line);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, logBytesUnderLinkLock, "log bytes written while linkLock was held");
+}
+
 /// factory_reset_device as the KynoPlan or Meshtastic app sends it: an admin packet to this node over the BLE PhoneAPI
 /// (AdminModule -> NodeDB::factoryReset(true) -> EnrollmentStore::onFactoryReset()), then the main loop runs.
 static void adminFactoryResetOverBle()
@@ -3010,6 +3057,7 @@ void test_factory_reset_over_ble_during_a_session(void)
 /// What an S7 case may leave behind after a failed assertion.
 static void s7TearDown()
 {
+    probeLinkLockInLog = false;
     stopLogCapture();
     delete adminModule;
     adminModule = nullptr;
@@ -3129,6 +3177,7 @@ void setup()
     RUN_TEST(test_other_peer_reconnect_in_the_window_is_answered);
     RUN_TEST(test_e2e_enroll_handshake_stream_release_and_handover);
     RUN_TEST(test_priv1_diagnostics_never_log_identifiers);
+    RUN_TEST(test_drop_logs_nothing_while_link_lock_is_held);
     RUN_TEST(test_factory_reset_over_ble_during_a_transaction);
     RUN_TEST(test_factory_reset_over_ble_during_a_session);
 #endif

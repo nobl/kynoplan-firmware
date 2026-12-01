@@ -454,23 +454,27 @@ uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
 // cannot slip between them; the handle is the one CONNECTED reported (no BLEConnection is read).
 void KynoPlanGnssModule::dropBleLink()
 {
-    concurrency::LockGuard g(&linkLock);
-    if (!physUp.load() || connGen.load() != droppedConnGen.load()) {
-#if KYNOPLAN_GNSS_DIAG
-        LOG_DEBUG("KynoPlan GNSS: link drop cancelled, the link is already gone");
-#endif
-        return;
-    }
-#if KYNOPLAN_GNSS_DIAG
-    LOG_DEBUG("KynoPlan GNSS: BLE link dropped");
-#endif
+    bool live;
+    {
+        concurrency::LockGuard g(&linkLock);
+        live = physUp.load() && connGen.load() == droppedConnGen.load();
+        if (live) {
 #if defined(PIO_UNIT_TESTING)
-    physicalDropsForTest_++;
-    if (physicalDropForTest_)
-        physicalDropForTest_();
+            physicalDropsForTest_++;
+            if (physicalDropForTest_)
+                physicalDropForTest_();
 #endif
 #ifdef ARCH_NRF52
-    sd_ble_gap_disconnect(liveHandle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
+            sd_ble_gap_disconnect(liveHandle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
+#endif
+        }
+    }
+#if KYNOPLAN_GNSS_DIAG
+    // After the lock: with the log radio on, a log line waits for the BLE task, which may be waiting for linkLock.
+    if (live)
+        LOG_DEBUG("KynoPlan GNSS: BLE link dropped");
+    else
+        LOG_DEBUG("KynoPlan GNSS: link drop cancelled, the link is already gone");
 #endif
 }
 

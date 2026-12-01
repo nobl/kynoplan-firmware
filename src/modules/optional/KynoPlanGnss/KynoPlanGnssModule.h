@@ -70,9 +70,17 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     size_t mailboxDepthForTest() { return mailbox.size(); }
     size_t sideQueueDepthForTest() { return sideQueue.size(); }
     kynoplan::PhoneTransport &transportForTest() { return adapters; }
-    // The physical drop requestDrop() ends in (Bluefruit.disconnect on the X1): counted here, then the hook, if set.
+    // The physical drop requestDrop() ends in (sd_ble_gap_disconnect on the X1): counted here, then the hook, if set.
     static uint32_t physicalDropsForTest_;
     static void (*physicalDropForTest_)();
+    // True while any task holds linkLock (a probe: try-lock, released at once).
+    bool linkLockHeldForTest()
+    {
+        if (!linkLock.lock(0))
+            return true;
+        linkLock.unlock();
+        return false;
+    }
     // The BLE stack linkControl() reads peer addresses and bonds from (null: none, every link unresolved).
     static kynoplan::BleBondAccess *bondAccessForTest_;
     // packetPool exhausted for the side-queue packets sendFrame() allocates.
