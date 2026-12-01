@@ -9,7 +9,10 @@
 //    resolving an RPA against every stored IRK. The results feed kynoplan::LinkPolicy as the engine does (an identity
 //    is used only when the call returns true);
 //  - kynoplan::hapticProgram / playHapticProgram (HapticProgram.cpp) and SignalPlayer's hand-off to
-//    SignalOutput::pattern() (Signals.cpp), over a fake driver that records every register call.
+//    SignalOutput::pattern() (Signals.cpp), over a fake driver that records every register call;
+//  - kynoplan::HapticSequencer (HapticProgram.cpp, stage S7): after each KynoPlan program, or at once after a stop, the
+//    DRV2605 slots are back to what ExternalNotificationModule::triggerVibraOutput() loaded, so its bare drv.go() in the
+//    nag cycle never replays a KynoPlan signal (without touching the upstream file).
 //
 // Why: the released peer MUST be refused at CONNECTED when it was bonded, and Android reconnects with a fresh RPA,
 // so the only way to recognise it is its IRK (read from the bond at the HOLD, kept in RAM, gone at the window end).
@@ -666,6 +669,74 @@ static void test_signal_player_cue_fallback_unchanged(void)
     TEST_ASSERT_TRUE(out.cues[0] == HapticCue::SHORT && out.cues[1] == HapticCue::SHORT);
 }
 
+// The DRV2605 as registers: the 8 waveform slots, and the stop() / go() calls.
+struct ChipDriver : HapticDriver {
+    uint8_t slots[HAPTIC_SLOTS] = {1, 0, 0, 0, 0, 0, 0, 0}; // Adafruit_DRV2605::init(): strong click, end
+    int stops = 0;
+    int gos = 0;
+    void stop() override { stops++; }
+    void setWaveform(uint8_t slot, uint8_t w) override
+    {
+        TEST_ASSERT_LESS_THAN_UINT8(HAPTIC_SLOTS, slot);
+        slots[slot] = w;
+    }
+    void go() override { gos++; }
+};
+
+static void assertUpstreamSlots(const ChipDriver &d, const char *what)
+{
+    const uint8_t want[HAPTIC_SLOTS] = {16, 0, 16, 0, 16, 0, 16, 0}; // ExternalNotificationModule::triggerVibraOutput()
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(want, d.slots, HAPTIC_SLOTS, what);
+}
+
+// S6b open item (b): ExternalNotificationModule shares the DRV2605 and, inside its nag cycle, calls a bare drv.go()
+// (ExternalNotificationModule.cpp runOnce and setExternalState(1, true)) that replays whatever the waveform slots hold;
+// its only slot writer is triggerVibraOutput() ({16, 0, 16, 0, 16, 0, 16, 0}). Under test: kynoplan::HapticSequencer
+// (HapticProgram.cpp), which every KynoPlan cue and pattern goes through on the X1. After each program it rewrites those
+// eight slots - without stop() or go(), so an upstream buzz is neither cut nor started - once the program's nominal
+// time plus HAPTIC_RESTORE_MARGIN_MS has passed ([s, s + T), so not one ms early, while the chip may still play), and
+// at once after a stop (factory reset). poll() reports the due time, so the module wakes for it. Kills: no restore
+// (an upstream nag would replay SUCCESS / FAILURE / TICK), a restore before the program ends (it would rewrite the
+// sequence while it plays), a restore that calls stop() or go(), a stop that leaves KynoPlan's slots loaded, a wrong
+// restore target, and a due time poll() does not report.
+static void test_haptic_sequencer_restores_the_upstream_slots(void)
+{
+    ChipDriver d;
+    HapticSequencer seq(d);
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, seq.poll(0));
+    TEST_ASSERT_EQUAL_UINT32(400, hapticProgramMs(hapticProgram(HapticPattern::SUCCESS)));
+
+    seq.play(hapticProgram(HapticPattern::SUCCESS), 1000); // 100 + 200 + 100 ms nominal: due at 1 650
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(HAPTIC_SHORT_EFFECT, d.slots[0], "SUCCESS loaded");
+    TEST_ASSERT_EQUAL_INT(1, d.gos);
+    TEST_ASSERT_EQUAL_UINT32(650, seq.poll(1000));
+    TEST_ASSERT_EQUAL_UINT32(1, seq.poll(1649));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(HAPTIC_SHORT_EFFECT, d.slots[0], "not restored while it may still play");
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, seq.poll(1650));
+    assertUpstreamSlots(d, "SUCCESS ended: the upstream slots are back");
+    TEST_ASSERT_FALSE(seq.restorePending());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, d.stops, "the restore stops nothing");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, d.gos, "the restore starts nothing");
+
+    seq.play(hapticProgram(HapticPattern::FAILURE), 5000); // 750 + 250 + 750: due at 7 000
+    TEST_ASSERT_EQUAL_UINT32(1, seq.poll(6999));
+    TEST_ASSERT_EQUAL_UINT8(HAPTIC_LONG_EFFECT, d.slots[2]);
+    seq.poll(7000);
+    assertUpstreamSlots(d, "FAILURE ended");
+
+    seq.play(hapticProgram(HapticCue::TICK), 8000); // 100 nominal: due at 8 350
+    TEST_ASSERT_EQUAL_UINT32(350, seq.poll(8000));
+    seq.poll(8350);
+    assertUpstreamSlots(d, "TICK ended");
+
+    seq.play(hapticProgram(HapticPattern::FAILURE), 9000);
+    const int stopsBefore = d.stops;
+    seq.stop();
+    TEST_ASSERT_EQUAL_INT(stopsBefore + 1, d.stops);
+    assertUpstreamSlots(d, "a stopped program leaves the upstream slots at once");
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, seq.poll(9000));
+}
+
 // The flagged half of the unflagged probe: the mangled name it checks is the real symbol.
 static void test_unflagged_probe_symbol_resolves_here(void)
 {
@@ -690,6 +761,7 @@ void setup()
     RUN_TEST(test_haptic_driver_writes_slots_and_terminator);
     RUN_TEST(test_signal_player_hands_patterns_to_the_sequencer);
     RUN_TEST(test_signal_player_cue_fallback_unchanged);
+    RUN_TEST(test_haptic_sequencer_restores_the_upstream_slots);
     RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     exit(UNITY_END());
 }

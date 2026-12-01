@@ -71,6 +71,9 @@ class LinkPolicy
     LinkActions sessionEnded(uint32_t nowMs, bool idleTimeout);
     // BLE want_config_id: session, stream and transaction end; the link stays; the idle release is not armed.
     LinkActions configRestart(uint32_t nowMs);
+    // A factory reset ended the live session and its stream: no release, no actions, the idle release is not armed
+    // (3.4 (a) lists its triggers exhaustively; contract #46). Time-free, so no timer fires before a queued frame.
+    void factoryReset();
     // StartStream from STOPPED (running: STARTING/STREAMING) or StopStream in the live session.
     LinkActions stream(uint32_t nowMs, bool running);
     // The link's enrollment transaction. `generation` identifies it (a replacement changes it); candidateKeyId may be

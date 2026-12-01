@@ -1,6 +1,7 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "LinkPolicy.h"
+#include "KpCrypto.h"
 #include "mesh/Throttle.h"
 #include <string.h>
 
@@ -15,7 +16,7 @@ void LinkPolicy::expire(uint32_t nowMs, LinkActions &out)
     if (windowOpen_ && Throttle::deadlinePassedAt(nowMs, windowUntilMs_)) {
         windowOpen_ = false;
         releasedKeySet_ = false;
-        releasedPeer_ = PeerIdentity();
+        crypto::secureWipe(&releasedPeer_, sizeof(releasedPeer_)); // the released IRK leaves RAM (BondIdentity.h)
     }
     if (!link_.up)
         return;
@@ -120,6 +121,13 @@ LinkActions LinkPolicy::configRestart(uint32_t nowMs)
     link_.txn = TxnState::NONE;
     link_.txnKeySet = false;
     return out;
+}
+
+void LinkPolicy::factoryReset()
+{
+    link_.sessionLive = false;
+    memset(link_.sessionKey, 0, sizeof(link_.sessionKey));
+    link_.stream = false;
 }
 
 LinkActions LinkPolicy::stream(uint32_t nowMs, bool running)

@@ -1,6 +1,7 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "HapticProgram.h"
+#include "mesh/Throttle.h"
 
 namespace kynoplan
 {
@@ -44,6 +45,60 @@ void playHapticProgram(HapticDriver &driver, const HapticProgram &program)
     if (program.count < HAPTIC_SLOTS)
         driver.setWaveform(program.count, 0);
     driver.go();
+}
+
+HapticProgram upstreamVibraProgram()
+{
+    const uint8_t s[HAPTIC_SLOTS] = {UPSTREAM_VIBRA_EFFECT, 0, UPSTREAM_VIBRA_EFFECT, 0,
+                                     UPSTREAM_VIBRA_EFFECT, 0, UPSTREAM_VIBRA_EFFECT, 0};
+    return programOf(s, HAPTIC_SLOTS);
+}
+
+uint32_t hapticProgramMs(const HapticProgram &program)
+{
+    uint32_t ms = 0;
+    for (uint8_t i = 0; i < program.count && i < HAPTIC_SLOTS; i++) {
+        const uint8_t w = program.slots[i];
+        if (w & HAPTIC_WAIT)
+            ms += (uint32_t)(w & HAPTIC_WAIT_MAX_STEPS) * HAPTIC_WAIT_STEP_MS;
+        else if (w == HAPTIC_LONG_EFFECT)
+            ms += HAPTIC_LONG_NOMINAL_MS;
+        else if (w != 0)
+            ms += HAPTIC_SHORT_NOMINAL_MS; // TICK and SHORT
+    }
+    return ms;
+}
+
+void HapticSequencer::play(const HapticProgram &program, uint32_t nowMs)
+{
+    playHapticProgram(driver_, program);
+    pending_ = true;
+    dueMs_ = nowMs + hapticProgramMs(program) + HAPTIC_RESTORE_MARGIN_MS;
+}
+
+void HapticSequencer::stop()
+{
+    driver_.stop();
+    restore();
+}
+
+uint32_t HapticSequencer::poll(uint32_t nowMs)
+{
+    if (!pending_)
+        return UINT32_MAX;
+    if (!Throttle::deadlinePassedAt(nowMs, dueMs_))
+        return dueMs_ - nowMs;
+    restore();
+    return UINT32_MAX;
+}
+
+// Slots only: a stop or go here would cut or start an upstream buzz.
+void HapticSequencer::restore()
+{
+    const HapticProgram up = upstreamVibraProgram();
+    for (uint8_t i = 0; i < HAPTIC_SLOTS; i++)
+        driver_.setWaveform(i, up.slots[i]);
+    pending_ = false;
 }
 
 } // namespace kynoplan

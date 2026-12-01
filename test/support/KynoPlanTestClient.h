@@ -104,6 +104,11 @@ class Client
         helloTranscript(key.keyId, eph.pub, nonce_, PROTOCOL_VERSION, h);
         challengeTranscript(sessionId, c.device_ephemeral_key.bytes, c.device_nonce.bytes, PROTOCOL_VERSION, PROTOCOL_VERSION_MAX,
                             1, cc);
+        // 7.2: the client checks the device signature against the device key it pinned (devicePub) before it signs.
+        uint8_t dm[AUTH_DEVICE_MESSAGE_BYTES];
+        authDeviceMessage(devicePub, h, cc, dm);
+        TEST_ASSERT_TRUE_MESSAGE(crypto::ecdsaVerify(devicePub, dm, sizeof(dm), c.device_signature.bytes),
+                                 "the DeviceChallenge is not signed by the pinned device key");
         uint8_t msg[AUTH_CLIENT_MESSAGE_BYTES];
         authClientMessage(devicePub, key.pub, h, cc, c.device_signature.bytes, msg);
         Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, ++rid);

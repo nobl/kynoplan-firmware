@@ -159,8 +159,8 @@ class ProtocolEngine
     void dropLink();
     // The transaction's state and generation, when they changed since LinkPolicy last heard them.
     void syncTransaction(uint32_t now);
-    // A session that ended without a release (EndSession, own-key revoke, counter limit, 3 failures, factory reset):
-    // arms the idle release.
+    // A session that ended without a release (EndSession, own-key revoke, counter limit, 3 failures): arms the idle
+    // release. A factory reset clears LinkPolicy's session first, so it arms nothing (3.4 (a), contract #46).
     void syncSession(uint32_t now);
     // StartStream / StopStream accepted: the stream's running state for rule 2.
     void streamChanged(uint32_t now);
@@ -265,6 +265,9 @@ class ProtocolEngine
     uint8_t signed_[AUTH_CLIENT_MESSAGE_BYTES] = {};
 
     RejectStage stage_ = RejectStage::NONE;
+#if KYNOPLAN_GNSS_DIAG
+    bool diagWindowOpen_ = false; // the handover window as last logged
+#endif
 #if defined(PIO_UNIT_TESTING)
     uint32_t clientVerifies_ = 0;
     uint8_t lastVerifyKey_[PUBLIC_KEY_BYTES] = {};

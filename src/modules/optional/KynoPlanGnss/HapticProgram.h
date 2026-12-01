@@ -57,6 +57,35 @@ struct HapticDriver {
 // ExternalNotificationModule shares the driver and leaves its own slots behind.
 void playHapticProgram(HapticDriver &driver, const HapticProgram &program);
 
+// What ExternalNotificationModule::triggerVibraOutput() writes before its go(): effect 16 in slots 0, 2, 4, 6 and 0 in
+// 1, 3, 5, 7. Its nag cycle later calls a bare go() (ExternalNotificationModule.cpp runOnce and setExternalState) that
+// replays whatever the slots hold, so every KynoPlan program is followed by these slots again.
+constexpr uint8_t UPSTREAM_VIBRA_EFFECT = 16;
+HapticProgram upstreamVibraProgram();
+// Nominal playing time of a program (effects at their nominal duration, waits exact).
+uint32_t hapticProgramMs(const HapticProgram &program);
+constexpr uint32_t HAPTIC_RESTORE_MARGIN_MS = 250; // past the nominal end; effect durations are nominal (H5)
+
+// The KynoPlan side of the shared DRV2605: plays a program, then rewrites the upstream slots (no stop, no go) once it
+// has ended, or at once when stopped. Main loop.
+class HapticSequencer
+{
+  public:
+    explicit HapticSequencer(HapticDriver &driver) : driver_(driver) {}
+    void play(const HapticProgram &program, uint32_t nowMs);
+    // Stops the chip and restores the upstream slots now (factory reset).
+    void stop();
+    // Restores the upstream slots once due; ms until then, UINT32_MAX when nothing is pending.
+    uint32_t poll(uint32_t nowMs);
+    bool restorePending() const { return pending_; }
+
+  private:
+    void restore();
+    HapticDriver &driver_;
+    bool pending_ = false;
+    uint32_t dueMs_ = 0;
+};
+
 } // namespace kynoplan
 
 #endif // KYNOPLAN_GNSS_STREAM

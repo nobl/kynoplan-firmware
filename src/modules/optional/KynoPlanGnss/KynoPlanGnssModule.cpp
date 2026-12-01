@@ -2,6 +2,7 @@
 
 #include "KynoPlanGnssModule.h"
 #include "BondIdentity.h"
+#include "FSCommon.h"
 #include "HapticProgram.h"
 #include "KpCrypto.h"
 #include "KynoPlanGnssPort.h"
@@ -66,6 +67,9 @@ struct Drv2605Driver : kynoplan::HapticDriver {
     void go() override { drv.go(); }
 };
 Drv2605Driver hapticDriver;
+// Every KynoPlan program goes through it, so the upstream slots are back once it ends (ExternalNotificationModule's
+// bare drv.go() would replay it otherwise).
+kynoplan::HapticSequencer haptics(hapticDriver);
 #endif
 
 #ifdef ARCH_NRF52
@@ -203,6 +207,7 @@ bool KynoPlanGnssModule::start()
         LOG_DEBUG("KynoPlan GNSS: device identity %s, %u enrolled",
                   store.lastLoadStatus() == kynoplan::LoadStatus::MISSING ? "generated" : "loaded", (unsigned)store.slotsUsed());
 #endif
+    logFilesystem(); // after the store's load, healthy or not
     instance = this;
     kynoplanGnssSetTap(tapByte, tapWantsAwake, tapDrainEnd);
     kynoplanGnssSetButtonTap(tapButton);
@@ -345,6 +350,11 @@ int32_t KynoPlanGnssModule::runOnce()
     const uint32_t dropDue = serviceDrop(now);
     if (dropDue < next)
         next = dropDue;
+#ifdef HAS_DRV2605
+    const uint32_t hapticDue = haptics.poll(now);
+    if (hapticDue < next)
+        next = hapticDue;
+#endif
     syncAwake();
     logDrops();
     logStacks();
@@ -372,10 +382,16 @@ uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
         return UINT32_MAX;
     if (connGen.load() != droppedConnGen.load()) {
         dropPending = false;
+#if KYNOPLAN_GNSS_DIAG
+        LOG_DEBUG("KynoPlan GNSS: link drop cancelled, a new connection came first");
+#endif
         return UINT32_MAX;
     }
     if (!sideQueue.empty() && !Throttle::deadlinePassedAt(nowMs, dropDeadlineMs))
         return dropDeadlineMs - nowMs; // takeForPhone() wakes the module when it takes the last frame
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: BLE link dropped (%s)", sideQueue.empty() ? "side queue drained" : "grace ended");
+#endif
     dropPending = false;
     dropBleLink();
     return UINT32_MAX;
@@ -440,6 +456,24 @@ void KynoPlanGnssModule::logTransitions()
         LOG_DEBUG("KynoPlan GNSS: stream state %u -> %u", (unsigned)loggedStream, (unsigned)stream);
         loggedStream = stream;
     }
+#endif
+}
+
+// Once at boot, after the store loaded (H4: does a bond save have room?): the internal filesystem's use in bytes. On
+// nRF52 fsUsedBytes() is one read-only lfs_traverse() of littlefs v1 (metadata blocks only); numbers only (PRIV-1).
+void KynoPlanGnssModule::logFilesystem()
+{
+#if KYNOPLAN_GNSS_DIAG
+    size_t total, used;
+    {
+#ifdef ARCH_NRF52
+        concurrency::LockGuard guard(spiLock); // the lock NodeDB's factory reset holds around the filesystem
+#endif
+        total = fsTotalBytes();
+        used = fsUsedBytes();
+    }
+    LOG_DEBUG("KynoPlan GNSS: InternalFS %u of %u bytes used, %u free", (unsigned)used, (unsigned)total,
+              (unsigned)(total > used ? total - used : 0));
 #endif
 }
 
@@ -645,7 +679,8 @@ kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 void KynoPlanGnssModule::Adapters::haptic(kynoplan::HapticCue cue)
 {
 #ifdef HAS_DRV2605
-    kynoplan::playHapticProgram(hapticDriver, kynoplan::hapticProgram(cue));
+    haptics.play(kynoplan::hapticProgram(cue), nowMs());
+    module.wake(); // runOnce() schedules the slot restore
 #else
     (void)cue;
 #endif
@@ -655,7 +690,8 @@ void KynoPlanGnssModule::Adapters::haptic(kynoplan::HapticCue cue)
 bool KynoPlanGnssModule::Adapters::pattern(kynoplan::HapticPattern p)
 {
 #ifdef HAS_DRV2605
-    kynoplan::playHapticProgram(hapticDriver, kynoplan::hapticProgram(p));
+    haptics.play(kynoplan::hapticProgram(p), nowMs());
+    module.wake(); // runOnce() schedules the slot restore
     return true;
 #else
     (void)p;
@@ -666,7 +702,7 @@ bool KynoPlanGnssModule::Adapters::pattern(kynoplan::HapticPattern p)
 void KynoPlanGnssModule::Adapters::stopPattern()
 {
 #ifdef HAS_DRV2605
-    drv.stop();
+    haptics.stop(); // and the upstream slots back
 #endif
 }
 
@@ -680,7 +716,14 @@ bool KynoPlanGnssModule::LinkAdapter::peerIdentityAtConnect(const kynoplan::Peer
 // the window ends.
 bool KynoPlanGnssModule::LinkAdapter::bondedIdentityNow(kynoplan::PeerIdentity &out)
 {
-    return kynoplan::bondedIdentityNow(linkBondAccess(), out);
+#if KYNOPLAN_GNSS_DIAG
+    const uint32_t startUs = micros(); // H9: bond_load_keys under spiLock (an RPA scans every bond file)
+#endif
+    const bool ok = kynoplan::bondedIdentityNow(linkBondAccess(), out);
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: bond read at the HOLD took %u us (identity %d)", (unsigned)(micros() - startUs), (int)ok);
+#endif
+    return ok;
 }
 
 // Drain-then-drop, main loop. The link is logically gone at once: nothing more is sealed or queued, ingress frames are

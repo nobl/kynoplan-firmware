@@ -137,6 +137,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     void logDrops();
     void logTransitions();
     void logStacks();
+    void logFilesystem();
 
     static KynoPlanGnssModule *instance;
     static void tapByte(char c, uint32_t monotonicMs);

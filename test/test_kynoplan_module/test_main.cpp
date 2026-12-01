@@ -69,6 +69,11 @@
 //   - The BLE link state is the BLE PhoneAPI's own: a serial client finishing its config (api_state = STATE_SERIAL) does
 //     not stop the BLE stream.
 //   - SPEC 6.1/6.5: the module's store is NodeDB::factoryReset()'s target, so a reset leaves the module fail-closed.
+//   - Stage S7 integration: the v1 lifecycle end to end (INITIAL and ADD_PHONE over BLE, the handshake against the
+//     pinned device key, a stream, HOLD rules 2 and 3, drain-then-drop, the handover window's admission, peer and key
+//     refusals), a factory_reset_device through AdminModule over the BLE link during a transaction and during a
+//     session (CANCELLED{FACTORY_RESET}; no idle release armed, contract #46), and PRIV-1: the debug log of that run
+//     carries no hardware id, U, IRK, peer address, key or label.
 //
 // Regressions guarded: a decode or reply on the BLE task; a serial, mesh or loopback packet reaching the engine (an
 // enrollment or handshake over USB or LoRa, an answer on USB, a V1_PRE_SESSION row added without a test); the
@@ -257,8 +262,11 @@ static void stockClientControl(void (*whileConnected)())
 #if defined(KYNOPLAN_GNSS_STREAM) && defined(KYNOPLAN_HARNESS)
 #define KYNOPLAN_MODULE_TESTS 1
 #include "GpioLogic.h"
+#include "SerialConsole.h"
 #include "gps/GPS.h"
 #include "input/ButtonThread.h"
+#include "main.h"
+#include "modules/AdminModule.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnss.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
 #include "support/FakeGpsSerial.h"
@@ -448,8 +456,11 @@ void setUp(void)
     KynoPlanGnssModule::physicalDropsForTest_ = 0;
 }
 
+static void s7TearDown();
+
 void tearDown(void)
 {
+    s7TearDown();
     KynoPlanGnssModule::runPointForTest_ = nullptr;
     KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
     KynoPlanGnssModule::physicalDropForTest_ = nullptr;
@@ -2191,6 +2202,498 @@ void test_link_control_reads_the_peer_through_the_injected_stack(void)
     TEST_ASSERT_TRUE(again.sameAs(id));
 }
 
+// ---- S7 integration: end to end over the real PhoneAPI pair, factory reset over BLE admin, PRIV-1 log capture
+
+/// The debug log as the console prints it, while a case captures it (tearDown stops a capture a failure left behind).
+class LogSink : public Print
+{
+  public:
+    size_t write(uint8_t c) override
+    {
+        text.push_back((char)c);
+        return 1;
+    }
+    std::string text;
+};
+static LogSink *logSink = nullptr;
+static portduino_log_level savedLogLevel = level_debug;
+
+static void startLogCapture()
+{
+    logSink = new LogSink();
+    savedLogLevel = portduino_config.logoutputlevel;
+    portduino_config.logoutputlevel = level_debug; // the KYNOPLAN_GNSS_DIAG lines are LOG_DEBUG
+    console->setDestination(logSink);
+}
+
+static std::string stopLogCapture()
+{
+    if (!logSink)
+        return "";
+    console->setDestination(&Serial);
+    portduino_config.logoutputlevel = savedLogLevel;
+    std::string text = logSink->text;
+    delete logSink;
+    logSink = nullptr;
+    return text;
+}
+
+/// A phone as the BLE stack knows it once bonded: its identity address and IRK.
+struct E2ePhone {
+    kynoplan::BleAddress identity;
+    uint8_t irk[kynoplan::BLE_IRK_BYTES];
+};
+
+static E2ePhone e2ePhone(uint8_t seed)
+{
+    E2ePhone p;
+    p.identity.type = kynoplan::BLE_ADDRESS_PUBLIC;
+    for (size_t i = 0; i < kynoplan::BLE_ADDRESS_BYTES; i++)
+        p.identity.addr[i] = (uint8_t)(seed * 7 + i * 29 + 3);
+    for (size_t i = 0; i < kynoplan::BLE_IRK_BYTES; i++)
+        p.irk[i] = (uint8_t)(seed ^ (i * 53 + 17));
+    return p;
+}
+
+/// The Bluefruit stack as Android meets it: each connection shows a fresh RPA; a bonded phone's RPA resolves only with
+/// its own IRK and its bond holds its identity; `phone` null is a stranger on an unbonded RPA.
+struct E2eStack : kynoplan::BleBondAccess {
+    const E2ePhone *phone = nullptr;
+    kynoplan::BleAddress rpa;
+    std::vector<kynoplan::BleAddress> shown; // every RPA of the run (PRIV-1 needles)
+    void nextConnection(const E2ePhone *p, uint8_t seed)
+    {
+        phone = p;
+        rpa.type = kynoplan::BLE_ADDRESS_RANDOM_PRIVATE_RESOLVABLE;
+        for (size_t i = 0; i < kynoplan::BLE_ADDRESS_BYTES; i++)
+            rpa.addr[i] = (uint8_t)(0x40 | ((seed * 11 + i * 23) & 0x3f));
+        shown.push_back(rpa);
+    }
+    bool peerAddress(kynoplan::BleAddress &out) override
+    {
+        out = rpa;
+        return true;
+    }
+    bool resolves(const kynoplan::BleAddress &, const uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+    {
+        return phone && memcmp(irk, phone->irk, kynoplan::BLE_IRK_BYTES) == 0;
+    }
+    bool loadPeerId(const kynoplan::BleAddress &, kynoplan::BleAddress &identity, uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
+    {
+        if (!phone)
+            return false;
+        identity = phone->identity;
+        memcpy(irk, phone->irk, kynoplan::BLE_IRK_BYTES);
+        return true;
+    }
+};
+
+static E2eStack *e2eStack = nullptr;
+static uint8_t e2eConnSeed = 0;
+
+/// The current BLE link ends (the phone's ToRadio disconnect; a dropped link is already gone physically), then `p`
+/// connects (CONNECTED, want_config) and the main loop sees the CONNECTED.
+static void reconnectAs(const E2ePhone *p)
+{
+    disconnectPhone(*ble);
+    runModule();
+    e2eStack->nextConnection(p, ++e2eConnSeed);
+    physicalConnect();
+    connectPhone(*ble);
+    runModule();
+    kynoFrames.clear();
+}
+
+/// A HOLD on the user button at the test clock: press, the tick 1 s later, release. True if any sample was owned.
+static bool holdButton()
+{
+    Time::advanceTestMillis(10);
+    bool owned = kynoplanGnssOnButton(true, Time::getMillis());
+    Time::advanceTestMillis(HOLD_TICK_MS);
+    owned = kynoplanGnssOnButton(true, Time::getMillis()) || owned;
+    Time::advanceTestMillis(10);
+    owned = kynoplanGnssOnButton(false, Time::getMillis()) || owned;
+    return owned;
+}
+
+/// The byte strings no log line may carry (PRIV-1), by name.
+struct Needles {
+    std::vector<std::pair<std::string, Bytes>> items;
+    void add(const std::string &name, const uint8_t *p, size_t n) { items.emplace_back(name, Bytes(p, p + n)); }
+};
+
+/// One enrollment over the BLE link (SPEC 6.2 / 6.3): Begin, the Challenge's U signature verified against the device
+/// key it carries (which the phone then pins), Proof, WAITING_FOR_HOLD, the HOLD, EnrollResult ok.
+static void enrollOverBle(KpClient &cl, kynoplan_gnss_v1_EnrollmentMode mode, const char *label, uint8_t pinned[65],
+                          Needles *needles)
+{
+    uint8_t nonce[16];
+    for (uint8_t i = 0; i < 16; i++)
+        nonce[i] = (uint8_t)(0x61 + i * 3 + (uint8_t)mode);
+    kptest::Frame b = frameOf(kynoplan_gnss_v1_Frame_enroll_begin_tag, 31);
+    b.body.enroll_begin.client_public_key.size = 65;
+    memcpy(b.body.enroll_begin.client_public_key.bytes, cl.key.pub, 65);
+    b.body.enroll_begin.client_nonce.size = 16;
+    memcpy(b.body.enroll_begin.client_nonce.bytes, nonce, 16);
+    strcpy(b.body.enroll_begin.label, label);
+    b.body.enroll_begin.mode = mode;
+    kptest::Frame r = cl.request(b);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_enroll_challenge_tag, r.which_body, "EnrollChallenge");
+    const kynoplan_gnss_v1_EnrollChallenge c = r.body.enroll_challenge;
+    uint8_t u[ENROLL_TRANSCRIPT_MAX_BYTES];
+    const size_t uLen = enrollTranscript(PROTOCOL_VERSION, c.transaction_id, (uint8_t)mode, nodeDB->getNodeNum(),
+                                         myNodeInfo.device_id.bytes, c.device_identity_key.bytes, c.device_nonce.bytes,
+                                         cl.key.pub, nonce, (const uint8_t *)label, strlen(label), u);
+    uint8_t m[ENROLL_CLIENT_MESSAGE_MAX_BYTES];
+    size_t n = enrollDeviceMessage(u, uLen, m);
+    TEST_ASSERT_TRUE_MESSAGE(crypto::ecdsaVerify(c.device_identity_key.bytes, m, n, c.device_signature.bytes),
+                             "the Challenge is signed over U by the key it carries");
+    memcpy(pinned, c.device_identity_key.bytes, 65);
+    kptest::Frame p = frameOf(kynoplan_gnss_v1_Frame_enroll_proof_tag, 32);
+    p.body.enroll_proof.transaction_id = c.transaction_id;
+    p.body.enroll_proof.client_signature.size = 64;
+    n = enrollClientMessage(u, uLen, c.device_signature.bytes, m);
+    TEST_ASSERT_TRUE(crypto::ecdsaSign(cl.key.priv, cl.key.pub, m, n, p.body.enroll_proof.client_signature.bytes));
+    r = cl.request(p);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
+    TEST_ASSERT_TRUE_MESSAGE(holdButton(), "the established transaction owns the HOLD");
+    runModule();
+    r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_result_tag, r.which_body);
+    TEST_ASSERT_TRUE_MESSAGE(r.body.enroll_result.ok, "the HOLD committed the enrollment");
+    TEST_ASSERT_EQUAL_MEMORY(cl.key.keyId, r.body.enroll_result.key_id.bytes, 8);
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "a commit never releases the link");
+    if (needles) {
+        needles->add(std::string("U ") + label, u, uLen);
+        needles->add(std::string("label ") + label, (const uint8_t *)label, strlen(label));
+    }
+}
+
+/// A ClientHello naming `cl`'s key, sent without waiting for an answer.
+static void sendHelloNoAnswer(KpClient &cl)
+{
+    kptest::Frame f = frameOf(kynoplan_gnss_v1_Frame_client_hello_tag, 77);
+    auto &h = f.body.client_hello;
+    h.key_id.size = 8;
+    memcpy(h.key_id.bytes, cl.key.keyId, 8);
+    h.client_ephemeral_key.size = 65;
+    memcpy(h.client_ephemeral_key.bytes, cl.key.pub, 65); // any valid point
+    h.client_nonce.size = 16;
+    memset(h.client_nonce.bytes, 0x2d, 16);
+    h.client_version_max = PROTOCOL_VERSION;
+    deviceSend(encode(f));
+}
+
+static TestPhone *e2eSerial = nullptr;
+
+/// Port 300 never reaches the serial PhoneAPI: whatever it reads now holds no port-300 frame.
+static void serialSeesNoPort300(const char *when)
+{
+    const size_t before = kynoFrames.size();
+    pump(*e2eSerial);
+    TEST_ASSERT_EQUAL_MESSAGE(before, kynoFrames.size(), when);
+}
+
+/// The v1 lifecycle end to end on one X1 through the real BLE PhoneAPI (a serial PhoneAPI connected alongside):
+/// INITIAL of A, ADD_PHONE of B, A's handshake against the pinned device key, a stream with samples, a HOLD ignored
+/// while it runs, StopStream, the releasing HOLD (SessionEnded{RELEASED_BY_BUTTON}, drain-then-drop), B admitted inside
+/// the window, a stranger dropped at +30 000, A refused by peer and by key inside the window, A back after it. Fills
+/// `needles` with the run's identifiers when given.
+static void runEndToEnd(Needles *needles)
+{
+    static const uint8_t HWID[16] = {0x9c, 0x31, 0xe7, 0x05, 0xb8, 0x6a, 0xd2, 0x4f,
+                                     0x13, 0x8e, 0x77, 0xc0, 0x2b, 0xf4, 0x59, 0xa6};
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    myNodeInfo.device_id.size = 16;
+    memcpy(myNodeInfo.device_id.bytes, HWID, 16);
+    static E2eStack stack;
+    stack = E2eStack();
+    e2eStack = &stack;
+    KynoPlanGnssModule::bondAccessForTest_ = &stack;
+    const E2ePhone phoneA = e2ePhone(0xa3), phoneB = e2ePhone(0xb7);
+    e2eSerial = &newExtraPhone(false);
+    connectPhone(*e2eSerial);
+    pipelineService->sendToPhone(meshPacketForPhone(0x5200));
+    pump(*e2eSerial);
+    TEST_ASSERT_EQUAL_MESSAGE(1, meshFrames.size(), "control: the serial PhoneAPI reads mesh packets");
+    meshFrames.clear();
+    pipelineRadio->reset();
+    std::unique_ptr<KpClient> b(new KpClient(deviceSend, deviceRecv));
+    client.reset(new KpClient(deviceSend, deviceRecv)); // phone A
+    uint8_t pinA[65], pinB[65];
+
+    // INITIAL over BLE (A), then ADD_PHONE (B) on B's own link.
+    reconnectAs(&phoneA);
+    enrollOverBle(*client, kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL, "kp7Q-lbl", pinA, needles);
+    serialSeesNoPort300("enrollment of A");
+    reconnectAs(&phoneB);
+    enrollOverBle(*b, kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_ADD_PHONE, "kp9R-lbl", pinB, needles);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(pinA, pinB, 65, "both phones pinned the same device key");
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->storeForTest().slotsUsed());
+
+    // A: handshake against the pinned key, stream, a HOLD ignored while it runs, StopStream.
+    reconnectAs(&phoneA);
+    client->connect(pinA);
+    startStream();
+    feedEpoch();
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(1, expectSample(client->open(deviceRecv())).seq);
+    TEST_ASSERT_FALSE_MESSAGE(holdButton(), "a HOLD during a stream is not owned");
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "rule 2: the HOLD is ignored while streaming");
+    TEST_ASSERT_FALSE(kpModule->engineForTest().linkPolicyForTest().windowOpen());
+    feedEpoch();
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, expectSample(client->open(deviceRecv())).seq, "the stream runs on");
+    SecureMessage st = client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, st.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
+    serialSeesNoPort300("A's session");
+
+    // The releasing HOLD: SessionEnded{RELEASED_BY_BUTTON} drains, then the link drops.
+    const uint32_t dropsBefore = KynoPlanGnssModule::physicalDropsForTest_;
+    TEST_ASSERT_FALSE(holdButton());
+    const uint32_t tHold = Time::getMillis() - 10; // the tick (holdButton() released 10 ms after it)
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "rule 3: the HOLD releases A's link");
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(dropsBefore, KynoPlanGnssModule::physicalDropsForTest_, "drain first");
+    SecureMessage ended = client->open(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_ended_tag, ended.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_RELEASED_BY_BUTTON, ended.body.session_ended.reason);
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(dropsBefore + 1, KynoPlanGnssModule::physicalDropsForTest_, "then dropped");
+    TEST_ASSERT_EQUAL_UINT32(tHold + RELEASE_WINDOW_MS, kpModule->engineForTest().linkPolicyForTest().windowUntilMs());
+
+    // B inside the window: admitted by its ClientAuth, still up past its +30 000.
+    Time::advanceTestMillis(2000);
+    reconnectAs(&phoneB);
+    b->connect(pinB);
+    TEST_ASSERT_TRUE(kpModule->engineForTest().linkPolicyForTest().admitted());
+    Time::advanceTestMillis(ADMISSION_MS / 2);
+    b->secureRequest(b->msgOf(kynoplan_gnss_v1_SecureMessage_keep_alive_tag));
+    Time::advanceTestMillis(ADMISSION_MS / 2 + 1);
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "B was admitted: no admission drop");
+    TEST_ASSERT_EQUAL_UINT32(dropsBefore + 1, KynoPlanGnssModule::physicalDropsForTest_);
+    SecureMessage ack = b->secureRequest(b->msgOf(kynoplan_gnss_v1_SecureMessage_keep_alive_tag));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag, ack.which_body);
+
+    // The window is enforced: a stranger that never authenticates is dropped at exactly +30 000.
+    reconnectAs(nullptr);
+    Time::advanceTestMillis(ADMISSION_MS - 1);
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "not before +30 000");
+    Time::advanceTestMillis(1);
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "an unauthenticated link in the window drops at +30 000");
+    TEST_ASSERT_EQUAL_UINT32(dropsBefore + 2, KynoPlanGnssModule::physicalDropsForTest_);
+
+    // A inside the window: refused by peer (its fresh RPA resolves with the released IRK) ...
+    reconnectAs(&phoneA);
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "A's peer is refused at CONNECTED");
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 52))));
+    runModule();
+    expectNoKynoFrame("nothing of A's refused link is answered");
+    TEST_ASSERT_EQUAL_UINT32(dropsBefore + 3, KynoPlanGnssModule::physicalDropsForTest_);
+    // ... and by key (on a link the stack cannot resolve): its ClientHello gets no answer, the link drops.
+    reconnectAs(nullptr);
+    TEST_ASSERT_FALSE(kpModule->linkDroppedForTest());
+    sendHelloNoAnswer(*client);
+    expectNoKynoFrame("a ClientHello naming the released key gets no DeviceChallenge and no Error");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "the released key_id terminates the link");
+    TEST_ASSERT_LESS_THAN_UINT32(tHold + RELEASE_WINDOW_MS, Time::getMillis());
+    serialSeesNoPort300("the handover window");
+
+    // After the window A is a phone like any other.
+    Time::advanceTestMillis(tHold + RELEASE_WINDOW_MS - Time::getMillis());
+    runModule();
+    TEST_ASSERT_FALSE(kpModule->engineForTest().linkPolicyForTest().windowOpen());
+    reconnectAs(&phoneA);
+    TEST_ASSERT_FALSE(kpModule->linkDroppedForTest());
+    client->connect(pinA);
+    serialSeesNoPort300("the end");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "port 300 never reaches LoRa (nothing was sent at all)");
+
+    if (needles) {
+        needles->add("hardware id", HWID, 8);
+        needles->add("IRK A", phoneA.irk, sizeof(phoneA.irk));
+        needles->add("IRK B", phoneB.irk, sizeof(phoneB.irk));
+        needles->add("address A", phoneA.identity.addr, 6);
+        needles->add("address B", phoneB.identity.addr, 6);
+        for (size_t i = 0; i < stack.shown.size(); i++)
+            needles->add("RPA " + std::to_string(i), stack.shown[i].addr, 6);
+        needles->add("client key A", client->key.pub, 65);
+        needles->add("client key B", b->key.pub, 65);
+        needles->add("private key A", client->key.priv, 32);
+        needles->add("private key B", b->key.priv, 32);
+        needles->add("key_id A", client->key.keyId, 8);
+        needles->add("key_id B", b->key.keyId, 8);
+        needles->add("device identity key", pinA, 65);
+        uint8_t devPriv[32];
+        TEST_ASSERT_TRUE(kpModule->storeForTest().copyIdentityPrivate(devPriv));
+        needles->add("device private key", devPriv, 32);
+    }
+    myNodeInfo.device_id = savedId;
+}
+
+// S7 end to end (plan section 2 row S7; SPEC 3.4, 6.2, 6.3, 7, 8.8, 9; ENR-1..4, REL-1..7, TR-2, LOCAL-1), through
+// the real BLE PhoneAPI -> MeshService -> Router -> module path with a serial PhoneAPI connected alongside, the real
+// crypto on both ends and the Bluefruit-like stack of E2eStack (fresh RPAs, IRK resolution, bonds): runEndToEnd(). Why:
+// every stage suite pins one rule in isolation; this is the one place where they must compose - the device key a phone
+// pins at INITIAL signs its later handshakes, rule 2 holds the HOLD back only while the stream runs, the release opens
+// the window at the HOLD tick, the window admits B and drops an unauthenticated link at +30 000 exactly, refuses A by its
+// resolved RPA and by its key, and ends at +120 000; port 300 never reaches the serial PhoneAPI or the radio. Kills a
+// window that is not enforced (no admission, no peer or key refusal), a HOLD that releases a streaming link, a release
+// without SessionEnded or without the drain, a handshake that the pinned key does not verify, and any port-300 leak.
+void test_e2e_enroll_handshake_stream_release_and_handover(void)
+{
+    runEndToEnd(nullptr);
+}
+
+static std::string hexOf(const uint8_t *p, size_t n, bool upper, const char *sep)
+{
+    std::string s;
+    char b[4];
+    for (size_t i = 0; i < n; i++) {
+        snprintf(b, sizeof(b), upper ? "%02X" : "%02x", p[i]);
+        if (i && sep)
+            s += sep;
+        s += b;
+    }
+    return s;
+}
+
+/// Fails if `log` carries the needle raw (whole), or any `window` consecutive bytes of it as hex (either case), or the
+/// whole of it as colon- or space-separated hex.
+static void expectNotInLog(const std::string &log, const std::string &name, const Bytes &v, size_t window)
+{
+    const std::string raw(v.begin(), v.end());
+    TEST_ASSERT_TRUE_MESSAGE(log.find(raw) == std::string::npos, (name + " raw in the log").c_str());
+    for (const char *sep : {":", " "})
+        for (bool upper : {false, true})
+            TEST_ASSERT_TRUE_MESSAGE(log.find(hexOf(v.data(), v.size(), upper, sep)) == std::string::npos,
+                                     (name + " as separated hex in the log").c_str());
+    for (size_t i = 0; i + window <= v.size(); i++)
+        for (bool upper : {false, true})
+            TEST_ASSERT_TRUE_MESSAGE(log.find(hexOf(v.data() + i, window, upper, nullptr)) == std::string::npos,
+                                     (name + " (a window of it) as hex in the log").c_str());
+}
+
+// PRIV-1 (plan section 3; SPEC 13): with KYNOPLAN_GNSS_DIAG on (the X1 image and this env), the whole debug log of an
+// enrollment (INITIAL and ADD_PHONE), a release and a handover (runEndToEnd()) carries none of: the hardware id, U, an
+// IRK, a peer address (identity or RPA), a public, private or key_id value of either phone, the device identity key or
+// its private key, a label - raw, as hex in either case (any 4 consecutive bytes), or as colon/space-separated hex. The
+// positive control: the diagnostics did run (state transitions, release reasons, window open/close, drop reasons, the
+// boot's InternalFS use, the HOLD's bond-read time), so the check is not vacuous. Kills a diagnostics line that prints
+// any of these (hex dump of a key, the hwid or a peer address, a label) and diagnostics silently compiled out.
+void test_priv1_diagnostics_never_log_identifiers(void)
+{
+    Needles needles;
+    startLogCapture();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->start(), "a boot's start (its InternalFS line) inside the capture");
+    runEndToEnd(&needles);
+    const std::string log = stopLogCapture();
+    for (const char *line :
+         {"KynoPlan GNSS: enrollment transaction challenged -> waiting_for_hold", "KynoPlan GNSS: enrollment committed",
+          "KynoPlan GNSS: link hold ignored (stream running)", "KynoPlan GNSS: link session ended (released by button)",
+          "KynoPlan GNSS: link drop link (released by button)", "KynoPlan GNSS: handover window open",
+          "KynoPlan GNSS: BLE link dropped (side queue drained)", "KynoPlan GNSS: link drop link (admission timeout)",
+          "KynoPlan GNSS: link drop link (released peer)", "KynoPlan GNSS: link drop link (released key_id)",
+          "KynoPlan GNSS: handover window closed", "KynoPlan GNSS: link event connected", "KynoPlan GNSS: InternalFS ",
+          "KynoPlan GNSS: bond read at the HOLD took "})
+        TEST_ASSERT_TRUE_MESSAGE(log.find(line) != std::string::npos, line);
+    TEST_ASSERT_GREATER_THAN_UINT(10, needles.items.size());
+    // U embeds public fields (the node number 0x0a0a0a0a, logged by every stock node line, and the protocol version):
+    // 8-byte windows for U; its identifying parts (hardware id, keys, label) are needles of their own at 4 bytes.
+    for (const auto &n : needles.items)
+        expectNotInLog(log, n.first, n.second, n.first.compare(0, 2, "U ") == 0 ? 8 : 4);
+}
+
+/// factory_reset_device as the KynoPlan or Meshtastic app sends it: an admin packet to this node over the BLE PhoneAPI
+/// (AdminModule -> NodeDB::factoryReset(true) -> EnrollmentStore::onFactoryReset()), then the main loop runs.
+static void adminFactoryResetOverBle()
+{
+    if (!adminModule)
+        adminModule = new AdminModule();
+    meshtastic_AdminMessage am = meshtastic_AdminMessage_init_zero;
+    am.which_payload_variant = meshtastic_AdminMessage_factory_reset_device_tag;
+    am.factory_reset_device = 1;
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.to = LOCAL_NODE;
+    p.id = 0x7a5e01;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = meshtastic_PortNum_ADMIN_APP;
+    p.decoded.payload.size =
+        pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_AdminMessage_msg, &am);
+    TEST_ASSERT_GREATER_THAN(0, p.decoded.payload.size);
+    writePacket(*ble, p);
+    TEST_ASSERT_TRUE_MESSAGE(kynoplan::EnrollmentStore::factoryResetLatched(), "the admin reset reached the store");
+    runModule();
+}
+
+// SPEC 6.5 / RST through the real admin path: a factory_reset_device over the BLE link while an enrollment transaction
+// is CHALLENGED pushes EnrollStatus{CANCELLED, FACTORY_RESET} (request_id 0) to the BLE link, wipes the store (the
+// module fails closed) and does not release the link: no drop, now or after +60 000 (no session was live; a stock link
+// is never idle-released). Kills a reset that cancels silently, one that drops the link, and a store that is not the
+// reset's target.
+void test_factory_reset_over_ble_during_a_transaction(void)
+{
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    beginThroughModule(); // CHALLENGED
+    adminFactoryResetOverBle();
+    const kptest::Frame r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED, r.body.enroll_status.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_FACTORY_RESET, r.body.enroll_status.reason);
+    TEST_ASSERT_EQUAL_UINT32(0, r.request_id);
+    TEST_ASSERT_FALSE(kpModule->engineForTest().transactionForTest().active());
+    TEST_ASSERT_FALSE(kpModule->storeForTest().hasIdentity());
+    Time::advanceTestMillis(IDLE_RELEASE_MS + 1);
+    runModule();
+    TEST_ASSERT_FALSE(kpModule->linkDroppedForTest());
+    TEST_ASSERT_EQUAL_UINT32(0, KynoPlanGnssModule::physicalDropsForTest_);
+    myNodeInfo.device_id = savedId;
+}
+
+// SPEC 6.5 / 3.4 (a), contract #46, through the real admin path: a factory_reset_device over the BLE link during a
+// session with a running stream ends both at once (no further sample, the receiver is released), sends nothing on port
+// 300, and does NOT arm the idle release: the link is still up after +60 000 and more. Kills the S5b behaviour (the
+// reset's teardown reported to LinkPolicy as a session end, so the link was idle-released at +60 000).
+void test_factory_reset_over_ble_during_a_session(void)
+{
+    enrolledClient();
+    startStream();
+    feedEpoch();
+    runModule();
+    expectSample(client->open(deviceRecv()));
+    adminFactoryResetOverBle();
+    TEST_ASSERT_FALSE(kpModule->engineForTest().sessionLive());
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssWantsReceiverAwake(), "the stream ended with the session");
+    feedEpoch();
+    runModule();
+    expectNoKynoFrame("nothing on port 300 after the reset");
+    TEST_ASSERT_FALSE(kpModule->engineForTest().linkPolicyForTest().idleReleaseArmed());
+    Time::advanceTestMillis(IDLE_RELEASE_MS);
+    runModule();
+    Time::advanceTestMillis(IDLE_RELEASE_MS);
+    runModule();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "a factory reset never arms the idle release");
+    TEST_ASSERT_EQUAL_UINT32(0, KynoPlanGnssModule::physicalDropsForTest_);
+}
+
+/// What an S7 case may leave behind after a failed assertion.
+static void s7TearDown()
+{
+    stopLogCapture();
+    delete adminModule;
+    adminModule = nullptr;
+    rebootAtMsec = 0; // the admin factory reset schedules a reboot
+    e2eSerial = nullptr;
+    e2eStack = nullptr;
+}
+
 #elif defined(KYNOPLAN_HARNESS)
 
 void setUp(void)
@@ -2292,6 +2795,10 @@ void setup()
     RUN_TEST(test_link_control_reads_the_peer_through_the_injected_stack);
     RUN_TEST(test_released_peer_reconnect_with_a_queued_frame_is_dropped_before_the_frame);
     RUN_TEST(test_other_peer_reconnect_in_the_window_is_answered);
+    RUN_TEST(test_e2e_enroll_handshake_stream_release_and_handover);
+    RUN_TEST(test_priv1_diagnostics_never_log_identifiers);
+    RUN_TEST(test_factory_reset_over_ble_during_a_transaction);
+    RUN_TEST(test_factory_reset_over_ble_during_a_session);
 #endif
 #if defined(KYNOPLAN_HARNESS)
     const int result = UNITY_END();

@@ -50,6 +50,43 @@ uint32_t remainingUntil(uint32_t now, uint32_t deadline)
     return Throttle::deadlinePassedAt(now, deadline) ? 0 : deadline - now;
 }
 
+#if KYNOPLAN_GNSS_DIAG
+// PRIV-1: the diagnostics name states, reasons and stages only; never a hardware id, U, IRK, key, label or address.
+const char *actionName(LinkAction::Kind k)
+{
+    switch (k) {
+    case LinkAction::Kind::CANCEL_TRANSACTION:
+        return "cancel transaction";
+    case LinkAction::Kind::SESSION_ENDED:
+        return "session ended";
+    case LinkAction::Kind::DROP_LINK:
+        return "drop link";
+    default:
+        return "hold ignored";
+    }
+}
+
+const char *whyName(LinkAction::Why w)
+{
+    static const char *const names[] = {"hold before waiting_for_hold",
+                                        "released by button",
+                                        "idle",
+                                        "idle release",
+                                        "admission timeout",
+                                        "released key_id",
+                                        "released peer",
+                                        "no link",
+                                        "enrollment transaction",
+                                        "stream running"};
+    return (size_t)w < sizeof(names) / sizeof(names[0]) ? names[(size_t)w] : "?";
+}
+
+const char *txnStateName(TxnState s)
+{
+    return s == TxnState::WAITING_FOR_HOLD ? "waiting_for_hold" : s == TxnState::CHALLENGED ? "challenged" : "none";
+}
+#endif
+
 // 6.4.2 step 4: the plaintext bodies a client sends to the device.
 bool isClientBody(pb_size_t body)
 {
@@ -170,6 +207,11 @@ void ProtocolEngine::newConnection(uint32_t connGen, uint32_t now)
 
 void ProtocolEngine::onLinkEvent(LinkEvent ev, uint32_t at)
 {
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: link event %s", ev == LinkEvent::NEW_CONNECTION   ? "connected"
+                                              : ev == LinkEvent::CONFIG_RESTART ? "config restart"
+                                                                                : "closed");
+#endif
     teardownSession();
     discardPending();
     txn_.end(); // 6.2 Cancellation: not counted; CANCELLED{CONFIG_RESTART} is a MAY and not sent
@@ -197,13 +239,18 @@ void ProtocolEngine::connectLink(uint32_t at)
     PeerIdentity peer;
     if (!linkControl_ || !linkControl_->peerIdentityAtConnect(policy_.windowOpen() ? &policy_.releasedPeer() : nullptr, peer))
         peer = PeerIdentity(); // unresolvable (unbonded RPA, NO_PIN): the refusal is best effort
-    applyLink(policy_.connected(at, peer));
+    const LinkActions a = policy_.connected(at, peer);
+    crypto::secureWipe(&peer, sizeof(peer)); // may hold the released IRK; LinkPolicy keeps the only copy
+    applyLink(a);
 }
 
 void ProtocolEngine::applyLink(const LinkActions &actions)
 {
     for (uint8_t i = 0; i < actions.count; i++) {
         const LinkAction &a = actions.items[i];
+#if KYNOPLAN_GNSS_DIAG
+        LOG_DEBUG("KynoPlan GNSS: link %s (%s)", actionName(a.kind), whyName(a.why));
+#endif
         switch (a.kind) {
         case LinkAction::Kind::CANCEL_TRANSACTION:
             if (txn_.active()) {
@@ -224,6 +271,17 @@ void ProtocolEngine::applyLink(const LinkActions &actions)
             break;
         }
     }
+#if KYNOPLAN_GNSS_DIAG
+    if (policy_.windowOpen() != diagWindowOpen_) {
+        diagWindowOpen_ = policy_.windowOpen();
+        if (diagWindowOpen_)
+            LOG_DEBUG("KynoPlan GNSS: handover window open for %u ms, released key %s, released peer %s",
+                      (unsigned)RELEASE_WINDOW_MS, policy_.releasedKeyId() ? "set" : "none",
+                      policy_.releasedPeer().resolved() ? "set" : "none");
+        else
+            LOG_DEBUG("KynoPlan GNSS: handover window closed");
+    }
+#endif
 }
 
 // The link is logically gone at once (3.4): nothing more is sealed for it and its frames are discarded; the glue drops
@@ -245,6 +303,10 @@ void ProtocolEngine::syncTransaction(uint32_t now)
                                               : TxnState::NONE;
     if (state == fedTxnState_ && (state == TxnState::NONE || txn_.generation() == fedTxnGeneration_))
         return; // no transaction then and now: an end's new generation changes nothing
+#if KYNOPLAN_GNSS_DIAG
+    if (state != fedTxnState_)
+        LOG_DEBUG("KynoPlan GNSS: enrollment transaction %s -> %s", txnStateName(fedTxnState_), txnStateName(state));
+#endif
     fedTxnState_ = state;
     fedTxnGeneration_ = txn_.generation();
     uint8_t candidate[KEY_ID_BYTES];
@@ -315,11 +377,15 @@ void ProtocolEngine::applyFactoryReset()
     if (factoryResetSeen_ || !EnrollmentStore::factoryResetLatched())
         return;
     factoryResetSeen_ = true; // the latch holds until reboot
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: factory reset applied (transaction %d, session %d)", (int)txn_.active(), (int)live_);
+#endif
     if (txn_.active())
         cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_FACTORY_RESET); // 6.5, while the link is up
     store_.applyFactoryReset();
     cooldown_.clear(); // 6.5
     teardownSession();
+    policy_.factoryReset(); // before syncSession() sees the ended session: a reset never arms the idle release (3.4 (a))
     discardPending();
     signals_.stop();
 }
@@ -363,6 +429,7 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint
         if (policy_.linkUp() && linkControl_ && !linkControl_->bondedIdentityNow(peer))
             peer = PeerIdentity();
         const LinkActions a = policy_.hold(now, peer);
+        crypto::secureWipe(&peer, sizeof(peer)); // the bond's IRK: LinkPolicy keeps the released copy only
         if (holdCommits(a) && txn_.established()) {
             arbiter_.claim();
             commitHold(now);
@@ -385,6 +452,9 @@ void ProtocolEngine::expireTransaction(uint32_t now)
 
 void ProtocolEngine::cancelTransaction(kynoplan_gnss_v1_CancelReason reason)
 {
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: enrollment cancelled, reason %d", (int)reason);
+#endif
     startPlain(0, kynoplan_gnss_v1_Frame_enroll_status_tag);
     tx_.body.enroll_status.transaction_id = txn_.id();
     tx_.body.enroll_status.state = kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED;
@@ -395,6 +465,9 @@ void ProtocolEngine::cancelTransaction(kynoplan_gnss_v1_CancelReason reason)
 
 void ProtocolEngine::failHold(kynoplan_gnss_v1_ErrorCode code, uint32_t now)
 {
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: enrollment HOLD failed, error %d", (int)code);
+#endif
     startPlain(0, kynoplan_gnss_v1_Frame_enroll_result_tag);
     tx_.body.enroll_result.transaction_id = txn_.id();
     tx_.body.enroll_result.error = code;
@@ -437,6 +510,9 @@ void ProtocolEngine::commitHold(uint32_t now)
         return;
     }
     cooldown_.clear(); // 7.4: a successful enrollment resets the counter and the cooldown
+#if KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: enrollment committed, %u of %u slots", (unsigned)store_.slotsUsed(), (unsigned)ENROLLMENT_SLOTS);
+#endif
     signals_.play(Signal::SUCCESS, now);
     startPlain(0, kynoplan_gnss_v1_Frame_enroll_result_tag);
     kynoplan_gnss_v1_EnrollResult &r = tx_.body.enroll_result;
@@ -531,6 +607,10 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
         handlePlain(now);
     }
     crypto::secureWipe(&rx_, sizeof(rx_));
+#if KYNOPLAN_GNSS_DIAG
+    if (stage_ != RejectStage::NONE)
+        LOG_DEBUG("KynoPlan GNSS: frame refused at %s", rejectStageName(stage_));
+#endif
     syncTransaction(now);
     syncSession(now);
 }

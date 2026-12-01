@@ -43,7 +43,9 @@
 // StreamStatus would have used; the wire path of the stream rule is test_kynoplan_v1_enroll's rule 2 cases). Plus, in
 // the engine: CONNECTED of the released peer with a frame queued drops before the frame; a real ClientHello/ClientAuth
 // admits inside the window; a CLOSED then want_config on the same connection keeps the link and its admission deadline;
-// poll()'s due time includes the admission and idle-release deadlines.
+// poll()'s due time includes the admission and idle-release deadlines. Stage S7: a factory reset that ends the session
+// does not arm the idle release (SPEC 3.4 (a) is exhaustive, contract #46) and ends LinkPolicy's stream; the engine's
+// own peer-identity copies (CONNECTED, HOLD) are wiped before the actions run (the IRK stays in RAM in LinkPolicy only).
 //
 // Regressions guarded: rule order swapped, the stream checked at the press edge, the transaction checked at the tick,
 // a released key from an ended session, a candidate key winning over a live session's, admission counted from the
@@ -76,7 +78,10 @@ using Kind = LinkAction::Kind;
 using Why = LinkAction::Why;
 
 void setUp(void) {}
-void tearDown(void) {}
+void tearDown(void)
+{
+    EnrollmentStore::clearFactoryResetLatchForTest(); // the factory-reset cases latch it (static)
+}
 
 static const size_t TRACE_COUNT = sizeof(V1_RELEASE_TRACES) / sizeof(V1_RELEASE_TRACES[0]);
 static const size_t STEP_COUNT = sizeof(V1_RELEASE_STEPS) / sizeof(V1_RELEASE_STEPS[0]);
@@ -579,23 +584,41 @@ struct NoSignals : SignalOutput {
 
 // The BLE link as the fixture's peers are: the identity at CONNECTED is the step's, the bond at the HOLD the current
 // link's (what the glue reads from the bond).
+// checkWipe (S7, IRK hygiene): the engine's identity object it filled is remembered, and at the drop that follows inside
+// the same call (that object is still alive in the caller's frame) the fake records whether it was wiped to zero.
 struct FakeLink : LinkControl {
     EffectLog *log = nullptr;
     PeerIdentity atConnect;
     PeerIdentity bonded;
     int connectLooks = 0;
+    bool checkWipe = false;
+    const PeerIdentity *filled = nullptr;
+    std::vector<bool> wipedAtDrop;
     bool peerIdentityAtConnect(const PeerIdentity *, PeerIdentity &out) override
     {
         connectLooks++;
         out = atConnect;
+        filled = checkWipe ? &out : nullptr;
         return atConnect.resolved();
     }
     bool bondedIdentityNow(PeerIdentity &out) override
     {
         out = bonded;
+        filled = checkWipe ? &out : nullptr;
         return bonded.resolved();
     }
-    void requestDrop() override { log->push_back("drop"); }
+    void requestDrop() override
+    {
+        log->push_back("drop");
+        if (checkWipe && filled) {
+            const uint8_t *p = reinterpret_cast<const uint8_t *>(filled);
+            bool zero = true;
+            for (size_t i = 0; i < sizeof(PeerIdentity); i++)
+                zero = zero && p[i] == 0;
+            wipedAtDrop.push_back(zero);
+        }
+        filled = nullptr;
+    }
 };
 
 // device_identity with the given phones enrolled, an engine with every fake wired.
@@ -1208,6 +1231,125 @@ static void test_engine_poll_due_time_includes_admission_and_idle_release(void)
     TEST_ASSERT_EQUAL_UINT32(2000, idle.engine->poll(60000, false, 0));
 }
 
+// A's live session (s1 of trace 0) on a link with identity `p`, from t; the client side of the channel in cl.
+static void sessionOnLink(EngineRig &rig, uint32_t t, const PeerIdentity &p, SecureChannel &cl)
+{
+    const KpV1ReleaseSession &s1 = V1_RELEASE_SESSIONS[V1_RELEASE_TRACES[0].firstSession];
+    rig.connect(t, p);
+    TEST_ASSERT_TRUE(cl.begin(s1.sessionId, s1.negotiatedVersion, s1.kC2d.data, s1.kD2c.data, SecureChannel::Role::CLIENT));
+    uint8_t a[KEY_ID_BYTES];
+    shortKeyId(v1Key("client_static").publicKey.data, a);
+    TEST_ASSERT_TRUE(rig.engine->establishSessionForTest(s1.sessionId, s1.negotiatedVersion, s1.kC2d.data, s1.kD2c.data, a, 22,
+                                                         rig.conn, t + 500));
+}
+
+// SPEC 3.4 (a), agreed with Android (contract issue #46): the idle release's trigger list (EndSession, the idle
+// timeout, the counter limit, 3 envelope failures, own-key revoke) is exhaustive, so a factory reset that ends the live
+// session does NOT arm it: the stock link stays past +60 000. The reset also ends the stream for rule 2 (a HOLD after a
+// reset during a stream releases the link), and an idle release armed before the reset by an EndSession still fires
+// (the reset neither arms nor cancels). Control: an EndSession on the same rig shape arms it. Kills an engine that lets
+// syncSession() report the reset's teardown to LinkPolicy as a session end (S5b behaviour) and a reset that leaves
+// LinkPolicy's stream flag set.
+static void test_engine_factory_reset_does_not_arm_the_idle_release(void)
+{
+    {
+        EngineRig rig({&v1Key("client_static")});
+        SecureChannel cl;
+        sessionOnLink(rig, 1000, PEER_A, cl);
+        EnrollmentStore::latchFactoryResetForTest(); // NodeDB::factoryReset() from any task
+        rig.engine->poll(2000, false, 0);
+        TEST_ASSERT_FALSE_MESSAGE(rig.engine->sessionLive(), "the reset ends the session (6.5)");
+        TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
+        TEST_ASSERT_NULL_MESSAGE(rig.engine->linkPolicyForTest().sessionKeyId(), "LinkPolicy knows the session is over");
+        TEST_ASSERT_FALSE_MESSAGE(rig.engine->linkPolicyForTest().idleReleaseArmed(), "a factory reset arms no idle release");
+        EffectLog l;
+        std::vector<Bytes> sent;
+        rig.take(l, sent);
+        rig.engine->poll(2000 + IDLE_RELEASE_MS, false, 0);
+        rig.engine->poll(2000 + 2 * IDLE_RELEASE_MS, false, 0);
+        rig.take(l, sent);
+        TEST_ASSERT_TRUE_MESSAGE(l.empty(), "the link is never idle-released after a reset");
+        TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+    {
+        EngineRig rig({&v1Key("client_static")});
+        SecureChannel cl;
+        sessionOnLink(rig, 1000, PEER_A, cl);
+        rig.engine->setStreamForTest(true, 1600);
+        EnrollmentStore::latchFactoryResetForTest();
+        rig.engine->poll(2000, false, 0);
+        EffectLog l;
+        std::vector<Bytes> sent;
+        rig.take(l, sent);
+        rig.engine->onButton(true, 3000);
+        rig.engine->onButton(true, 4000);
+        rig.engine->onButton(false, 4000);
+        rig.take(l, sent);
+        const EffectLog want = {"drop"};
+        TEST_ASSERT_TRUE_MESSAGE(l == want, "the reset ended the stream: a HOLD releases (rule 3, no session left)");
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+    {
+        EngineRig rig({&v1Key("client_static")});
+        SecureChannel cl;
+        sessionOnLink(rig, 1000, PEER_A, cl);
+        rig.frame(sealed(cl, kynoplan_gnss_v1_SecureMessage_end_session_tag, 60), 2000);
+        TEST_ASSERT_TRUE_MESSAGE(rig.engine->linkPolicyForTest().idleReleaseArmed(), "control: EndSession arms it");
+        EnrollmentStore::latchFactoryResetForTest();
+        rig.engine->poll(3000, false, 0);
+        TEST_ASSERT_TRUE_MESSAGE(rig.engine->linkPolicyForTest().idleReleaseArmed(), "the reset does not cancel it");
+        EffectLog l;
+        std::vector<Bytes> sent;
+        rig.take(l, sent);
+        rig.engine->poll(2000 + IDLE_RELEASE_MS, false, 0);
+        rig.take(l, sent);
+        const EffectLog want = {"drop"};
+        TEST_ASSERT_TRUE_MESSAGE(l == want, "the EndSession's idle release still fires at +60 000");
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+}
+
+// A bonded peer identity with a distinctive IRK (identity address, then 16 IRK bytes), as BondIdentity packs it.
+static PeerIdentity peerWithIrk()
+{
+    uint8_t b[23] = {0x00, 0xa6, 0x15, 0x2c, 0x7e, 0x91, 0x3d};
+    for (uint8_t i = 0; i < 16; i++)
+        b[7 + i] = (uint8_t)(0x5a ^ (i * 37 + 11));
+    PeerIdentity p;
+    TEST_ASSERT_TRUE(p.set(b, sizeof(b)));
+    return p;
+}
+
+// S6b open item (a), RAM-only rule for the IRK (BondIdentity.h): the engine's own copy of a peer identity - the one
+// LinkControl fills at CONNECTED (with a resolved RPA that is the released identity, IRK included) and the one read from
+// the bond at the HOLD - is wiped with crypto::secureWipe() before the actions run, so at the drop it is already zero;
+// LinkPolicy keeps the one released copy for the window. The fake records the engine's object and inspects it inside
+// requestDrop(), while the engine's frame is still live. Kills a missing wipe at either site (connectLink(), the HOLD
+// path in onButton()); the released copy itself is checked so the wipe cannot be satisfied by never reading the bond.
+static void test_engine_wipes_its_peer_identity_copies(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    const PeerIdentity a = peerWithIrk();
+    SecureChannel cl;
+    sessionOnLink(rig, 1000, a, cl);
+    rig.link.checkWipe = true;
+    rig.engine->onButton(true, 4000);
+    rig.engine->onButton(true, 5000); // the HOLD tick: the bond read, then the release
+    rig.link.checkWipe = false;
+    rig.engine->onButton(false, 5000);
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().releasedPeer().sameAs(a));
+    TEST_ASSERT_EQUAL_MESSAGE(1, rig.link.wipedAtDrop.size(), "the HOLD released the link");
+    TEST_ASSERT_TRUE_MESSAGE(rig.link.wipedAtDrop[0], "the HOLD path's identity copy is wiped before the drop");
+
+    rig.link.checkWipe = true;
+    rig.connect(6000, a); // A again: refused at CONNECTED
+    rig.link.checkWipe = false;
+    TEST_ASSERT_TRUE(rig.engine->linkDroppedForTest());
+    TEST_ASSERT_EQUAL_MESSAGE(2, rig.link.wipedAtDrop.size(), "the released peer was refused at CONNECTED");
+    TEST_ASSERT_TRUE_MESSAGE(rig.link.wipedAtDrop[1], "connectLink()'s identity copy is wiped before the drop");
+}
+
 // ---- edges and orderings the traces do not discriminate
 
 // A releasing HOLD from a live session at t (A's link, A's key).
@@ -1435,6 +1577,8 @@ void setup()
     RUN_TEST(test_engine_real_client_auth_admits_inside_the_window);
     RUN_TEST(test_engine_close_then_config_restart_keeps_the_link);
     RUN_TEST(test_engine_poll_due_time_includes_admission_and_idle_release);
+    RUN_TEST(test_engine_factory_reset_does_not_arm_the_idle_release);
+    RUN_TEST(test_engine_wipes_its_peer_identity_copies);
     RUN_TEST(test_window_ends_at_exactly_120000_after_the_hold);
     RUN_TEST(test_hold_with_no_link_opens_no_window);
     RUN_TEST(test_session_ended_before_hold_releases_no_key);
