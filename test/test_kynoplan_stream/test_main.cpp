@@ -1382,7 +1382,7 @@ static void test_session_end_interrupts_stream_without_stopped(void)
     advance(1000);
     feedEpoch(fixEpoch(NOON_MS + 1000));
     TEST_ASSERT_TRUE(rig->engine.stream().hasPending());
-    rig->engine.onLinkEvent(true);
+    rig->engine.onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION);
     expectNothingSent();
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
     TEST_ASSERT_FALSE(rig->engine.stream().hasPending());
@@ -1408,7 +1408,7 @@ static void test_session_end_interrupts_stream_without_stopped(void)
     TEST_ASSERT_EQUAL_UINT32(1, s.epoch_counter);
     TEST_ASSERT_EQUAL_UINT32(0, s.dropped_total);
 
-    rig->engine.onLinkEvent(false); // a config restart ends it as well
+    rig->engine.onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART); // a config restart ends it as well
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
     TEST_ASSERT_FALSE(rig->engine.wantsReceiverAwake());
 }
@@ -1441,14 +1441,15 @@ static void test_start_under_ended_session_keys_dropped_silently(void)
                                      request(msgOf(kynoplan_gnss_v1_SecureMessage_end_session_tag)).which_body);
             break;
         case LINK_CLOSED:
-            rig->engine.onLinkEvent(true);
+            rig->engine.onLinkEvent(ProtocolEngine::LinkEvent::CLOSED);
             break;
         case CONFIG_RESTART:
-            rig->engine.onLinkEvent(false);
+            rig->engine.onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART);
             break;
         case TIMEOUT:
             advance(SESSION_TIMEOUT_MS + 1);
-            rig->engine.poll(); // the timeout ends the session before any heartbeat
+            rig->engine.poll(); // the timeout ends the session before any heartbeat, with SessionEnded{IDLE} (8.8)
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_ended_tag, openNext().which_body);
             break;
         }
         expectNothingSent();

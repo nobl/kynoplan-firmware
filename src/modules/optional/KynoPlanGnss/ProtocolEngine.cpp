@@ -144,25 +144,29 @@ bool ProtocolEngine::acceptsAuthRequests()
            a != kynoplan_gnss_v1_Availability_AVAILABILITY_REBROADCAST_MODE;
 }
 
+void ProtocolEngine::resetHelloThrottles()
+{
+    helloFailures_ = 0;
+    helloSpaced_ = false;
+}
+
 void ProtocolEngine::newConnection(uint32_t connGen)
 {
     teardownSession();
     discardPending();
-    helloFailures_ = 0;
-    helloSpaced_ = false;
+    resetHelloThrottles();
     connGen_ = connGen;
     haveConnGen_ = true;
 }
 
-void ProtocolEngine::onLinkEvent(bool newConnection)
+void ProtocolEngine::onLinkEvent(LinkEvent ev)
 {
     teardownSession();
     discardPending();
-    if (newConnection) {
-        helloFailures_ = 0;
-        helloSpaced_ = false;
+    if (ev != LinkEvent::CLOSED)
+        resetHelloThrottles();
+    if (ev == LinkEvent::NEW_CONNECTION)
         haveConnGen_ = false;
-    }
 }
 
 void ProtocolEngine::discardPending()
@@ -191,8 +195,13 @@ void ProtocolEngine::expireTimers(uint32_t now)
         helloFailures_++; // SPEC 5: an expired handshake counts as a failure
         discardPending();
     }
-    if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_))
+    if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_)) {
+        out_ = kynoplan_gnss_v1_SecureMessage_init_zero; // request_id 0: a push, the session's last envelope
+        out_.which_body = kynoplan_gnss_v1_SecureMessage_session_ended_tag;
+        out_.body.session_ended.reason = kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE;
+        sendSecure();
         teardownSession();
+    }
     if (helloSpaced_ && now - helloAtMs_ >= HELLO_MIN_INTERVAL_MS)
         helloSpaced_ = false; // elapsed form: no idle time reads as a spacing still running (7.4)
 }
@@ -214,12 +223,12 @@ bool ProtocolEngine::onButton(bool, uint32_t)
     return false;
 }
 
-uint32_t ProtocolEngine::poll()
+uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
 {
     applyFactoryReset();
-    uint32_t now = clock_.nowMs();
     const uint32_t retryIn = retryLoad(now);
-    expireTimers(now);
+    // A queued frame is judged at its arrival: no timer may fire past it first (wrap-safe min).
+    expireTimers(frameQueued && !Throttle::deadlinePassedAt(oldestIngressMs, now) ? oldestIngressMs : now);
     store_.tick(clock_.uptimeS());
     uint32_t next = signals_.update(now);
     next = next < POLL_IDLE_MS ? next : POLL_IDLE_MS;
@@ -249,12 +258,11 @@ uint32_t ProtocolEngine::poll()
     return next;
 }
 
-void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen)
+void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t now)
 {
     applyFactoryReset();
     if (!haveConnGen_ || connGen != connGen_)
         newConnection(connGen);
-    uint32_t now = clock_.nowMs();
     expireTimers(now);
     stage_ = RejectStage::NONE;
     RejectStage why = RejectStage::NONE;
@@ -392,7 +400,7 @@ void ProtocolEngine::handleHello(uint32_t now)
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
     }
-    // The throttles come before the point validation, and a failed validation starts the spacing (7.1, 7.4).
+    // The throttles come before the point validation; a refused point is no accepted Hello, so no spacing (7.1, 10.4).
     if (helloFailures_ >= HANDSHAKE_FAILURES_MAX) {
         stage_ = RejectStage::RATE_LIMIT;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED); // no retry_after_ms: reconnect required (7.4)
@@ -409,8 +417,6 @@ void ProtocolEngine::handleHello(uint32_t now)
     }
     if (!crypto::p256PublicKeyValid(hello.client_ephemeral_key.bytes, PUBLIC_KEY_BYTES)) {
         stage_ = RejectStage::VALIDATE_POINT;
-        helloSpaced_ = true; // each point check costs CC310 time: one per 2 s, not counted as a failure
-        helloAtMs_ = now;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
     }
@@ -498,14 +504,11 @@ void ProtocolEngine::handleAuth(uint32_t now)
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
     }
-    // Nothing pending (never, or already expired and counted by expireTimers()): no attempt to count.
-    if (!pending_.active) {
+    // Nothing pending (never, or already expired and counted by expireTimers()) or another session_id (a replaced
+    // handshake): neither discards nor counts against the pending one (7.1).
+    if (!pending_.active || auth.session_id != pending_.sessionId) {
         stage_ = RejectStage::HANDSHAKE_STATE;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED);
-        return;
-    }
-    if (auth.session_id != pending_.sessionId) {
-        countHandshakeFailure(rid, RejectStage::HANDSHAKE_STATE);
         return;
     }
     const EnrollmentSlot *slot = store_.find(pending_.keyId);

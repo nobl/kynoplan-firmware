@@ -15,7 +15,8 @@
 //    version 1 too); an undecodable frame gets Error{MALFORMED} with request_id 0, a decoded frame with a bad field
 //    length gets it with its own request_id; no body, a reserved v0 enrollment number (14-17, 22) or a device->client
 //    body gets UNSUPPORTED_MESSAGE at stage body, a received Error gets nothing; a secure frame without a session is
-//    dropped silently; nothing is ever sent unprompted outside a session (no expiry or timeout message). Unhealthy
+//    dropped silently; nothing is ever sent unprompted outside a session (no handshake expiry message; the session
+//    timeout's only frame is SessionEnded{IDLE}, sealed in that session before its teardown, SPEC 8.8). Unhealthy
 //    (begin() failed or never ran) or REBROADCAST_MODE refuse Hello, Auth, EnrollBegin and EnrollProof with
 //    ERROR_UNAVAILABLE; NO_GNSS still allows a session;
 //  - SPEC 6.4.2 EnrollBegin / EnrollProof without an enrollment transaction (none exists in this stage): a missing
@@ -28,22 +29,23 @@
 //  - poll() asks for 10 s when nothing is due (the EnrollmentStore tick step, no 1 Hz idle wake), otherwise the nearest
 //    handshake or session deadline;
 //  - SPEC 7.1 / 7.4 handshake throttles, per BLE connection: the rate limits are checked before the point validation, so
-//    an invalid-point Hello inside the spacing or after three failures is RATE_LIMITED unvalidated; a Hello whose point
-//    fails validation gets MALFORMED and starts the 2 s spacing like a challenged one (the CC310 point check is the
-//    costly step, so repeated invalid points are validated at most once per 2 s), but is not counted as a failure and
-//    leaves a pending handshake alone; a Hello with a missing or wrong-length field (no crypto) changes nothing, not
-//    even the spacing; the 2 s spacing is measured from the last challenged or point-refused Hello, so no idle time
-//    (2^31 ms and more) leaves it stuck; a second Hello within 2 s gets RATE_LIMITED with the exact remaining wait and
-//    leaves the pending handshake alone; a new Hello replaces the pending one without counting a failure; three
-//    failures (bad signature, unknown key, no or other pending handshake, 10 s expiry) make every further Hello
-//    RATE_LIMITED with no retry_after_ms until the connection closes - a config restart (onLinkEvent(false)) keeps
-//    the count, a close (onLinkEvent(true)) or a new connection generation clears it;
+//    an invalid-point Hello inside the spacing or after three failures is RATE_LIMITED unvalidated; a malformed Hello
+//    (missing or wrong-length field, invalid point) gets MALFORMED and changes nothing, not even the 2 s spacing (7.1 /
+//    10.4: the spacing runs from the accepted Hello; the phase-4 invalid-point spacing is reverted) and is not counted;
+//    the 2 s spacing is measured from the last challenged Hello, so no idle time (2^31 ms and more) leaves it stuck; a
+//    second Hello within 2 s gets RATE_LIMITED with the exact remaining wait and leaves the pending handshake alone; a
+//    new Hello replaces the pending one without counting a failure; a ClientAuth with nothing pending or for another
+//    (replaced) session_id gets AUTH_FAILED and neither discards nor counts against the pending handshake (7.1); three
+//    failures (bad signature, unknown key, 10 s expiry) make every further Hello RATE_LIMITED with no
+//    retry_after_ms - a close alone (LinkEvent::CLOSED, a ToRadio disconnect) keeps the count and the spacing, a
+//    config restart (3.4) or a new connection (event or generation) clears both;
 //  - SPEC 7.1 unknown key_id: still challenged, and ClientAuth still costs exactly one verification - against the
 //    fixed dummy key - before AUTH_FAILED, even when the signature is valid for the dummy key;
 //  - SPEC 7.1/8.5 the 10 s handshake window ([0, 9999] ms accepted, 10000 refused) and SessionEstablished sealed with
 //    d2c counter 1, echoing the ClientAuth request_id, under keys the client derives on its own;
 //  - SPEC 5 / 8.3 / 8.4 / 9.7 session lifecycle: 30 s without a valid client envelope ends it (a valid envelope at
-//    29 999 ms restarts the 30 s), as do EndSession (Ack sealed first), a link event, three consecutive envelope
+//    29 999 ms restarts the 30 s; the timeout seals SessionEnded{IDLE}, request_id 0, as the session's last envelope),
+//    as do EndSession (Ack sealed first), a link event (no SessionEnded), three consecutive envelope
 //    failures and counter exhaustion (no frame sent); afterwards the old envelopes are dropped silently and neither
 //    keys nor TH nor the ephemeral private key remain in the engine. A replacing handshake keeps nothing of the old
 //    session: its envelopes, failure count and retransmit cache are gone. A new Hello never touches the live session;
@@ -66,11 +68,12 @@
 // check moved before the version (a v0 client then gets MALFORMED instead of the range); a reserved v0 enrollment body
 // treated as known; an enrollment request that stores, counts a failure or disturbs a session or handshake before a
 // transaction exists; the request_id of a garbled frame echoed; an Error answered (ping-pong); a
-// missing-field or rate-limited Hello moving the throttle, a malformed Hello killing the pending handshake, an
-// invalid-point Hello leaving the spacing unstarted (an unlimited stream of CC310 point checks) or counted as a
-// failure (three bad points would lock the connection); the 2 s window off by one or
+// malformed or rate-limited Hello moving the throttle or killing the pending handshake, an invalid-point Hello starting
+// the spacing again or counted as a failure (three bad points would lock the connection); the 2 s window off by one or
 // without retry_after_ms; a superseded Hello counted (three retries would lock the connection); a config restart
-// clearing the failure throttle (a client could reset it with want_config) or a close keeping it; the unknown-key path
+// keeping the throttles (contrary to fixture config_restart_ends_session_and_throttles), a close alone clearing them
+// (DEF-101), or a new connection keeping them; a session timeout without SessionEnded{IDLE}, with it sealed after the
+// teardown (never sent) or under another counter, or a SessionEnded on a link event; the unknown-key path
 // skipping the verification (a timing oracle for enrollment) or trusting its result; the 10 s or 30 s boundary off by
 // one or not wrap-safe; a session that survives its 3rd failure or counter exhaustion with its keys; a retransmitted
 // Revoke/Rotate executed twice; the retransmit cache, the failure count or old keys surviving into the next session; a
@@ -508,6 +511,18 @@ SecureMessage request(PeerClient &cl, const SecureMessage &m, uint64_t *counter 
     return r;
 }
 
+// SPEC 8.8: the idle timeout's notice, a push sealed in the session under d2c counter `counter`, then nothing more.
+void expectSessionEndedIdle(PeerClient &cl, uint64_t counter)
+{
+    uint64_t got = 0;
+    SecureMessage m = openResponse(cl, &got);
+    TEST_ASSERT_EQUAL_UINT64(counter, got);
+    TEST_ASSERT_EQUAL_UINT32(0, m.request_id);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_ended_tag, m.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE, m.body.session_ended.reason);
+    expectNothingSent();
+}
+
 void expectAck(const SecureMessage &r)
 {
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag, r.which_body);
@@ -566,15 +581,16 @@ bool engineHolds(const void *needle, size_t n)
     return false;
 }
 
-// Ends the pending handshake of cl with one counted failure (no pending session id matches 0).
+// Ends the pending handshake of cl with one counted failure: a bad signature on the pending handshake (7.1, 7.4).
 void failOnce(PeerClient &cl, uint32_t rid)
 {
     Frame f = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, rid);
-    f.body.client_auth.session_id = cl.sessionId ^ 0x5a5a5a5a;
+    f.body.client_auth.session_id = cl.sessionId;
     f.body.client_auth.client_signature.size = 64;
     memset(f.body.client_auth.client_signature.bytes, 0x11, 64);
     feed(encode(f));
     expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, rid);
+    TEST_ASSERT_EQUAL_STRING("verify_signature", rejectStageName(rig->engine.lastRejectStage()));
 }
 
 void advance(uint32_t ms)
@@ -879,8 +895,9 @@ static void test_secure_frame_without_session_dropped_silently(void)
     TEST_ASSERT_EQUAL_STRING("session_check", stage());
 }
 
-// Nothing unsolicited outside a session (3.8): neither the handshake expiry nor the session timeout sends anything.
-static void test_nothing_sent_unprompted_by_timers(void)
+// Nothing unsolicited outside a session (3.8): the handshake expiry sends nothing; the only timer frame is the session
+// timeout's SessionEnded{IDLE} (8.8), sealed in that session (d2c counter 2 after SessionEstablished) before its keys go.
+static void test_timers_send_only_sessionEnded_idle_in_the_session(void)
 {
     PeerClient a, b;
     enroll(a.key);
@@ -894,7 +911,7 @@ static void test_nothing_sent_unprompted_by_timers(void)
     }
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
-    expectNothingSent();
+    expectSessionEndedIdle(a, 2);
 }
 
 static void test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gnss_allows(void)
@@ -1082,7 +1099,7 @@ static void test_factory_reset_tears_down_session_stream_and_handshake_on_next_p
 
 // ---- handshake
 
-static void test_hello_missing_field_or_invalid_point_malformed_pending_kept_point_starts_spacing(void)
+static void test_hello_missing_field_or_invalid_point_malformed_without_state_change(void)
 {
     PeerClient cl;
     enroll(cl.key);
@@ -1095,7 +1112,7 @@ static void test_hello_missing_field_or_invalid_point_malformed_pending_kept_poi
     feed(encode(missing));
     expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 51);
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
-    // A pending handshake survives a malformed Hello, and a missing field does not start the 2 s spacing.
+    // A pending handshake survives a malformed Hello (missing field or refused point).
     hello(cl, 52);
     uint32_t sid = cl.sessionId;
     advance(HELLO_MIN_INTERVAL_MS);
@@ -1155,34 +1172,52 @@ static void test_new_hello_replaces_pending_without_counting_a_failure(void)
     feed(authFrame(old, 70));
     expectError(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, 70);
     TEST_ASSERT_EQUAL_STRING("handshake_state", stage());
+    // 7.1: a ClientAuth for a replaced handshake neither discards nor counts against the pending one.
+    TEST_ASSERT_TRUE(rig->engine.handshakePending());
+    TEST_ASSERT_EQUAL_UINT32(0, rig->engine.helloFailuresForTest());
     advance(HELLO_MIN_INTERVAL_MS);
     connect(cl);
 }
 
-static void test_three_failures_lock_hello_without_retry_after_config_restart_keeps_close_clears(void)
+// SPEC 3.4 / 7.4 (fixture config_restart_ends_session_and_throttles): a close without a new connection or config
+// restart (a ToRadio disconnect) keeps the count and the spacing (DEF-101); a config restart and a new connection clear
+// both.
+static void test_three_failures_lock_hello_without_retry_after_close_keeps_config_restart_and_connection_clear(void)
 {
-    PeerClient cl;
-    enroll(cl.key);
-    for (int i = 0; i < 3; i++) {
-        hello(cl, 80 + i);
-        failOnce(cl, 90 + i);
-        if (i == 1)
-            rig->engine.onLinkEvent(false); // config restart: keeps the count
-        advance(HELLO_MIN_INTERVAL_MS);
-    }
-    feed(helloFrame(cl, 99));
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 99, 0);
-    rig->engine.onLinkEvent(false);
-    advance(60000);
-    feed(helloFrame(cl, 100));
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 100, 0);
-    TEST_ASSERT_FALSE(rig->engine.handshakePending());
-    // Discovery is never rate-limited.
-    feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 101)));
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, take().which_body);
+    using LE = ProtocolEngine::LinkEvent;
+    for (LE clears : {LE::CONFIG_RESTART, LE::NEW_CONNECTION}) {
+        freshRig();
+        PeerClient cl;
+        enroll(cl.key);
+        for (int i = 0; i < 3; i++) {
+            hello(cl, 80 + i);
+            failOnce(cl, 90 + i);
+            if (i == 1)
+                rig->engine.onLinkEvent(LE::CLOSED); // a close alone: keeps the count
+            advance(HELLO_MIN_INTERVAL_MS);
+        }
+        feed(helloFrame(cl, 99));
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 99, 0);
+        rig->engine.onLinkEvent(LE::CLOSED);
+        advance(60000);
+        feed(helloFrame(cl, 100));
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 100, 0);
+        TEST_ASSERT_FALSE(rig->engine.handshakePending());
+        // Discovery is never rate-limited.
+        feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 101)));
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, take().which_body);
 
-    rig->engine.onLinkEvent(true); // close: the next connection starts clean
-    connect(cl);
+        // The spacing of an accepted Hello also survives a close, and goes with the count.
+        rig->engine.onLinkEvent(clears);
+        TEST_ASSERT_EQUAL_UINT32(0, rig->engine.helloFailuresForTest());
+        hello(cl, 102);
+        advance(1);
+        rig->engine.onLinkEvent(LE::CLOSED);
+        feed(helloFrame(cl, 103));
+        expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 103, HELLO_MIN_INTERVAL_MS - 1);
+        rig->engine.onLinkEvent(clears);
+        connect(cl); // 1 ms after the accepted Hello: the spacing went with the restart
+    }
 }
 
 // Two failures stay below the limit; a new connection generation (without the close event) also starts clean.
@@ -1263,7 +1298,7 @@ static void test_unknown_key_challenged_verifies_dummy_then_auth_failed(void)
 
     // The enrolled key costs the same single verification, against its own key.
     advance(HELLO_MIN_INTERVAL_MS);
-    rig->engine.onLinkEvent(true);
+    rig->engine.onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION);
     before = rig->engine.clientVerifiesForTest();
     connect(other);
     TEST_ASSERT_EQUAL_UINT32(before + 1, rig->engine.clientVerifiesForTest());
@@ -1352,6 +1387,7 @@ static void test_session_ends_30s_after_last_valid_envelope(void)
     advance(1);
     rig->engine.poll();
     TEST_ASSERT_FALSE(rig->engine.sessionLive());
+    expectSessionEndedIdle(cl, 3); // after SessionEstablished (1) and the Ack (2)
     send(cl, keepAlive(3));
     expectNothingSent();
     TEST_ASSERT_EQUAL_STRING("session_check", stage());
@@ -1398,10 +1434,11 @@ static void test_endSession_acks_first_then_tears_down_and_wipes(void)
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionState_SESSION_STATE_NONE, sessionState());
 }
 
+// Every link event ends the session and the pending handshake without a SessionEnded (8.8: IDLE only at the timeout).
 static void test_link_events_end_session_and_pending_handshake(void)
 {
-    const bool closes[] = {false, true};
-    for (bool closed : closes) {
+    using LE = ProtocolEngine::LinkEvent;
+    for (LE ev : {LE::CLOSED, LE::CONFIG_RESTART, LE::NEW_CONNECTION}) {
         freshRig();
         PeerClient a, b;
         enroll(a.key);
@@ -1409,7 +1446,8 @@ static void test_link_events_end_session_and_pending_handshake(void)
         connect(a);
         advance(HELLO_MIN_INTERVAL_MS);
         hello(b);
-        rig->engine.onLinkEvent(closed);
+        rig->engine.onLinkEvent(ev);
+        expectNothingSent();
         TEST_ASSERT_FALSE(rig->engine.sessionLive());
         TEST_ASSERT_FALSE(rig->engine.handshakePending());
         TEST_ASSERT_FALSE(engineHolds(a.kD2c, 16));
@@ -1728,7 +1766,7 @@ static void test_hello_spacing_not_stuck_after_2_31_ms_idle(void)
 
 // SPEC 7.4/7.5: the Hello rate limits come before the point validation: inside the 2 s spacing and after three failures
 // an invalid-point Hello gets RATE_LIMITED (stage rate_limit) unvalidated, exactly as a valid one would, and leaves the
-// pending handshake alone. That alone does not bound the point checks; the next case covers the spacing they start.
+// pending handshake alone.
 static void test_hello_rate_limits_checked_before_point_validation(void)
 {
     PeerClient cl, bad;
@@ -1751,7 +1789,6 @@ static void test_hello_rate_limits_checked_before_point_validation(void)
     feed(offCurve); // outside the limits the point is validated
     expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
     TEST_ASSERT_EQUAL_STRING("validate_point", stage());
-    advance(HELLO_MIN_INTERVAL_MS); // the refused point started the spacing
     for (int i = 0; i < 3; i++) {
         hello(cl, 10 + i);
         failOnce(cl, 20 + i);
@@ -1762,13 +1799,12 @@ static void test_hello_rate_limits_checked_before_point_validation(void)
     TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
 }
 
-// SPEC 7.1/7.4: a Hello whose point fails validation starts the 2 s spacing, so a client streaming invalid points gets
-// at most one CC310 point check per 2 s: each refused point makes every Hello in the next 2 s RATE_LIMITED (with the
-// exact remaining wait) unvalidated, a valid one included. It is not a handshake failure (SPEC 5 counts only ClientAuth
-// failures and expiry): after three refused points a valid Hello is still challenged and the session established.
-// Regression guarded: an invalid-point Hello leaving the spacing unstarted (an unlimited stream of CC310 point checks),
-// or counted as a failure, which would let three bad points lock the connection.
-static void test_repeated_invalid_point_hellos_rate_limited_not_counted(void)
+// SPEC 7.1 / 10.4: the 2 s spacing runs from the accepted ClientHello only. A Hello whose point fails validation gets
+// MALFORMED and is no accepted Hello: it starts no spacing and counts no failure, so a valid Hello at the same instant is
+// challenged, also after four refused points in a row, and the session is established. Regression guarded: the phase-4
+// invalid-point spacing (a refused point making the next valid Hello RATE_LIMITED, contrary to 7.1 / 10.4) or a refused
+// point counted as a failure (three bad points would lock the connection).
+static void test_invalid_point_hellos_start_no_spacing_and_count_nothing(void)
 {
     PeerClient cl, bad;
     enroll(cl.key);
@@ -1779,28 +1815,13 @@ static void test_repeated_invalid_point_hellos_rate_limited_not_counted(void)
     f.body.client_hello.client_ephemeral_key.bytes[64] ^= 0x01;
     const Bytes offCurve = encode(f);
 
-    for (int i = 0; i < 3; i++) {
-        feed(offCurve);
+    for (int i = 0; i < 4; i++) {
+        feed(offCurve); // every one validated: no spacing from the one before
         expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
         TEST_ASSERT_EQUAL_STRING("validate_point", stage());
-        uint32_t at = 0;
-        for (uint32_t t : {1u, HELLO_MIN_INTERVAL_MS / 2, HELLO_MIN_INTERVAL_MS - 1}) {
-            advance(t - at);
-            at = t;
-            feed(offCurve);
-            expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 7, HELLO_MIN_INTERVAL_MS - t);
-            TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
-        }
-        advance(HELLO_MIN_INTERVAL_MS - at); // exactly 2 s after the refused point
     }
-    feed(offCurve);
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
-    advance(1);
-    feed(helloFrame(cl, 8)); // a valid Hello inside the spacing is refused too
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 8, HELLO_MIN_INTERVAL_MS - 1);
-    TEST_ASSERT_FALSE(rig->engine.handshakePending());
-    advance(HELLO_MIN_INTERVAL_MS - 1);
-    connect(cl); // four refused points counted nothing
+    TEST_ASSERT_EQUAL_UINT32(0, rig->engine.helloFailuresForTest());
+    connect(cl); // the same instant as the last refused point
 }
 
 // The flagged half of the unflagged probe: the mangled names it checks are the real symbols, so a signature change
@@ -1841,16 +1862,16 @@ void setup()
     RUN_TEST(test_undecodable_frame_malformed_with_request_id_0_bad_length_echoes_it);
     RUN_TEST(test_unknown_reserved_and_device_to_client_bodies_unsupported_received_error_ignored);
     RUN_TEST(test_secure_frame_without_session_dropped_silently);
-    RUN_TEST(test_nothing_sent_unprompted_by_timers);
+    RUN_TEST(test_timers_send_only_sessionEnded_idle_in_the_session);
     RUN_TEST(test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gnss_allows);
     RUN_TEST(test_enroll_begin_and_proof_refused_without_state_change);
     RUN_TEST(test_read_error_load_retried_from_poll_with_backoff_corrupt_never);
     RUN_TEST(test_factory_reset_tears_down_session_stream_and_handshake_on_next_poll);
-    RUN_TEST(test_hello_missing_field_or_invalid_point_malformed_pending_kept_point_starts_spacing);
+    RUN_TEST(test_hello_missing_field_or_invalid_point_malformed_without_state_change);
     RUN_TEST(test_hello_rate_limit_one_per_2s_with_exact_retry_after_pending_untouched);
-    RUN_TEST(test_repeated_invalid_point_hellos_rate_limited_not_counted);
+    RUN_TEST(test_invalid_point_hellos_start_no_spacing_and_count_nothing);
     RUN_TEST(test_new_hello_replaces_pending_without_counting_a_failure);
-    RUN_TEST(test_three_failures_lock_hello_without_retry_after_config_restart_keeps_close_clears);
+    RUN_TEST(test_three_failures_lock_hello_without_retry_after_close_keeps_config_restart_and_connection_clear);
     RUN_TEST(test_failure_count_is_per_connection_generation);
     RUN_TEST(test_handshake_window_9999_accepted);
     RUN_TEST(test_handshake_expires_at_10000_and_expiry_counts_as_failure);

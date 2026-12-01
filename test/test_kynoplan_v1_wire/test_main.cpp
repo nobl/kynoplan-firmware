@@ -1788,7 +1788,7 @@ struct TraceReplay {
                 d.engine.onEpoch(traceEpoch(scenario, ms, ms > lastSampleMs));
             for (uint32_t dt : disconnects)
                 if (dt == ms) {
-                    d.engine.onLinkEvent(true);
+                    d.engine.onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION);
                     d.connGen++;
                 }
             if (ms % TRACE_BUSY_POLL_MS == 0 && !d.transport.queueEmpty()) {

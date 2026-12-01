@@ -3,6 +3,7 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "ProtocolConstants.h"
+#include "UptimeClock.h"
 #include "concurrency/Lock.h"
 #include "concurrency/LockGuard.h"
 #include <stddef.h>
@@ -22,11 +23,13 @@ class IngressMailbox
     struct Frame {
         uint8_t data[MAX_FRAME_BYTES];
         uint8_t len;
-        uint32_t linkGen; // the BLE link generation the frame arrived on; stale ones are discarded
-        uint32_t connGen; // the BLE connection (per-connection Hello throttles)
+        uint32_t linkGen;   // the BLE link generation the frame arrived on; stale ones are discarded
+        uint32_t connGen;   // the BLE connection (per-connection Hello throttles)
+        uint32_t ingressMs; // the frame's instant (SPEC 10.4): Time::getMillis() at the push
     };
     static_assert(MAX_FRAME_BYTES <= UINT8_MAX, "Frame::len");
 
+    // Stamped under the lock, so a reader that saw no frame in oldestIngressMs() sees none stamped before that look.
     bool push(const uint8_t *data, size_t len, uint32_t linkGen, uint32_t connGen)
     {
         if (len > MAX_FRAME_BYTES)
@@ -39,7 +42,18 @@ class IngressMailbox
         f.len = (uint8_t)len;
         f.linkGen = linkGen;
         f.connGen = connGen;
+        f.ingressMs = Time::getMillis();
         count_++;
+        return true;
+    }
+
+    // The ingress instant of the oldest queued frame; false if none is queued.
+    bool oldestIngressMs(uint32_t &out)
+    {
+        concurrency::LockGuard g(&lock_);
+        if (count_ == 0)
+            return false;
+        out = slots_[head_].ingressMs;
         return true;
     }
 

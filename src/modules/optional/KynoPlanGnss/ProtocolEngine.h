@@ -35,11 +35,13 @@ class ProtocolEngine
     // selfTest, store load, identity (generated through Entropy when MISSING, then checked). False = unhealthy: the
     // engine fails closed (availability UNSPECIFIED, handshake refused); poll() retries a READ_ERROR.
     bool begin();
-    // One received frame of the BLE connection connGen; a new connGen is a new connection (throttles reset).
-    void onFrame(const uint8_t *data, size_t len, uint32_t connGen);
-    // A link event ends the session and the pending handshake; newConnection (a new physical BLE connection, not a
-    // config restart or a ToRadio disconnect) also resets the per-connection Hello throttles (7.4).
-    void onLinkEvent(bool newConnection);
+    // One received frame of the BLE connection connGen, judged at its ingress instant atMs (10.4); a new connGen is a
+    // new connection (throttles reset).
+    void onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t atMs);
+    // Every link event ends the session and the pending handshake. A config restart and a new physical connection also
+    // reset the per-connection Hello throttles (3.4, 7.4); a close without either (a ToRadio disconnect) keeps them.
+    enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION };
+    void onLinkEvent(LinkEvent ev);
     // One button sample (ButtonThread, main loop); true = the engine owns the button and nothing else may act on it.
     // Never owned while no enrollment transaction exists.
     bool onButton(bool pressed, uint32_t nowMs);
@@ -51,7 +53,8 @@ class ProtocolEngine
     }
     // Timers, store tick, haptic signals, heartbeat, sample hand-off (9.6: phone queue empty) and expiry; ms until the next
     // due time: at most 10000 idle, 250 while streaming, 20 (or the expiry, if nearer) while a sample is pending.
-    uint32_t poll();
+    // Deadline timers fire only up to a queued frame's ingress instant (10.4); nowMs is read before the mailbox is.
+    uint32_t poll(uint32_t nowMs, bool frameQueued, uint32_t oldestIngressMs);
     // True from StartStream until StopStream or the session end (9.2: the receiver stays awake while streaming). The
     // glue kicks the GPS thread on its false -> true edge.
     bool wantsReceiverAwake() const { return stream_.running(); }
@@ -62,6 +65,12 @@ class ProtocolEngine
     const Stream &stream() const { return stream_; }
 
 #if defined(PIO_UNIT_TESTING)
+    // A frame at the clock's instant and a poll with nothing queued (the suites without a mailbox).
+    void onFrame(const uint8_t *data, size_t len, uint32_t connGen) { onFrame(data, len, connGen, clock_.nowMs()); }
+    uint32_t poll() { return poll(clock_.nowMs(), false, 0); }
+    uint32_t pendingSessionIdForTest() const { return pending_.active ? pending_.sessionId : 0; }
+    uint32_t sessionIdForTest() const { return live_ ? channel_.sessionId() : 0; }
+    uint32_t helloFailuresForTest() const { return helloFailures_; }
     RejectStage lastRejectStage() const { return stage_; }
     uint32_t clientVerifiesForTest() const { return clientVerifies_; }
     const uint8_t *lastVerifyKeyForTest() const { return lastVerifyKey_; }
@@ -99,6 +108,8 @@ class ProtocolEngine
     // begin() again once due while unhealthy after a READ_ERROR load; ms until the next retry, SignalPlayer::IDLE if none.
     uint32_t retryLoad(uint32_t now);
     void newConnection(uint32_t connGen);
+    void resetHelloThrottles();
+    // Deadline timers due at now; the idle timeout seals SessionEnded{IDLE} before the teardown (8.8).
     void expireTimers(uint32_t now);
     void discardPending();
     void teardownSession();
@@ -149,7 +160,7 @@ class ProtocolEngine
     bool haveConnGen_ = false;
     uint32_t connGen_ = 0;
     uint32_t helloFailures_ = 0;
-    bool helloSpaced_ = false; // a Hello was challenged or its point refused at helloAtMs_; cleared once the spacing passed
+    bool helloSpaced_ = false; // a Hello was challenged at helloAtMs_; cleared once the spacing has passed
     uint32_t helloAtMs_ = 0;
 
     Pending pending_ = {};

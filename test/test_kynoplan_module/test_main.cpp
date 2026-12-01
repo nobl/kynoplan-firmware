@@ -21,9 +21,14 @@
 //   - ENR-1 / SPEC 3.4: the contract's non-BLE pre-session rows (KpProtocolVectorsV1.h V1_PRE_SESSION: enrollment,
 //     handshake, capabilities and secure frames on USB serial, an EnrollBegin over LoRa) are dropped at ingress with no
 //     response and no state change, while the same bytes on the BLE PhoneAPI are answered.
-//   - SPEC 3.10 / 5 / 7.4 (review DEF-101): a want_config restart and a ToRadio disconnect end the session but keep the
-//     per-connection Hello throttles (the 3-failure lock and the 2 s spacing), as the BLE connection stays up; only a
-//     new physical connection resets them; a ClientHello no answer could reach costs no crypto; a frame stamped before
+//   - SPEC 3.4 / 3.10 / 5 / 7.4 (contract v1.0 fixture config_restart_ends_session_and_throttles; review DEF-101): a
+//     want_config restart ends the session and resets the per-connection Hello throttles (the 3-failure lock and the
+//     2 s spacing), like a new physical connection; a ToRadio disconnect ends the session and keeps them, and nothing
+//     reaches the engine after it until the next want_config; a ClientHello no answer could reach costs no crypto;
+//   - SPEC 10.4 (plan TM-1): a frame's instant is its BLE ingress, stamped in IngressMailbox::push(): a ClientAuth
+//     queued 9 999 ms after the DeviceChallenge and popped at 10 050 is accepted, one queued at 10 000 finds the
+//     handshake expired (counted once), and a poll() between two queued frames fires no deadline past the oldest
+//     queued stamp; the 30 s idle timeout reaches the phone as SessionEnded{IDLE} (8.8); a frame stamped before
 //     a link event is discarded, also when the Router delivers it late (DEF-105), and nothing the engine sends after a
 //     link event it has not yet seen reaches the phone; frames after a close and before want_config are dropped.
 //   - Review DEF-102: a wake() from another task while runOnce() runs is never overwritten by its return.
@@ -53,8 +58,10 @@
 //
 // Regressions guarded: a decode or reply on the BLE task; a serial, mesh or loopback packet reaching the engine (an
 // enrollment or handshake over USB or LoRa, an answer on USB, a V1_PRE_SESSION row added without a test); the
-// want_config or close hook removed, swapped or applied to non-BLE transports; a config restart or ToRadio disconnect
-// that resets the Hello throttles, or a new connection that does not; Hello crypto for an unreachable answer; a lost
+// want_config or close hook removed, swapped or applied to non-BLE transports; a config restart that keeps the Hello
+// throttles, a ToRadio disconnect that resets them, or a new connection that does not; a frame judged at its pop
+// instead of its ingress, or a poll that expires a deadline before a queued frame of an earlier instant is handled;
+// Hello crypto for an unreachable answer; a lost
 // cross-task wake; a frame stamped at delivery instead of ingress; a send reported done that was not queued; the
 // mailbox overflow not counted; stale frames processed; the link-generation check dropped from linkUp(); a module
 // that sends unsolicited port-300 frames; a sample sent into an occupied phone queue or displacing a mesh packet;
@@ -683,8 +690,8 @@ static void exhaustHelloThrottle()
         kptest::Frame dc = client->hello();
         TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body);
         kptest::Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, ++client->rid);
-        a.body.client_auth.session_id = dc.body.device_challenge.session_id ^ 1;
-        a.body.client_auth.client_signature.size = 64;
+        a.body.client_auth.session_id = dc.body.device_challenge.session_id;
+        a.body.client_auth.client_signature.size = 64; // zeros: a bad signature on the pending handshake counts (7.4)
         kptest::Frame r = client->request(a);
         TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
         TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, r.body.error.code);
@@ -700,9 +707,10 @@ static void expectHelloRateLimited(const char *why)
     Time::advanceTestMillis(HELLO_MIN_INTERVAL_MS + 1);
 }
 
-// SPEC 3.10 / 5 / 7.4: want_config ends the session (a secure frame of it is dropped silently) but is not a new
-// connection, so the failure throttle survives it.
-void test_want_config_ends_the_session_and_keeps_the_throttle(void)
+// SPEC 3.4 / 3.10 / 7.4 (fixture config_restart_ends_session_and_throttles): want_config ends the session (a secure
+// frame of it is dropped silently) and, like a disconnect, the per-connection throttles: after it the 3-failure lock is
+// gone, and so is the 2 s spacing of a Hello challenged just before it. Control: without the restart the spacing holds.
+void test_want_config_ends_the_session_and_resets_the_throttles(void)
 {
     enrolledClient();
     TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
@@ -715,7 +723,16 @@ void test_want_config_ends_the_session_and_keeps_the_throttle(void)
     exhaustHelloThrottle();
     expectHelloRateLimited("3 failures on this connection");
     connectPhone(*ble);
-    expectHelloRateLimited("a config restart is not a new connection");
+    kptest::Frame dc = client->hello();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body, "the restart cleared the lock");
+    Time::advanceTestMillis(500);
+    kptest::Frame r = client->hello();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(HELLO_MIN_INTERVAL_MS - 500, r.body.error.retry_after_ms, "control: the spacing runs");
+    connectPhone(*ble);
+    dc = client->hello();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body,
+                                     "the restart cleared the spacing");
 }
 
 /// A well-formed ClientHello of `cl`, sent without waiting for an answer.
@@ -735,11 +752,11 @@ static void sendHelloOnly(KpClient &cl)
     writePacket(*ble, port300Packet(encode(f)));
 }
 
-// Review DEF-101, SPEC 5 / 7.1 / 7.4: a ToRadio disconnect ends the session, but the BLE connection stays up, so it is
-// no reconnect: the 3-failure lock (RATE_LIMITED without retry_after_ms) holds across it and a following want_config,
-// and so does the 2 s spacing of a Hello answered just before it (RATE_LIMITED with the remaining wait). Before the
-// fix every ToRadio disconnect cleared both, giving a public-PIN client unbounded device signs.
-void test_todisconnect_ends_the_session_and_keeps_the_throttles(void)
+// Review DEF-101 as amended by contract v1.0 (plan Q7): a ToRadio disconnect ends the session and is reported as
+// CLOSED, which keeps the throttles in the engine (test_kynoplan_session); through the BLE PhoneAPI nothing reaches the
+// engine after it until the next want_config (frames are dropped at ingress), and that config restart resets them
+// (SPEC 3.4), so the lock is gone for the next Hello. No v1 fixture has a Hello after a close without a restart.
+void test_todisconnect_ends_the_session_and_the_next_want_config_resets_the_throttles(void)
 {
     enrolledClient();
     exhaustHelloThrottle();
@@ -747,23 +764,12 @@ void test_todisconnect_ends_the_session_and_keeps_the_throttles(void)
     disconnectPhone(*ble);
     runModule();
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "a ToRadio disconnect must end the session");
-    connectPhone(*ble);
-    kptest::Frame r = client->hello();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
-    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the lock survives it");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, r.body.error.retry_after_ms, "still 'reconnect required'");
-
-    physicalConnect(); // a real reconnect clears the lock; then the spacing alone
+    sendHelloOnly(*client);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "nothing reaches the engine before want_config");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, kpModule->engineForTest().helloFailuresForTest(), "the close kept the count");
     connectPhone(*ble);
     kptest::Frame dc = client->hello();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body);
-    Time::advanceTestMillis(500);
-    disconnectPhone(*ble);
-    connectPhone(*ble);
-    r = client->hello();
-    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
-    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, r.body.error.code, "the spacing survives it");
-    TEST_ASSERT_EQUAL_UINT32(HELLO_MIN_INTERVAL_MS - 500, r.body.error.retry_after_ms);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body, "the restart cleared the lock");
 }
 
 // SPEC 5 / 7.4: a physical drop (PhoneAPI::close() from onDisconnect, then onConnect's CONNECTED for the next link)
@@ -820,6 +826,94 @@ void test_frame_from_an_old_link_generation_is_dropped(void)
     kptest::Frame caps = decode(deviceRecv());
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(22, caps.request_id, "only the frame of the current link is answered");
     expectNoKynoFrame("the stale frame got no answer");
+}
+
+// ---- SPEC 10.4 (plan TM-1): a frame's instant is its BLE ingress, not the main loop's pop
+
+static uint32_t helloIngressMs = 0;
+static uint32_t authQueuedAfterMs = 0;         // ClientAuth pushed this long after the Hello's ingress
+static bool capsQueuedFirst = false;           // a GetCapabilities waits ahead of the ClientAuth
+static constexpr uint32_t LATE_POP_MS = 10050; // the main loop takes it only here (after the 10 s window)
+
+/// KpClient transport: the Hello is answered at once; the ClientAuth reaches the mailbox at hello + authQueuedAfterMs
+/// on the BLE task, and the main loop runs only at hello + LATE_POP_MS.
+static void lateAuthSend(const Bytes &frame)
+{
+    if (decode(frame).which_body != kynoplan_gnss_v1_Frame_client_auth_tag) {
+        helloIngressMs = Time::getMillis();
+        deviceSend(frame);
+        return;
+    }
+    if (capsQueuedFirst) { // another request waits ahead of it, stamped at hello + 9 990
+        Time::setTestMillis(helloIngressMs + HANDSHAKE_EXPIRES_MS - 10);
+        writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 77))));
+    }
+    Time::setTestMillis(helloIngressMs + authQueuedAfterMs);
+    writePacket(*ble, port300Packet(frame));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(capsQueuedFirst ? 2 : 1, kpModule->mailboxDepthForTest(), "queued, not yet handled");
+    Time::setTestMillis(helloIngressMs + LATE_POP_MS);
+    if (capsQueuedFirst) {
+        kpModule->runOnceForTest(); // GetCapabilities, then poll() at 10 050 with the ClientAuth still queued
+        TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
+        TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().handshakePending(), "the poll must not expire the handshake");
+        TEST_ASSERT_EQUAL_UINT32(77, decode(deviceRecv()).request_id);
+    }
+    runModule();
+}
+
+/// A client on the lateAuthSend transport, enrolled in the module's store.
+static void lateAuthClient(uint32_t queuedAfterMs, bool capsFirst)
+{
+    authQueuedAfterMs = queuedAfterMs;
+    capsQueuedFirst = capsFirst;
+    client.reset(new KpClient(lateAuthSend, deviceRecv));
+    EnrollmentSlot s = {};
+    memcpy(s.clientPublicKey, client->key.pub, 65);
+    memcpy(s.keyId, client->key.keyId, 8);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(s, false));
+}
+
+// A ClientAuth that reached the mailbox 9 999 ms after the DeviceChallenge (fixture handshake_accept_at_9999) is inside
+// the window even though the main loop pops it at 10 050: the engine judges it at its ingress stamp, so the session is
+// established. Kills: onFrame() judging the frame at the pop (Clock::nowMs()) instead of IngressMailbox::Frame.ingressMs.
+void test_auth_queued_at_9999_and_popped_late_is_accepted(void)
+{
+    lateAuthClient(HANDSHAKE_EXPIRES_MS - 1, false);
+    client->connect(kpModule->storeForTest().identityPublic()); // asserts SessionEstablished
+    TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->engineForTest().helloFailuresForTest());
+}
+
+// The other side of the edge (fixture handshake_expired_at_10000): a ClientAuth that reached the mailbox 10 000 ms
+// after the DeviceChallenge finds the handshake expired, whenever it is popped: AUTH_FAILED at stage handshake_state
+// (nothing pending, not verify_signature), the expiry counted once. Its signature is not even checked.
+void test_auth_queued_at_10000_finds_the_handshake_expired(void)
+{
+    lateAuthClient(HANDSHAKE_EXPIRES_MS, false);
+    kptest::Frame dc = client->hello();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, dc.which_body);
+    kptest::Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, ++client->rid);
+    a.body.client_auth.session_id = dc.body.device_challenge.session_id;
+    a.body.client_auth.client_signature.size = 64; // zeros: verified, it would fail at verify_signature instead
+    lateAuthSend(encode(a));
+    kptest::Frame r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED, r.body.error.code);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("handshake_state", rejectStageName(kpModule->engineForTest().lastRejectStage()),
+                                     "nothing pending at the ingress instant");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->engineForTest().helloFailuresForTest(), "the expiry counted once");
+    TEST_ASSERT_FALSE(kpModule->engineForTest().sessionLive());
+}
+
+// The poll horizon: a GetCapabilities stamped at 9 990 and the ClientAuth stamped at 9 999 wait together; the main loop
+// runs only at 10 050, one frame per run, and polls after the first. That poll must not fire the handshake deadline
+// past the queued ClientAuth's instant, or the Auth would find nothing pending. Kills: poll() expiring timers at the
+// clock's now while a frame is queued (the glue or engine ignoring IngressMailbox::oldestIngressMs()).
+void test_poll_never_fires_a_deadline_past_a_queued_frame(void)
+{
+    lateAuthClient(HANDSHAKE_EXPIRES_MS - 1, true);
+    client->connect(kpModule->storeForTest().identityPublic()); // asserts SessionEstablished
+    TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
 }
 
 /// A HOLD through the button tap ButtonThread calls, on the module's clock: press, the 1000 ms TICK, release. In v1 no
@@ -1117,6 +1211,11 @@ void test_every_teardown_leaves_the_receiver_free(void)
             break;
         }
         runModule();
+        if (how == Teardown::SESSION_TIMEOUT) { // SPEC 8.8: the timeout's notice reaches the phone, sealed in the session
+            const SecureMessage m = client->open(deviceRecv());
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_ended_tag, m.which_body);
+            TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE, m.body.session_ended.reason);
+        }
         TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssWantsReceiverAwake(), "a session end must release the receiver");
         TEST_ASSERT_FALSE(kpModule->engineForTest().sessionLive());
         Time::advanceTestMillis(HELLO_MIN_INTERVAL_MS + 1);
@@ -1553,11 +1652,14 @@ void setup()
     RUN_TEST(test_ble_task_path_only_fills_the_mailbox);
     RUN_TEST(test_non_ble_transports_and_non_client_sources_are_refused);
     RUN_TEST(test_enr1_non_ble_pre_session_rows_are_dropped_at_ingress);
-    RUN_TEST(test_want_config_ends_the_session_and_keeps_the_throttle);
-    RUN_TEST(test_todisconnect_ends_the_session_and_keeps_the_throttles);
+    RUN_TEST(test_want_config_ends_the_session_and_resets_the_throttles);
+    RUN_TEST(test_todisconnect_ends_the_session_and_the_next_want_config_resets_the_throttles);
     RUN_TEST(test_physical_reconnect_resets_the_throttles);
     RUN_TEST(test_no_hello_crypto_while_the_link_is_down);
     RUN_TEST(test_frame_from_an_old_link_generation_is_dropped);
+    RUN_TEST(test_auth_queued_at_9999_and_popped_late_is_accepted);
+    RUN_TEST(test_auth_queued_at_10000_finds_the_handshake_expired);
+    RUN_TEST(test_poll_never_fires_a_deadline_past_a_queued_frame);
     RUN_TEST(test_send_after_an_unseen_config_restart_is_dropped);
     RUN_TEST(test_stock_ble_client_never_receives_a_port300_frame);
     RUN_TEST(test_unread_answer_outlives_a_close_known_limitation);

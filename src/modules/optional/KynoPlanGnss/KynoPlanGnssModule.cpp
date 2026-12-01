@@ -15,8 +15,8 @@
 #include "gps/GPS.h"
 #endif
 
-// Only NRF52Bluetooth.cpp reports CONNECTED, the one event that resets the per-connection Hello throttles (SPEC 7.4):
-// another BLE stack would keep them until reboot. Native builds have no BLE stack (the suites inject the events).
+// Only NRF52Bluetooth.cpp reports CONNECTED, which keys the per-connection Hello throttles (SPEC 7.4): another BLE
+// stack would keep them until the next config restart. Native builds have no BLE stack (the suites inject the events).
 #if !defined(ARCH_NRF52) && !defined(ARCH_PORTDUINO)
 #error "KynoPlan GNSS: KynoplanBleLinkEvent::CONNECTED is reported by NRF52Bluetooth only"
 #endif
@@ -146,6 +146,8 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev)
     bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
     if (ev == KynoplanBleLinkEvent::CONNECTED)
         connGen++;
+    if (ev == KynoplanBleLinkEvent::CONFIG_START)
+        configGen++;
     linkGen++;
     wake();
 }
@@ -165,15 +167,22 @@ bool KynoPlanGnssModule::workPending()
 
 void KynoPlanGnssModule::syncLink()
 {
+    using LinkEvent = kynoplan::ProtocolEngine::LinkEvent;
     const uint32_t link = linkGen.load();
     const uint32_t conn = connGen.load();
+    const uint32_t restart = configGen.load();
     if (conn != processedConnGen) {
         processedConnGen = conn;
+        processedConfigGen = restart;
         processedLinkGen = link;
-        engine.onLinkEvent(true);
+        engine.onLinkEvent(LinkEvent::NEW_CONNECTION);
+    } else if (restart != processedConfigGen) {
+        processedConfigGen = restart;
+        processedLinkGen = link;
+        engine.onLinkEvent(LinkEvent::CONFIG_RESTART);
     } else if (link != processedLinkGen) {
         processedLinkGen = link;
-        engine.onLinkEvent(false);
+        engine.onLinkEvent(LinkEvent::CLOSED);
     }
     syncAwake();
 }
@@ -199,7 +208,7 @@ int32_t KynoPlanGnssModule::runOnce()
 #if KYNOPLAN_GNSS_DIAG
             const uint32_t startMs = Time::getMillis();
 #endif
-            engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen);
+            engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen, rxFrame.ingressMs);
 #if KYNOPLAN_GNSS_DIAG
             const uint32_t heldMs = Time::getMillis() - startMs;
             if (heldMs >= SLOW_FRAME_LOG_MS)
@@ -212,7 +221,11 @@ int32_t KynoPlanGnssModule::runOnce()
         kynoplan::crypto::secureWipe(&rxFrame, sizeof(rxFrame));
         syncAwake();
     }
-    const uint32_t next = engine.poll();
+    // now before the look: a frame pushed after it is stamped no earlier than now (SPEC 10.4).
+    const uint32_t now = adapters.nowMs();
+    uint32_t oldestMs = 0;
+    const bool queued = mailbox.oldestIngressMs(oldestMs);
+    const uint32_t next = engine.poll(now, queued, oldestMs);
     syncAwake();
     logDrops();
     logStacks();
