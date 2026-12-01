@@ -45,7 +45,8 @@
 //     queued frame bumps fromNum so the BLE client is notified. Side queue depth 3: a fourth pipelined answer is not sent.
 //   - Plan 1.2 item 11 / REL-7: requestDrop() drops the link once the side queue has drained or after
 //     DROP_GRACE_MS (1 000 ms, not 999), whichever is first; from the request nothing more is sent or taken in; a new
-//     physical connection in the grace cancels the drop.
+//     physical connection in the grace cancels the drop, and one the main loop has not yet seen at the request is
+//     never its target.
 //   - SPEC 3.8: a stock client that never sends port 300 never receives a port-300 frame.
 //   - SPEC 9.6 / 14.6: a sample waits while mesh packets occupy the phone queue, never displaces one, at most one is
 //     pending, and dropped_total counts exactly the superseded ones.
@@ -1323,6 +1324,7 @@ void test_drop_after_the_grace_when_the_side_queue_does_not_drain(void)
 // An empty side queue: the drop happens at the next runOnce(). A second request on the same link adds nothing.
 void test_drop_with_nothing_queued_is_immediate_and_once(void)
 {
+    kpModule->runOnceForTest(); // the main loop has seen the connection, as when the engine asks for the drop
     kpModule->linkControl().requestDrop();
     kpModule->linkControl().requestDrop();
     kpModule->runOnceForTest();
@@ -1330,6 +1332,26 @@ void test_drop_with_nothing_queued_is_immediate_and_once(void)
     kpModule->linkControl().requestDrop();
     kpModule->runOnceForTest();
     expectPhysicalDrops(1, "the link is already gone");
+}
+
+// The release is decided on the connection the main loop has processed. A CONNECTED the BLE task delivers before the
+// request but after that look (the old link went away and a new phone connected) must not make the request target the
+// new link: it is neither muted (its frames reach the engine, its answers are sent) nor physically dropped.
+void test_drop_never_targets_a_connection_newer_than_the_decision(void)
+{
+    kpModule->runOnceForTest();
+    physicalConnect(); // BLE task, not yet seen by the main loop
+    kpModule->linkControl().requestDrop();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "the new link is not logically dropped");
+    kpModule->runOnceForTest();
+    Time::advanceTestMillis(KynoPlanGnssModule::DROP_GRACE_MS);
+    kpModule->runOnceForTest();
+    expectPhysicalDrops(0, "the new link is not dropped");
+    TEST_ASSERT_FALSE(kpModule->dropPendingForTest());
+    connectPhone(*ble);
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag,
+                             client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 39)).which_body);
 }
 
 // A new physical connection during the grace: the link the drop was for is gone, so the new one is not dropped, and
@@ -2043,6 +2065,7 @@ void setup()
     RUN_TEST(test_drop_after_the_grace_when_the_side_queue_does_not_drain);
     RUN_TEST(test_drop_with_nothing_queued_is_immediate_and_once);
     RUN_TEST(test_new_connection_in_the_grace_cancels_the_drop);
+    RUN_TEST(test_drop_never_targets_a_connection_newer_than_the_decision);
     RUN_TEST(test_serial_client_config_does_not_stop_the_ble_stream);
     RUN_TEST(test_factory_reset_reaches_the_module_store);
     RUN_TEST(test_mesh_side_effects_identical_with_and_without_a_stream);

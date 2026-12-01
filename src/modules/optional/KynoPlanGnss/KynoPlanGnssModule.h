@@ -71,7 +71,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     static uint32_t physicalDropsForTest_;
     static void (*physicalDropForTest_)();
     bool dropPendingForTest() const { return dropPending.load(); }
-    bool linkDroppedForTest() const { return linkDropped.load(); }
+    bool linkDroppedForTest() const { return linkDropped(); }
     uint32_t staleDropsForTest() const { return staleDrops; }
     uint32_t fullDropsForTest() const { return fullDrops.load(); }
     uint32_t linkDownDropsForTest() const { return linkDownDrops.load(); }
@@ -164,11 +164,13 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // (FromRadio flows only after one), down at its close and at a new connection.
     std::atomic<bool> bleUp{false};
     std::atomic<bool> awake{false}; // mirror of engine.wantsReceiverAwake() for the GPS thread
-    // requestDrop(): the link is logically gone from the request (nothing sent or taken in) until the next CONNECTED.
-    std::atomic<bool> linkDropped{false};
+    // requestDrop(): the connection generation it dropped (NO_DROP: none). That connection is logically gone (nothing
+    // sent or taken in); any later CONNECTED moves connGen past it, so a newer link is never muted or dropped.
+    static constexpr uint32_t NO_DROP = UINT32_MAX;
+    std::atomic<uint32_t> droppedConnGen{NO_DROP};
+    bool linkDropped() const { return droppedConnGen.load() == connGen.load(); }
     std::atomic<bool> dropPending{false}; // the physical drop has not happened yet (read by takeForPhone())
     uint32_t dropDeadlineMs = 0;          // main loop: the request's instant + DROP_GRACE_MS
-    uint32_t dropConnGen = 0;             // main loop: the connection the drop is for; a newer one cancels it
     std::atomic<uint32_t> fullDrops{0};
     std::atomic<uint32_t> linkDownDrops{0};
     uint32_t staleDrops = 0;

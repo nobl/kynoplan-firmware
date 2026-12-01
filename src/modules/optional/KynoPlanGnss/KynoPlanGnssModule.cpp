@@ -132,7 +132,7 @@ ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
 void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 {
     const uint32_t link = linkGen.load(); // link before bleUp and conn: see onBleLinkEvent()
-    if (!bleUp.load() || linkDropped.load()) {
+    if (!bleUp.load() || linkDropped()) {
         linkDownDrops++; // no want_config since the close, or a drop requested: nothing may change
         return;
     }
@@ -152,10 +152,8 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev)
 {
     // bleUp and conn before link, so a reader that sees the new link generation also sees both
     bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
-    if (ev == KynoplanBleLinkEvent::CONNECTED) {
-        connGen++;
-        linkDropped = false; // a new physical link; a drop still pending for the old one is cancelled in serviceDrop()
-    }
+    if (ev == KynoplanBleLinkEvent::CONNECTED)
+        connGen++; // a new physical link: no longer the dropped one; serviceDrop() cancels a pending drop
     if (ev == KynoplanBleLinkEvent::CONFIG_START)
         configGen++;
     linkGen++;
@@ -267,7 +265,7 @@ uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
 {
     if (!dropPending.load())
         return UINT32_MAX;
-    if (connGen.load() != dropConnGen) {
+    if (connGen.load() != droppedConnGen.load()) {
         dropPending = false;
         return UINT32_MAX;
     }
@@ -468,7 +466,7 @@ bool KynoPlanGnssModule::Adapters::ephemeralKeyPair(uint8_t priv[32], uint8_t pu
 // is sealed for a frame that cannot be queued. Down: nothing sealed, a pending sample stays (counted at StopStream).
 bool KynoPlanGnssModule::Adapters::linkUp()
 {
-    return service && module.bleUp.load() && !module.linkDropped.load() && module.linkGen.load() == module.processedLinkGen &&
+    return service && module.bleUp.load() && !module.linkDropped() && module.linkGen.load() == module.processedLinkGen &&
            module.sideQueue.hasSpace();
 }
 
@@ -570,13 +568,16 @@ bool KynoPlanGnssModule::LinkAdapter::bondedIdentityNow(kynoplan::PeerIdentity &
 
 // Drain-then-drop, main loop. The link is logically gone at once: nothing more is sealed or queued, ingress frames are
 // dropped; what is already in the side queue still drains, and runOnce() drops the link once it has or after the grace.
+// The target is the connection the main loop has processed (the one the release was decided on), never a newer one a
+// CONNECTED from the BLE task has announced since: that link is neither muted nor dropped.
 void KynoPlanGnssModule::LinkAdapter::requestDrop()
 {
-    if (module.linkDropped.exchange(true))
+    const uint32_t target = module.processedConnGen;
+    if (module.droppedConnGen.load() == target)
         return; // one drop per link
-    module.dropConnGen = module.connGen.load();
     module.dropDeadlineMs = module.adapters.nowMs() + DROP_GRACE_MS;
     module.dropPending = true;
+    module.droppedConnGen = target;
     module.wake();
 }
 
