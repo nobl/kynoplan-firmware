@@ -115,7 +115,7 @@ typedef std::vector<uint8_t> Bytes;
 
 constexpr uint32_t T0 = 0xFFFFF000u; // every timer test crosses the 32-bit wrap
 constexpr uint32_t CONN = 7;
-constexpr uint32_t POLL_IDLE = 10000; // poll() with nothing due: EnrollmentStore::tick()'s 10 s retry step
+constexpr uint32_t POLL_IDLE = 10000; // poll() with nothing due
 
 class MemStorage : public EnrollmentStorage
 {
@@ -704,7 +704,7 @@ struct EngineState {
 
 EngineState engineState()
 {
-    return {rig->store.slotsUsed(), rig->store.failureCount(), rig->storage.writes, rig->engine.handshakePending(),
+    return {rig->store.slotsUsed(), rig->engine.cooldownForTest().failures(), rig->storage.writes, rig->engine.handshakePending(),
             rig->engine.sessionLive()};
 }
 

@@ -1,20 +1,23 @@
 // Unit tests for kynoplan::EnrollmentStore in src/modules/optional/KynoPlanGnss/EnrollmentStore.cpp - the persistent
-// KynoPlan enrollment state: device identity key pair, four client slots and the enrollment failure counter, kept in
-// one CRC-protected file (/prefs/kynoplan_gnss.bin) written through AtomicFileStorage.
+// KynoPlan enrollment state: device identity key pair and four client slots, kept in one CRC-protected file
+// (/prefs/kynoplan_gnss.bin, VERSION 2) written through AtomicFileStorage. The SPEC 7.4 cooldown is RAM only
+// (EnrollCooldown, test_kynoplan_v1_enroll); the file holds no counter.
 //
-// Contract pinned here (SPEC sections 6.1, 6.2, 6.5, 7.4):
+// Contract pinned here (SPEC sections 6.1, 6.2, 6.5, 7.4; firmware plan D1):
 //  - every mutation is persisted before success is returned, and on a failed write the in-memory state is exactly what
 //    it was before the call (no half state: no slot added, none revoked, key unchanged), with ERROR_STORAGE returned;
 //  - replace_all and revoke_all_others are one write, so a lost phone is never left half-revoked;
 //  - a missing file loads as an empty, usable store (MISSING). A truncated, over-long, bit-flipped or wrong-magic file is
-//    CORRUPT, a failed read is READ_ERROR and a newer format is UNSUPPORTED_VERSION; all three leave the store failed
-//    closed: empty, every write refused with ERROR_STORAGE, the lockout reported as the 24 h cap, available() false, until
-//    a later good load() (the retry for READ_ERROR) or wipe(). A bad read must never let the next write mint a new
-//    identity over the real one or drop a persisted lockout;
-//  - the failure counter and lockout survive a reboot, double from 10 min at the 3rd failure to the 24 h cap, count down
-//    with uptime only, are written at most every 10 min (the first write after boot after 1 min, so frequent reboots
-//    still count down) and at expiry, and a success (or completed enrollment) resets them; state a failed write left
-//    unsaved (even a sub-threshold failure count) is retried from tick() with backoff, never on every tick;
+//    CORRUPT, a failed read is READ_ERROR and a newer format (VERSION 3 and up) is UNSUPPORTED_VERSION; all three leave
+//    the store failed closed: empty, every write refused with ERROR_STORAGE, available() false, until a later good
+//    load() (the retry for READ_ERROR) or wipe(). A bad read must never let the next write mint a new identity over the
+//    real one;
+//  - D1, a VERSION 1 file (v0 firmware: slots and a persistent failure counter): load() keeps the identity and drops
+//    every slot and the counter in one atomic write before it returns OK, so no v0 slot ever authenticates; a damaged
+//    v1 file is CORRUPT. While the migration write fails, load() is READ_ERROR (failed closed, never MISSING) with the
+//    v1 file untouched, and the retry migrates. A failure or a power loss at every FileOps operation of the migration
+//    never loses or replaces the identity: after the reboot the store is the intact v1 file or the migrated v2 one,
+//    with the same key pair, and no temporary copy;
 //  - the device storage reads the file as MISSING only on positive evidence (readEnrollmentFile): a stat error that LittleFS
 //    exists() reports as "absent", or a file that opens although exists() said no, is never a fresh store;
 //  - the identity is set once and only a wipe (or factory reset) removes it;
@@ -37,19 +40,18 @@
 //
 // Regressions guarded: a slot that appears in RAM but not on flash after a failed save; replace_all that revokes others
 // before the new key is safe; a rotated key that moves slot or loses its label; a collision check skipped on rotate; a
-// lockout that restarts from full after every reboot or never expires (including on a device that reboots more often
-// than every 10 min); a failure counter that a failed write or a reboot clears; a failed write never retried, or
-// retried on every tick; a filesystem stat error read as a missing file; a CRC that is not checked (or covers too
-// little); a truncated file accepted; a transient read error or a downgrade that regenerates the identity and clears
-// the lockout; a factory reset whose in-RAM copy writes the file back, a reset wiping RAM on the calling task (a data
-// race with persist()), a persist in flight that recreates /prefs and renames the identity back after the reset, a latch
-// checked outside the write's lock section or a write split over several sections, a reset that leaves the temporary
-// copy or removes it before the file, a failed reset delete never retried, a boot that keeps an old temporary copy, a
-// readback skipped, a latch checked only once at the top of persist(); a NodeDB::factoryReset() that no longer calls
-// the hook (pinned through the real NodeDB); the old identity loading again after a soft reboot that cut a reset or
-// followed a failed one, or a new identity minted while the old file is still there; the identity silently regenerated
-// while one
-// exists; the file surviving rmDir("/prefs"); the identity file deletable over the admin API.
+// v1 migration that keeps the v0 slots, drops or regenerates the identity, writes late (after load() returned) or
+// reports a failed write as MISSING; a v1 file read through the shorter v2 buffer (truncated, then corrupt); a
+// filesystem stat error read as a missing file; a CRC that is not checked (or covers too little); a truncated file
+// accepted; a transient read error or a downgrade that regenerates the identity; a factory reset whose in-RAM copy
+// writes the file back, a reset wiping RAM on the calling task (a data race with persist()), a persist in flight that
+// recreates /prefs and renames the identity back after the reset, a latch checked outside the write's lock section or
+// a write split over several sections, a reset that leaves the temporary copy or removes it before the file, a failed
+// reset delete never retried, a boot that keeps an old temporary copy, a readback skipped, a latch checked only once at
+// the top of persist(); a NodeDB::factoryReset() that no longer calls the hook (pinned through the real NodeDB); the
+// old identity loading again after a soft reboot that cut a reset or followed a failed one, or a new identity minted
+// while the old file is still there; the identity silently regenerated while one exists; the file surviving
+// rmDir("/prefs"); the identity file deletable over the admin API.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: EnrollmentStore must not be linked into an unflagged build (probed through a mangled symbol, which the
@@ -71,6 +73,8 @@ extern "C" void kpProbeDefaultEnrollmentStorage() __asm__("_ZN8kynoplan24default
 #include "support/AdminModuleTestShim.h"
 #include "xmodem.h"
 #include <ErriezCRC32.h>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdint.h>
@@ -83,7 +87,23 @@ using namespace kynoplan;
 namespace
 {
 
-constexpr size_t FILE_SIZE = 493;
+constexpr size_t FILE_SIZE = 489;    // VERSION 2
+constexpr size_t V1_FILE_SIZE = 493; // VERSION 1, v0 firmware
+
+// The VERSION 1 layout v0 firmware wrote: identity, slots and the persistent failure counter.
+struct V1Image {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t hasIdentity;
+    uint8_t failureCount;
+    uint8_t reserved;
+    uint32_t lockoutRemainingS;
+    uint8_t identityPriv[ENROLL_PRIVKEY_LEN];
+    uint8_t identityPub[ENROLL_PUBKEY_LEN];
+    EnrollmentSlot slots[ENROLL_SLOT_COUNT];
+    uint32_t crc;
+} __attribute__((packed));
+static_assert(sizeof(V1Image) == V1_FILE_SIZE, "v1 layout");
 
 class MemStorage : public EnrollmentStorage
 {
@@ -276,6 +296,44 @@ void fixCrc(std::vector<uint8_t> &img)
     memcpy(img.data() + img.size() - 4, &crc, 4);
 }
 
+// A v0 firmware file: the setIdentityOn(0x40) identity (unless withIdentity is false), slots 1 and 2, 4 failures and a
+// running 1200 s lockout, valid CRC.
+std::vector<uint8_t> v1ImageBytes(bool withIdentity = true)
+{
+    V1Image img;
+    memset(&img, 0, sizeof(img));
+    img.magic = EnrollmentStore::MAGIC;
+    img.version = EnrollmentStore::VERSION_V1;
+    if (withIdentity) {
+        img.hasIdentity = 1;
+        for (size_t i = 0; i < ENROLL_PRIVKEY_LEN; i++)
+            img.identityPriv[i] = static_cast<uint8_t>(0x40 ^ i);
+        fillKey(img.identityPub, ENROLL_PUBKEY_LEN, 0x40);
+    }
+    img.failureCount = 4;
+    img.lockoutRemainingS = 1200;
+    img.slots[0] = makeSlot(1);
+    img.slots[0].flags = SLOT_FLAG_USED;
+    img.slots[1] = makeSlot(2);
+    img.slots[1].flags = SLOT_FLAG_USED;
+    img.crc = crc32Buffer(&img, offsetof(V1Image, crc));
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(&img);
+    return std::vector<uint8_t>(p, p + sizeof(img));
+}
+
+// The store holds exactly the setIdentityOn(0x40) key pair.
+void expectOriginalIdentity(const EnrollmentStore &st, const char *what)
+{
+    TEST_ASSERT_TRUE_MESSAGE(st.hasIdentity(), what);
+    uint8_t priv[ENROLL_PRIVKEY_LEN];
+    TEST_ASSERT_TRUE_MESSAGE(st.copyIdentityPrivate(priv), what);
+    for (size_t i = 0; i < sizeof(priv); i++)
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(static_cast<uint8_t>(0x40 ^ i), priv[i], what);
+    uint8_t pub[ENROLL_PUBKEY_LEN];
+    fillKey(pub, sizeof(pub), 0x40);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(pub, st.identityPublic(), sizeof(pub), what);
+}
+
 } // namespace
 
 void setUp(void)
@@ -305,19 +363,19 @@ void test_missing_file_loads_empty_and_reports_missing(void)
     TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
     TEST_ASSERT_FALSE(st.hasIdentity());
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
-    TEST_ASSERT_EQUAL(0, st.failureCount());
     TEST_ASSERT_EQUAL(0, mem.writes); // loading never writes
 }
 
-void test_roundtrip_identity_slots_and_counter(void)
+void test_roundtrip_identity_and_slots(void)
 {
     EnrollmentStore a(mem);
     a.load(0);
     setIdentityOn(a);
     TEST_ASSERT_EQUAL(EnrollResult::OK, a.addSlot(makeSlot(1, "alice"), false));
     TEST_ASSERT_EQUAL(EnrollResult::OK, a.addSlot(makeSlot(2, "0123456789abcdef"), false));
-    TEST_ASSERT_EQUAL(EnrollResult::OK, a.recordFailure(100));
     TEST_ASSERT_EQUAL(FILE_SIZE, mem.data.size());
+    TEST_ASSERT_EQUAL_UINT8(EnrollmentStore::VERSION, mem.data[4]);
+    TEST_ASSERT_EQUAL_UINT8(2, mem.data[4]);
 
     EnrollmentStore b(mem);
     TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(500));
@@ -337,7 +395,7 @@ void test_roundtrip_identity_slots_and_counter(void)
     TEST_ASSERT_EQUAL(16, got->labelLen);
     TEST_ASSERT_EQUAL_MEMORY("0123456789abcdef", got->label, 16);
     TEST_ASSERT_EQUAL(want.enrolledUnixS, got->enrolledUnixS);
-    TEST_ASSERT_EQUAL(1, b.failureCount());
+    TEST_ASSERT_EQUAL_MESSAGE(3, mem.writes, "loading a v2 file wrote"); // identity and two slots only
 }
 
 void test_identity_set_once_and_private_key_hidden_without_identity(void)
@@ -368,10 +426,12 @@ void test_every_flipped_byte_is_corrupt_and_loads_empty(void)
         mem.data = good;
         mem.data[i] ^= 0x01;
         EnrollmentStore b(mem);
-        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::CORRUPT, b.load(0), "flipped byte accepted");
+        // The version byte 2 flips to 3: a newer format, which fails closed as well.
+        const LoadStatus want = i == 4 ? LoadStatus::UNSUPPORTED_VERSION : LoadStatus::CORRUPT;
+        TEST_ASSERT_EQUAL_MESSAGE(want, b.load(0), "flipped byte accepted");
         TEST_ASSERT_FALSE(b.hasIdentity());
         TEST_ASSERT_EQUAL(0, b.slotsUsed());
-        TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, b.lastLoadStatus());
+        TEST_ASSERT_EQUAL(want, b.lastLoadStatus());
         TEST_ASSERT_FALSE(b.available());
     }
 }
@@ -427,16 +487,31 @@ void test_wrong_magic_is_corrupt_and_newer_version_is_unsupported_even_with_vali
     fixCrc(mem.data);
     EnrollmentStore d(mem);
     TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, d.load(0));
+
+    // VERSION 3, the first one this firmware does not know, at the v2 length and longer.
+    mem.data = good;
+    mem.data[4] = 3;
+    fixCrc(mem.data);
+    EnrollmentStore e(mem);
+    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, e.load(0));
+    TEST_ASSERT_FALSE(e.available());
+
+    // A version 1 header on a file of the v2 length (or any length but 493) is damage, never migrated.
+    mem.data = good;
+    mem.data[4] = EnrollmentStore::VERSION_V1;
+    fixCrc(mem.data);
+    const int writes = mem.writes;
+    EnrollmentStore f(mem);
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, f.load(0));
+    TEST_ASSERT_EQUAL(writes, mem.writes);
 }
 
-// Every mutator and tick() on a failed-closed store: nothing may reach storage and the lockout must read as capped.
+// Every mutator and tick() on a failed-closed store: nothing may reach storage.
 static void assertFailedClosed(EnrollmentStore &st, const std::vector<uint8_t> &fileBefore)
 {
     const int writes = mem.writes;
     TEST_ASSERT_FALSE(st.available());
     TEST_ASSERT_FALSE(st.hasIdentity());
-    TEST_ASSERT_EQUAL(ENROLL_LOCKOUT_MAX_S, st.lockoutRemainingS(0));
-    TEST_ASSERT_EQUAL(ENROLL_LOCKOUT_MAX_S, st.lockoutRemainingS(1000000));
     uint8_t priv[ENROLL_PRIVKEY_LEN] = {7}, pub[ENROLL_PUBKEY_LEN];
     fillKey(pub, sizeof(pub), 0x60);
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
@@ -447,25 +522,21 @@ static void assertFailedClosed(EnrollmentStore &st, const std::vector<uint8_t> &
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.revoke(one.keyId));
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.revokeAllOthers(one.keyId));
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.rotate(one.keyId, pub, one.keyId));
-    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.recordFailure(10));
-    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.recordSuccess());
-    for (uint32_t t = 0; t <= 2 * ENROLL_LOCKOUT_MAX_S; t += 300)
+    for (uint32_t t = 0; t <= 172800; t += 300)
         st.tick(t);
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
-    TEST_ASSERT_EQUAL(ENROLL_LOCKOUT_MAX_S, st.lockoutRemainingS(2 * ENROLL_LOCKOUT_MAX_S));
     TEST_ASSERT_EQUAL(writes, mem.writes);
     TEST_ASSERT_TRUE(fileBefore == mem.data); // the bad file is kept for diagnosis, never overwritten
 }
 
 void test_corrupt_read_error_and_newer_version_fail_closed(void)
 {
-    // A real file with an identity and a running lockout - what a bad load must not let a write destroy.
+    // A real file with an identity and a slot - what a bad load must not let a write destroy.
     {
         EnrollmentStore st(mem);
         st.load(0);
         setIdentityOn(st);
-        for (int i = 0; i < 3; i++)
-            st.recordFailure(0);
+        st.addSlot(makeSlot(1), false);
     }
     const std::vector<uint8_t> good = mem.data;
 
@@ -487,7 +558,7 @@ void test_corrupt_read_error_and_newer_version_fail_closed(void)
     mem.failRead = false;
 
     mem.data = good;
-    mem.data[4] = EnrollmentStore::VERSION + 1;
+    mem.data[4] = EnrollmentStore::VERSION + 1; // VERSION 3
     fixCrc(mem.data);
     const std::vector<uint8_t> newer = mem.data;
     EnrollmentStore unsupported(mem);
@@ -495,15 +566,13 @@ void test_corrupt_read_error_and_newer_version_fail_closed(void)
     assertFailedClosed(unsupported, newer);
 }
 
-void test_read_error_then_successful_reload_restores_identity_and_lockout(void)
+void test_read_error_then_successful_reload_restores_identity_and_slots(void)
 {
     {
         EnrollmentStore st(mem);
         st.load(0);
         setIdentityOn(st);
         st.addSlot(makeSlot(1), false);
-        for (int i = 0; i < 3; i++)
-            st.recordFailure(0);
     }
     mem.failRead = true;
     EnrollmentStore st(mem);
@@ -512,12 +581,9 @@ void test_read_error_then_successful_reload_restores_identity_and_lockout(void)
     mem.failRead = false;
     TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(10)); // the retry
     TEST_ASSERT_TRUE(st.available());
-    TEST_ASSERT_TRUE(st.hasIdentity());
+    expectOriginalIdentity(st, "identity after the retry");
     TEST_ASSERT_EQUAL(1, st.slotsUsed());
-    TEST_ASSERT_EQUAL(3, st.failureCount());
-    TEST_ASSERT_EQUAL(600, st.lockoutRemainingS(10));
-    TEST_ASSERT_EQUAL(EnrollResult::OK, st.recordFailure(10)); // writable again
-    TEST_ASSERT_EQUAL(1200, st.lockoutRemainingS(10));
+    TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(2), false)); // writable again
 }
 
 void test_wipe_lifts_failed_closed_store(void)
@@ -530,7 +596,6 @@ void test_wipe_lifts_failed_closed_store(void)
     TEST_ASSERT_FALSE(mem.exists);
     TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.lastLoadStatus());
     TEST_ASSERT_TRUE(st.available());
-    TEST_ASSERT_EQUAL(0, st.lockoutRemainingS(0));
     setIdentityOn(st);
     EnrollmentStore b(mem);
     TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0));
@@ -543,8 +608,6 @@ void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(vo
     st.load(0);
     setIdentityOn(st);
     st.addSlot(makeSlot(1), false);
-    for (int i = 0; i < 3; i++)
-        st.recordFailure(0);
     EnrollmentStore::setFactoryResetTarget(&st);
     TEST_ASSERT_TRUE(st.available());
 
@@ -560,13 +623,11 @@ void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(vo
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
-    TEST_ASSERT_EQUAL(0, st.failureCount());
 
-    // The 7 s before the reboot: a failure, a tick or a fresh identity must not recreate the file.
+    // The 7 s before the reboot: a tick or a fresh identity must not recreate the file.
     const int writes = mem.writes;
-    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.recordFailure(5));
     st.tick(5);
-    st.tick(5 + ENROLL_LOCKOUT_PERSIST_INTERVAL_S);
+    st.tick(605);
     uint8_t pub[ENROLL_PUBKEY_LEN];
     fillKey(pub, sizeof(pub), 0x70);
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
@@ -811,7 +872,7 @@ static void failedReset(AtomicFileStorage &storage, const std::map<std::string, 
 
 // Review DEF-002 residual (REV-03 c, d): the reset-pending flag (GPREGRET2 on the device) is set before the reset's
 // first filesystem operation and survives the soft reboot that follows a reset. With the delete still failing at boot,
-// load() loads nothing and fails closed (READ_ERROR: no identity, writes refused, lockout capped), boot after boot,
+// load() loads nothing and fails closed (READ_ERROR: no identity, writes refused), boot after boot,
 // keeping the flag; the first load whose delete holds - a retry or a later boot - clears the flag and finds a fresh
 // store, and the identity minted then is not deleted again. A soft reboot at any operation of a working reset (a crash,
 // not a power loss) never brings the old identity back either. Known limit, pinned: a power cycle clears the register,
@@ -831,7 +892,6 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
         TEST_ASSERT_FALSE(b.available());
         TEST_ASSERT_FALSE(b.hasIdentity());
         TEST_ASSERT_EQUAL(0, b.slotsUsed());
-        TEST_ASSERT_EQUAL(ENROLL_LOCKOUT_MAX_S, b.lockoutRemainingS(0));
         uint8_t priv[ENROLL_PRIVKEY_LEN] = {1}, pub[ENROLL_PUBKEY_LEN];
         fillKey(pub, sizeof(pub), 0x73);
         TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, b.setIdentity(priv, pub));
@@ -957,6 +1017,78 @@ void test_load_deletes_stale_tmp_first(void)
     TEST_ASSERT_TRUE(flash.has(MAIN_FILE));
 }
 
+// Operations of a load() that migrates the v1 file on flash: the stale-copy recovery, the read, then the write.
+static int migrationOps(AtomicFileStorage &storage, const std::vector<uint8_t> &v1)
+{
+    flash.files.clear();
+    flash.files[MAIN_FILE] = v1;
+    flash.reboot();
+    EnrollmentStore st(storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_TRUE(flash.ops >= 7);
+    return flash.ops;
+}
+
+// After a faulted migration and a reboot: the file was never without the identity (the intact v1 file or the migrated
+// v2 one), and the boot loads OK with the original key pair, no slot, a v2 file on flash and no temporary copy.
+static void expectIdentityKeptAfterReboot(AtomicFileStorage &storage, const std::vector<uint8_t> &v1, const char *what)
+{
+    flash.reboot();
+    TEST_ASSERT_TRUE_MESSAGE(flash.has(MAIN_FILE), what);
+    if (flash.files[MAIN_FILE] != v1)
+        TEST_ASSERT_EQUAL_MESSAGE(FILE_SIZE, flash.files[MAIN_FILE].size(), what);
+    EnrollmentStore b(storage);
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, b.load(0), what);
+    expectOriginalIdentity(b, what);
+    TEST_ASSERT_EQUAL_MESSAGE(0, b.slotsUsed(), what);
+    TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), what);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(EnrollmentStore::VERSION, flash.files[MAIN_FILE][4], what);
+}
+
+// D1 fault injection: one failing operation, or a power loss, at every FileOps operation of a migrating load(). The
+// load is OK with the original identity or fails closed (never MISSING, no identity in RAM for the engine to replace),
+// and after the reboot the identity is there, unchanged. A write whose bytes read back wrong is refused the same way.
+void test_v1_migration_fault_at_every_file_operation_never_loses_identity(void)
+{
+    AtomicFileStorage storage(flash);
+    const std::vector<uint8_t> v1 = v1ImageBytes();
+    const int n = migrationOps(storage, v1);
+    char what[48];
+    for (int k = 0; k <= n; k++) {
+        for (int powerLoss = 0; powerLoss < 2; powerLoss++) {
+            snprintf(what, sizeof(what), "%s at operation %d", powerLoss ? "power loss" : "failure", k);
+            flash.files.clear();
+            flash.files[MAIN_FILE] = v1;
+            flash.reboot();
+            if (powerLoss)
+                flash.powerLossAt = k;
+            else
+                flash.failAt = k;
+            EnrollmentStore st(storage);
+            const LoadStatus s = st.load(0);
+            TEST_ASSERT_NOT_EQUAL_MESSAGE(LoadStatus::MISSING, s, what);
+            if (s == LoadStatus::OK) {
+                expectOriginalIdentity(st, what);
+                TEST_ASSERT_EQUAL_MESSAGE(0, st.slotsUsed(), what);
+            } else {
+                TEST_ASSERT_FALSE_MESSAGE(st.available(), what);
+                TEST_ASSERT_FALSE_MESSAGE(st.hasIdentity(), what);
+            }
+            expectIdentityKeptAfterReboot(storage, v1, what);
+        }
+    }
+
+    flash.files.clear();
+    flash.files[MAIN_FILE] = v1;
+    flash.reboot();
+    flash.corruptCreate = true;
+    EnrollmentStore st(storage);
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::READ_ERROR, st.load(0), "bad readback accepted");
+    TEST_ASSERT_TRUE(flash.files[MAIN_FILE] == v1);
+    TEST_ASSERT_FALSE(flash.has(TMP_FILE));
+    expectIdentityKeptAfterReboot(storage, v1, "bad readback");
+}
+
 void test_four_slots_then_full(void)
 {
     EnrollmentStore st(mem);
@@ -1034,21 +1166,6 @@ void test_replace_all_write_failure_keeps_every_old_slot(void)
         TEST_ASSERT_NOT_NULL(st.find(s.keyId));
     }
     TEST_ASSERT_TRUE(before == mem.data);
-}
-
-void test_add_resets_failure_counter_in_same_write(void)
-{
-    EnrollmentStore st(mem);
-    st.load(0);
-    st.recordFailure(0);
-    st.recordFailure(0);
-    st.recordFailure(0);
-    TEST_ASSERT_EQUAL(600, st.lockoutRemainingS(0));
-    TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1), false));
-    EnrollmentStore b(mem);
-    b.load(0);
-    TEST_ASSERT_EQUAL(0, b.failureCount());
-    TEST_ASSERT_EQUAL(0, b.lockoutRemainingS(0));
 }
 
 void test_revoke_one_and_unknown(void)
@@ -1169,224 +1286,107 @@ void test_identity_write_failure_leaves_no_identity(void)
     TEST_ASSERT_TRUE(st.hasIdentity());
 }
 
-void test_lockout_schedule_doubles_to_24h_cap(void)
-{
-    TEST_ASSERT_EQUAL(0, EnrollmentStore::lockoutForFailures(0));
-    TEST_ASSERT_EQUAL(0, EnrollmentStore::lockoutForFailures(2));
-    TEST_ASSERT_EQUAL(600, EnrollmentStore::lockoutForFailures(3));
-    TEST_ASSERT_EQUAL(1200, EnrollmentStore::lockoutForFailures(4));
-    TEST_ASSERT_EQUAL(2400, EnrollmentStore::lockoutForFailures(5));
-    TEST_ASSERT_EQUAL(76800, EnrollmentStore::lockoutForFailures(10)); // 600 * 2^7, last value below the cap
-    TEST_ASSERT_EQUAL(86400, EnrollmentStore::lockoutForFailures(11));
-    TEST_ASSERT_EQUAL(86400, EnrollmentStore::lockoutForFailures(255));
-}
+// ---- D1: VERSION 1 (v0 firmware) -> VERSION 2
 
-void test_failures_below_threshold_do_not_lock_but_persist(void)
+// The identity carries over; the v0 slots and the counter do not. The v2 file is on storage before load() returns
+// (one write), a reload of it writes nothing more, and the migrated store is usable.
+void test_v1_file_migrates_keeping_identity_dropping_slots_and_counter(void)
 {
+    mem.data = v1ImageBytes();
+    mem.exists = true;
     EnrollmentStore st(mem);
-    st.load(0);
-    st.recordFailure(10);
-    st.recordFailure(20);
-    TEST_ASSERT_EQUAL(0, st.lockoutRemainingS(20));
-    EnrollmentStore b(mem);
-    b.load(0);
-    TEST_ASSERT_EQUAL(2, b.failureCount());
-    TEST_ASSERT_EQUAL(0, b.lockoutRemainingS(0));
-    b.recordFailure(0);
-    TEST_ASSERT_EQUAL(600, b.lockoutRemainingS(0)); // the persisted count carries over: this is the 3rd
-}
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_TRUE(st.available());
+    expectOriginalIdentity(st, "migrated identity");
+    TEST_ASSERT_EQUAL(0, st.slotsUsed());
+    EnrollmentSlot one = idSlot(1), two = idSlot(2);
+    TEST_ASSERT_NULL_MESSAGE(st.find(one.keyId), "a v0 slot survived the migration");
+    TEST_ASSERT_NULL(st.find(two.keyId));
+    TEST_ASSERT_EQUAL_MESSAGE(1, mem.writes, "the migration was not written by load()");
+    TEST_ASSERT_EQUAL(FILE_SIZE, mem.data.size());
+    TEST_ASSERT_EQUAL_UINT8(EnrollmentStore::VERSION, mem.data[4]);
 
-void test_lockout_counts_down_with_uptime_and_survives_reboot(void)
-{
-    EnrollmentStore st(mem);
-    st.load(1000);
-    st.recordFailure(1000);
-    st.recordFailure(1000);
-    st.recordFailure(1000);
-    TEST_ASSERT_EQUAL(600, st.lockoutRemainingS(1000));
-    TEST_ASSERT_EQUAL(100, st.lockoutRemainingS(1500));
-    TEST_ASSERT_EQUAL(0, st.lockoutRemainingS(1600));
-    TEST_ASSERT_EQUAL(0, st.lockoutRemainingS(5000));
-
-    // Reboot immediately: uptime restarts near zero but the remaining lockout and count are kept, not reset to 0.
-    EnrollmentStore b(mem);
-    b.load(5);
-    TEST_ASSERT_EQUAL(3, b.failureCount());
-    TEST_ASSERT_EQUAL(600, b.lockoutRemainingS(5));
-    TEST_ASSERT_EQUAL(1, b.lockoutRemainingS(604));
-    TEST_ASSERT_EQUAL(0, b.lockoutRemainingS(605));
-}
-
-void test_fourth_failure_doubles_and_cap_holds_across_reload(void)
-{
-    EnrollmentStore st(mem);
-    st.load(0);
-    for (int i = 0; i < 4; i++)
-        st.recordFailure(0);
-    TEST_ASSERT_EQUAL(1200, st.lockoutRemainingS(0));
-    for (int i = 0; i < 20; i++)
-        st.recordFailure(0);
-    TEST_ASSERT_EQUAL(86400, st.lockoutRemainingS(0));
-    EnrollmentStore b(mem);
-    b.load(0);
-    TEST_ASSERT_EQUAL(24, b.failureCount());
-    TEST_ASSERT_EQUAL(86400, b.lockoutRemainingS(0));
-}
-
-void test_success_resets_counter_and_lockout_persistently(void)
-{
-    EnrollmentStore st(mem);
-    st.load(0);
-    for (int i = 0; i < 5; i++)
-        st.recordFailure(0);
-    TEST_ASSERT_EQUAL(EnrollResult::OK, st.recordSuccess());
-    TEST_ASSERT_EQUAL(0, st.failureCount());
-    TEST_ASSERT_EQUAL(0, st.lockoutRemainingS(0));
-    EnrollmentStore b(mem);
-    b.load(0);
-    TEST_ASSERT_EQUAL(0, b.failureCount());
-    TEST_ASSERT_EQUAL(0, b.lockoutRemainingS(0));
-}
-
-// The countdown is flash wear on a 1 Hz tick: one write per 10 min, plus one at expiry.
-void test_tick_persists_decrement_at_most_every_10_min_and_at_expiry(void)
-{
-    EnrollmentStore st(mem);
-    st.load(0);
-    for (int i = 0; i < 5; i++)
-        st.recordFailure(0); // 2400 s
-    const int base = mem.writes;
-    for (uint32_t t = 1; t < 600; t++)
-        st.tick(t);
-    TEST_ASSERT_EQUAL(base, mem.writes);
-    st.tick(600);
-    TEST_ASSERT_EQUAL(base + 1, mem.writes);
-    for (uint32_t t = 601; t < 1200; t++)
-        st.tick(t);
-    TEST_ASSERT_EQUAL(base + 1, mem.writes);
-    st.tick(1200);
-    TEST_ASSERT_EQUAL(base + 2, mem.writes);
-
-    // A reboot at t=1300 loses less than 10 min of countdown: the file says 1200 s (as of t=1200).
-    EnrollmentStore b(mem);
-    b.load(0);
-    TEST_ASSERT_EQUAL(1200, b.lockoutRemainingS(0));
-
-    // Expiry is written at once (not at the next 10 min mark), so a later reboot does not re-lock.
-    st.tick(2401);
-    TEST_ASSERT_EQUAL(base + 3, mem.writes);
-    EnrollmentStore c(mem);
-    c.load(0);
-    TEST_ASSERT_EQUAL(0, c.lockoutRemainingS(0));
-    st.tick(3000); // idle: nothing left to persist
-    TEST_ASSERT_EQUAL(base + 3, mem.writes);
-}
-
-void test_failure_counts_even_when_the_write_fails(void)
-{
-    EnrollmentStore st(mem);
-    st.load(0);
-    mem.failWrite = true;
-    for (int i = 0; i < 4; i++)
-        TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.recordFailure(0));
-    TEST_ASSERT_EQUAL(4, st.failureCount());
-    TEST_ASSERT_EQUAL(1200, st.lockoutRemainingS(0));
-    mem.failWrite = false;
-    st.tick(600); // the unsaved state is retried by the next tick once the retry backoff has passed
-    TEST_ASSERT_EQUAL(1, mem.writes);
-    EnrollmentStore b(mem);
-    b.load(0);
-    TEST_ASSERT_EQUAL(4, b.failureCount());
-    TEST_ASSERT_EQUAL(600, b.lockoutRemainingS(0));
-}
-
-void test_success_write_failure_keeps_counter(void)
-{
-    EnrollmentStore st(mem);
-    st.load(0);
-    for (int i = 0; i < 3; i++)
-        st.recordFailure(0);
-    mem.failWrite = true;
-    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.recordSuccess());
-    TEST_ASSERT_EQUAL(3, st.failureCount());
-    TEST_ASSERT_EQUAL(600, st.lockoutRemainingS(0));
-}
-
-// A failure below the lockout threshold changes no countdown, so only the unsaved mark brings it to flash; without
-// it a reboot forgets the failure and an attacker gets the first two guesses back after every power cycle.
-void test_sub_threshold_failure_unsaved_by_failed_write_is_retried_by_tick(void)
-{
-    EnrollmentStore st(mem);
-    st.load(0);
-    mem.failWrite = true;
-    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.recordFailure(0));
-    TEST_ASSERT_EQUAL(1, st.failureCount());
-    TEST_ASSERT_EQUAL(0, st.lockoutRemainingS(0));
-    mem.failWrite = false;
-    for (uint32_t t = 1; t <= ENROLL_PERSIST_RETRY_MIN_S; t++)
-        st.tick(t);
-    TEST_ASSERT_EQUAL(1, mem.writes);
     EnrollmentStore b(mem);
     TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0));
-    TEST_ASSERT_EQUAL(1, b.failureCount());
-    for (uint32_t t = ENROLL_PERSIST_RETRY_MIN_S + 1; t < 3000; t++)
-        st.tick(t); // saved: nothing more to write
+    expectOriginalIdentity(b, "identity after the migrated reload");
+    TEST_ASSERT_EQUAL(0, b.slotsUsed());
     TEST_ASSERT_EQUAL(1, mem.writes);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, b.addSlot(makeSlot(1), false)); // a v0 key may enroll again, as a new slot
+    TEST_ASSERT_EQUAL(1, b.slotsUsed());
 }
 
-// A flash that keeps failing is retried with backoff, not hammered on every 1 Hz tick; that includes the expiry write,
-// which is otherwise due at once. Retrying must not stop either, and a later success writes the real state.
-void test_failing_writes_are_retried_with_bounded_backoff_including_at_expiry(void)
+// A v1 file without an identity migrates to an empty v2 store (the engine then generates one, as on a first start).
+void test_v1_file_without_identity_migrates_empty(void)
 {
+    mem.data = v1ImageBytes(false);
+    mem.exists = true;
     EnrollmentStore st(mem);
-    st.load(0);
-    for (int i = 0; i < 3; i++)
-        st.recordFailure(0); // 600 s, persisted
-    mem.failWrite = true;
-    for (uint32_t t = 1; t < 600; t++)
-        st.tick(t);
-    const int before = mem.attempts;
-    for (uint32_t t = 600; t < 3600; t++)
-        st.tick(t);
-    const int retries = mem.attempts - before;
-    // Expiry at 600, then retries 10, 20, 40 ... s apart, capped at 600: 10 attempts in these 3000 s (not 3000).
-    TEST_ASSERT_GREATER_OR_EQUAL(5, retries);
-    TEST_ASSERT_LESS_OR_EQUAL(12, retries);
-    mem.failWrite = false;
-    for (uint32_t t = 3600; t <= 3600 + ENROLL_LOCKOUT_PERSIST_INTERVAL_S; t++)
-        st.tick(t);
-    TEST_ASSERT_EQUAL(4, mem.writes); // 3 failures, then one successful retry
-    EnrollmentStore b(mem);
-    b.load(0);
-    TEST_ASSERT_EQUAL(0, b.lockoutRemainingS(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_FALSE(st.hasIdentity());
+    TEST_ASSERT_EQUAL(0, st.slotsUsed());
+    TEST_ASSERT_EQUAL(1, mem.writes);
+    TEST_ASSERT_EQUAL(FILE_SIZE, mem.data.size());
 }
 
-// A device that reboots more often than the 10 min write interval (brown-outs, a crash loop) must still count the
-// lockout down: the first write after boot comes after ENROLL_LOCKOUT_FIRST_PERSIST_S. Without it every boot restarts
-// from the same persisted value and the lockout never ends. Each boot writes once, and the file never claims less time
-// than truly remains (here each 100 s boot burns 98 s but only 60 s are credited).
-void test_lockout_counts_down_across_boots_shorter_than_persist_interval(void)
+// A damaged v1 file is CORRUPT like a damaged v2 one: bad CRC, truncated, over-long. Nothing is written.
+void test_damaged_v1_file_is_corrupt_and_not_migrated(void)
 {
-    {
+    const std::vector<uint8_t> good = v1ImageBytes();
+    std::vector<std::vector<uint8_t>> bad;
+    bad.push_back(good);
+    bad.back()[100] ^= 0x01;
+    bad.push_back(std::vector<uint8_t>(good.begin(), good.end() - 1));
+    bad.push_back(good);
+    bad.back().push_back(0);
+    for (const auto &img : bad) {
+        mem = MemStorage();
+        mem.data = img;
+        mem.exists = true;
         EnrollmentStore st(mem);
-        st.load(0);
-        for (int i = 0; i < 3; i++)
-            st.recordFailure(0); // 600 s
+        TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, st.load(0));
+        TEST_ASSERT_FALSE(st.available());
+        TEST_ASSERT_FALSE(st.hasIdentity());
+        TEST_ASSERT_EQUAL(0, mem.writes);
+        TEST_ASSERT_TRUE(mem.data == img);
     }
-    uint32_t expected = 600;
-    for (int boot = 1; boot <= 10; boot++) {
-        EnrollmentStore st(mem);
-        TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(2));
-        TEST_ASSERT_EQUAL(expected, st.lockoutRemainingS(2));
-        const int writes = mem.writes;
-        for (uint32_t t = 3; t < 100; t++)
-            st.tick(t);
-        TEST_ASSERT_EQUAL_MESSAGE(writes + 1, mem.writes, "one countdown write per short boot");
-        expected -= ENROLL_LOCKOUT_FIRST_PERSIST_S;
-    }
-    EnrollmentStore after(mem);
-    after.load(2);
-    TEST_ASSERT_EQUAL(0, after.lockoutRemainingS(2));
+}
+
+// The migration write fails: READ_ERROR, failed closed (no identity in RAM, so the engine cannot mint one; writes
+// refused), the v1 file untouched. The engine's load() retry then migrates with the same identity. A factory-reset
+// latch refusing the write is the same case.
+void test_v1_migration_write_failure_is_read_error_and_retry_keeps_identity(void)
+{
+    const std::vector<uint8_t> v1 = v1ImageBytes();
+    mem.data = v1;
+    mem.exists = true;
+    mem.failWrite = true;
+    EnrollmentStore st(mem);
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::READ_ERROR, st.load(0), "a failed migration must not read as MISSING");
+    TEST_ASSERT_FALSE(st.available());
+    TEST_ASSERT_FALSE(st.hasIdentity());
+    TEST_ASSERT_EQUAL(0, st.slotsUsed());
+    uint8_t priv[ENROLL_PRIVKEY_LEN] = {7}, pub[ENROLL_PUBKEY_LEN];
+    fillKey(pub, sizeof(pub), 0x61);
+    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
+    TEST_ASSERT_TRUE(mem.data == v1);
+
+    mem.failWrite = false;
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(10)); // the retry
+    TEST_ASSERT_TRUE(st.available());
+    expectOriginalIdentity(st, "identity after the retried migration");
+    TEST_ASSERT_EQUAL(0, st.slotsUsed());
+    TEST_ASSERT_EQUAL(FILE_SIZE, mem.data.size());
+
+    mem = MemStorage();
+    mem.data = v1;
+    mem.exists = true;
+    EnrollmentStore::latchFactoryResetForTest();
+    EnrollmentStore latched(mem);
+    TEST_ASSERT_NOT_EQUAL(LoadStatus::OK, latched.load(0));
+    TEST_ASSERT_NOT_EQUAL(LoadStatus::MISSING, latched.lastLoadStatus());
+    TEST_ASSERT_FALSE(latched.hasIdentity());
+    TEST_ASSERT_EQUAL(0, mem.attempts);
+    TEST_ASSERT_TRUE(mem.data == v1);
 }
 
 // Stands in for FSCom in readEnrollmentFile(): the stat result is passed in, open() succeeds only when readable.
@@ -1444,7 +1444,6 @@ void test_wipe_removes_everything_and_failed_wipe_keeps_state(void)
     st.load(0);
     setIdentityOn(st);
     st.addSlot(makeSlot(1), false);
-    st.recordFailure(0);
     mem.failRemove = true;
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.wipe());
     TEST_ASSERT_TRUE(st.hasIdentity());
@@ -1453,7 +1452,6 @@ void test_wipe_removes_everything_and_failed_wipe_keeps_state(void)
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.wipe());
     TEST_ASSERT_FALSE(st.hasIdentity());
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
-    TEST_ASSERT_EQUAL(0, st.failureCount());
     TEST_ASSERT_FALSE(mem.exists);
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
@@ -1568,7 +1566,7 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     EnrollmentStore st; // default storage: the real file on the portduino FS
     TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
     setIdentityOn(st);
-    TEST_ASSERT_EQUAL(EnrollResult::OK, st.recordFailure(0));
+    TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1), false));
     TEST_ASSERT_TRUE(FSCom.exists(ENROLLMENT_FILE_PATH));
     EnrollmentStore::setFactoryResetTarget(&st);
 
@@ -1579,11 +1577,11 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     TEST_ASSERT_FALSE(st.hasIdentity());
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
-    TEST_ASSERT_EQUAL(0, st.failureCount());
+    TEST_ASSERT_EQUAL(0, st.slotsUsed());
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
     // What the module may still do before the reboot: none of it may write the file back.
-    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.recordFailure(5));
-    st.tick(5 + ENROLL_LOCKOUT_PERSIST_INTERVAL_S);
+    TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(2), false));
+    st.tick(605);
     uint8_t pub[ENROLL_PUBKEY_LEN];
     fillKey(pub, sizeof(pub), 0x72);
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
@@ -1707,13 +1705,13 @@ void setup()
     UNITY_BEGIN();
     RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     RUN_TEST(test_missing_file_loads_empty_and_reports_missing);
-    RUN_TEST(test_roundtrip_identity_slots_and_counter);
+    RUN_TEST(test_roundtrip_identity_and_slots);
     RUN_TEST(test_identity_set_once_and_private_key_hidden_without_identity);
     RUN_TEST(test_every_flipped_byte_is_corrupt_and_loads_empty);
     RUN_TEST(test_truncated_and_overlong_files_are_corrupt);
     RUN_TEST(test_wrong_magic_is_corrupt_and_newer_version_is_unsupported_even_with_valid_crc);
     RUN_TEST(test_corrupt_read_error_and_newer_version_fail_closed);
-    RUN_TEST(test_read_error_then_successful_reload_restores_identity_and_lockout);
+    RUN_TEST(test_read_error_then_successful_reload_restores_identity_and_slots);
     RUN_TEST(test_wipe_lifts_failed_closed_store);
     RUN_TEST(test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched);
     RUN_TEST(test_factory_reset_without_target_still_latches);
@@ -1730,24 +1728,17 @@ void setup()
     RUN_TEST(test_invalid_slot_arguments_rejected);
     RUN_TEST(test_replace_all_revokes_others_in_one_write);
     RUN_TEST(test_replace_all_write_failure_keeps_every_old_slot);
-    RUN_TEST(test_add_resets_failure_counter_in_same_write);
     RUN_TEST(test_revoke_one_and_unknown);
     RUN_TEST(test_revoke_all_others_keeps_only_caller);
     RUN_TEST(test_rotate_keeps_slot_and_label_and_removes_old_key);
     RUN_TEST(test_rotate_collision_unknown_caller_and_bad_key);
     RUN_TEST(test_write_failure_rolls_back_every_mutation);
     RUN_TEST(test_identity_write_failure_leaves_no_identity);
-    RUN_TEST(test_lockout_schedule_doubles_to_24h_cap);
-    RUN_TEST(test_failures_below_threshold_do_not_lock_but_persist);
-    RUN_TEST(test_lockout_counts_down_with_uptime_and_survives_reboot);
-    RUN_TEST(test_fourth_failure_doubles_and_cap_holds_across_reload);
-    RUN_TEST(test_success_resets_counter_and_lockout_persistently);
-    RUN_TEST(test_tick_persists_decrement_at_most_every_10_min_and_at_expiry);
-    RUN_TEST(test_failure_counts_even_when_the_write_fails);
-    RUN_TEST(test_success_write_failure_keeps_counter);
-    RUN_TEST(test_sub_threshold_failure_unsaved_by_failed_write_is_retried_by_tick);
-    RUN_TEST(test_failing_writes_are_retried_with_bounded_backoff_including_at_expiry);
-    RUN_TEST(test_lockout_counts_down_across_boots_shorter_than_persist_interval);
+    RUN_TEST(test_v1_file_migrates_keeping_identity_dropping_slots_and_counter);
+    RUN_TEST(test_v1_file_without_identity_migrates_empty);
+    RUN_TEST(test_damaged_v1_file_is_corrupt_and_not_migrated);
+    RUN_TEST(test_v1_migration_write_failure_is_read_error_and_retry_keeps_identity);
+    RUN_TEST(test_v1_migration_fault_at_every_file_operation_never_loses_identity);
     RUN_TEST(test_read_enrollment_file_needs_positive_evidence_for_missing);
     RUN_TEST(test_wipe_removes_everything_and_failed_wipe_keeps_state);
     RUN_TEST(test_protected_path_covers_file_and_tmp);

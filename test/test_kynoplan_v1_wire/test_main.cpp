@@ -1356,7 +1356,7 @@ static void test_engine_reservedBody_negatives_unsupported_byteExact(void)
         expectSent(d, n.responseFrame, n.name);
         TEST_ASSERT_EQUAL_STRING_MESSAGE(n.stage, rejectStageName(d.engine.lastRejectStage()), n.name);
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, d.store.slotsUsed(), n.name);
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.store.failureCount(), n.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.engine.cooldownForTest().failures(), n.name);
     }
     TEST_ASSERT_EQUAL_UINT32(5, checked);
 }

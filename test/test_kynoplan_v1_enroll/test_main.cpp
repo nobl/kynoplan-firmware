@@ -32,14 +32,25 @@
 //  - SPEC 6.2 HOLD as a gesture: recognised at the tick after exactly 1000 ms held (999 nothing), once per press,
 //    wrap-safe; RELEASE on every release edge. Haptic sequences: SUCCESS = SHORT at 0 and 300 ms, FAILURE = LONG at 0
 //    and 1000 ms (299 / 999 nothing yet); no LED. Without a transaction the engine never owns the button and plays
-//    nothing, however long it is held.
+//    nothing, however long it is held;
+//  - SPEC 7.4/10.4 enrollment cooldown (EnrollCooldown.cpp; the transaction that records failed Proofs comes later):
+//    the policy of lockout_timing.json (3, 60 000 ms, not persistent); no cooldown after 1 or 2 failures; the 3rd
+//    starts [s, s + 60 000) and resets the counter; the remaining time is 1 at s + 59 999 and 0 at s + 60 000, across
+//    the 32-bit wrap; clear() (a success) resets cooldown and counter. GetAuthorizationStatus reports it in
+//    lockout_remaining_ms at the frame's instant; it is never written to the store, a reboot (a new engine over the
+//    same storage) and a factory reset clear it;
+//  - D1: begin() over a store file of VERSION 1 (v0 firmware) keeps the identity (the fixture DeviceChallenge byte
+//    for byte) and drops the slots and counter in one write before any frame; the v0-enrolled key no longer
+//    authenticates.
 //
 // Regressions guarded: the field-length check moved back before the version check (v0 clients then get
 // ERROR_MALFORMED instead of the supported range), GetAuthorizationStatus re-exempted from the version check, a v1
 // device answering v0 frames with its old version or range, a reserved v0 enrollment body treated as known, a v0 label
 // left in any handshake label, a 199-byte secure frame length, enrollment_transports other than BLE, an enrollment
-// body that creates state before the transaction exists, the HOLD tick off by one, and SUCCESS indistinguishable
-// from the TICK or FAILURE.
+// body that creates state before the transaction exists, the HOLD tick off by one, SUCCESS indistinguishable from the
+// TICK or FAILURE; a cooldown kept in static or persistent state, a counter not reset at the 3rd failure, a remaining
+// time of 0 inside the cooldown or an off-by-one end, a factory reset that keeps it; a migration that keeps v0 slots,
+// loses or regenerates the identity, or is deferred past the first frame.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: Gesture and SignalPlayer must not be linked into an unflagged build (probed through their mangled
@@ -55,6 +66,8 @@ extern "C" void kpProbeSignalUpdate() __asm__("_ZN8kynoplan12SignalPlayer6update
 #include "modules/optional/KynoPlanGnss/Gesture.h"
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
 #include "support/KpProtocolVectorsV1.h"
+#include <ErriezCRC32.h>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -192,7 +205,32 @@ struct RecordingHaptics : SignalOutput {
     void haptic(HapticCue c) override { cues.push_back(Cue{clock ? *clock : 0, c}); }
 };
 
-// A device holding the fixture identity with client_static enrolled through the store (no enrollment flow).
+// The store file v0 firmware wrote (EnrollmentStore VERSION_V1): identity, slots and the persistent failure counter.
+struct V1StoreImage {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t hasIdentity;
+    uint8_t failureCount;
+    uint8_t reserved;
+    uint32_t lockoutRemainingS;
+    uint8_t identityPriv[ENROLL_PRIVKEY_LEN];
+    uint8_t identityPub[ENROLL_PUBKEY_LEN];
+    EnrollmentSlot slots[ENROLL_SLOT_COUNT];
+    uint32_t crc;
+} __attribute__((packed));
+static_assert(sizeof(V1StoreImage) == 493, "v1 store layout");
+
+EnrollmentSlot clientStaticSlot()
+{
+    EnrollmentSlot slot = {};
+    memcpy(slot.clientPublicKey, key("client_static").publicKey.data, PUBLIC_KEY_BYTES);
+    shortKeyId(slot.clientPublicKey, slot.keyId);
+    slot.flags = SLOT_FLAG_USED;
+    return slot;
+}
+
+// A device holding the fixture identity with client_static enrolled through the store (no enrollment flow). With
+// fromV1Image the storage instead holds the v0 firmware's file with that identity and slot, and begin() loads it.
 struct Device {
     MemStorage storage;
     EnrollmentStore store{storage};
@@ -203,16 +241,29 @@ struct Device {
     RecordingHaptics haptics;
     ProtocolEngine engine{store, clock, entropy, transport, status, haptics};
 
-    Device()
+    explicit Device(bool fromV1Image = false)
     {
         haptics.clock = &clock.ms;
         const KpV1TestKey &id = key("device_identity");
-        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
-        TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
-        EnrollmentSlot slot = {};
-        memcpy(slot.clientPublicKey, key("client_static").publicKey.data, PUBLIC_KEY_BYTES);
-        shortKeyId(slot.clientPublicKey, slot.keyId);
-        TEST_ASSERT_EQUAL(EnrollResult::OK, store.addSlot(slot, false));
+        if (fromV1Image) {
+            V1StoreImage img = {};
+            img.magic = EnrollmentStore::MAGIC;
+            img.version = EnrollmentStore::VERSION_V1;
+            img.hasIdentity = 1;
+            img.failureCount = 4;
+            img.lockoutRemainingS = 1200;
+            memcpy(img.identityPriv, id.privateScalar.data, ENROLL_PRIVKEY_LEN);
+            memcpy(img.identityPub, id.publicKey.data, ENROLL_PUBKEY_LEN);
+            img.slots[0] = clientStaticSlot();
+            img.crc = crc32Buffer(&img, offsetof(V1StoreImage, crc));
+            memcpy(storage.data, &img, sizeof(img));
+            storage.len = sizeof(img);
+            storage.exists = true;
+        } else {
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
+            TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
+            TEST_ASSERT_EQUAL(EnrollResult::OK, store.addSlot(clientStaticSlot(), false));
+        }
         TEST_ASSERT_TRUE(engine.begin());
     }
     void feed(KpV1Bytes b) { engine.onFrame(b.data, b.size, 1); }
@@ -280,7 +331,10 @@ bool isEnrollmentBody(pb_size_t body)
 } // namespace
 
 void setUp(void) {}
-void tearDown(void) {}
+void tearDown(void)
+{
+    EnrollmentStore::clearFactoryResetLatchForTest(); // the cooldown reset case latches one; also after a failure
+}
 
 // Every row of the part-1 tables is replayed below; a row added at the tag fails here until it is handled.
 static void test_v1_enroll_part1_tables_complete(void)
@@ -652,6 +706,150 @@ static void test_engine_never_owns_button_without_transaction(void)
     expectNoStateChange(d, "hold");
 }
 
+// ---- SPEC 7.4 enrollment cooldown (EnrollCooldown) and store D1 migration (stage S2)
+
+// lockout_remaining_ms of a GetAuthorizationStatus fed at the device clock's current instant.
+uint32_t statusLockoutMs(Device &d, ProtocolEngine &engine)
+{
+    const Bytes in = encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 70));
+    engine.onFrame(in.data(), in.size(), 1);
+    const Bytes out = d.take("authorization status");
+    const Frame f = decodeOk(out.data(), out.size(), "authorization status");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_authorization_status_tag, f.which_body);
+    return f.body.authorization_status.lockout_remaining_ms;
+}
+
+uint32_t statusLockoutMs(Device &d)
+{
+    return statusLockoutMs(d, d.engine);
+}
+
+// The constants are the fixture policy of lockout_timing.json: 3 counted failures, 60 000 ms, not persistent.
+static void test_cooldown_constants_match_lockout_timing_policy(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(V1_LOCKOUT_POLICY.countedFailuresBeforeCooldown, ENROLL_COOLDOWN_FAILURES);
+    TEST_ASSERT_EQUAL_UINT32(V1_LOCKOUT_POLICY.cooldownMs, ENROLL_COOLDOWN_MS);
+    TEST_ASSERT_FALSE(V1_LOCKOUT_POLICY.persistent);
+}
+
+// SPEC 7.4/10.4: no cooldown after 1 or 2 failures; the 3rd starts [s, s + 60 000) and resets the counter. The
+// remaining time is 60 000 at s, 1 at s + 59 999 (never 0 while it runs), 0 at s + 60 000. Across the 32-bit wrap.
+static void test_cooldown_third_failure_starts_60000_ms_and_resets_counter(void)
+{
+    EnrollCooldown c;
+    const uint32_t s = T0 + 0x800; // s + 60 000 lies past the wrap
+    c.recordFailure(s - 2000);
+    TEST_ASSERT_EQUAL_UINT32(1, c.failures());
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(s - 2000));
+    c.recordFailure(s - 1000);
+    TEST_ASSERT_EQUAL_UINT32(2, c.failures());
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(s - 1000));
+    c.recordFailure(s);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, c.failures(), "counter not reset by the 3rd failure");
+    TEST_ASSERT_EQUAL_UINT32(60000, c.remainingMs(s));
+    TEST_ASSERT_EQUAL_UINT32(30000, c.remainingMs(s + 30000));
+    TEST_ASSERT_EQUAL_UINT32(1, c.remainingMs(s + 59999));
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(s + 60000));
+    // Expired for good at s + 60 000 itself: once the elapsed time wraps 2^32 later, the same offsets read as expired,
+    // not as a new cooldown.
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(s + 10));
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(s + 60001));
+
+    // The counter restarted at 0: one more failure starts nothing, the next round needs 3 again and is 60 s again.
+    const uint32_t s2 = s + 70000;
+    c.recordFailure(s2 - 2);
+    c.recordFailure(s2 - 1);
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(s2 - 1));
+    c.recordFailure(s2);
+    TEST_ASSERT_EQUAL_UINT32(60000, c.remainingMs(s2));
+    TEST_ASSERT_EQUAL_UINT32(1, c.remainingMs(s2 + 59999));
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(s2 + 60000));
+}
+
+// SPEC 7.4: a successful enrollment (clear()) resets both the running cooldown and the counter.
+static void test_cooldown_clear_resets_cooldown_and_counter(void)
+{
+    EnrollCooldown c;
+    for (int i = 0; i < 3; i++)
+        c.recordFailure(T0);
+    TEST_ASSERT_EQUAL_UINT32(60000, c.remainingMs(T0));
+    c.recordFailure(T0 + 1);
+    c.clear();
+    TEST_ASSERT_EQUAL_UINT32(0, c.remainingMs(T0 + 2));
+    TEST_ASSERT_EQUAL_UINT32(0, c.failures());
+    c.recordFailure(T0 + 3);
+    c.recordFailure(T0 + 4);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, c.remainingMs(T0 + 4), "clear() kept a failure");
+    c.recordFailure(T0 + 5);
+    TEST_ASSERT_EQUAL_UINT32(60000, c.remainingMs(T0 + 5));
+}
+
+// SPEC 7.4/10.4 through the engine: AuthorizationStatus.lockout_remaining_ms is the cooldown's remaining time at the
+// frame's instant (1 at s + 59 999, 0 at s + 60 000). RAM only (CD-1): recording failures writes nothing, and the
+// next boot (a fresh engine loading the same storage) reports 0. A factory reset clears it (SPEC 6.5).
+static void test_engine_reports_cooldown_in_authorization_status_ram_only(void)
+{
+    Device d;
+    d.clock.ms = T0;
+    TEST_ASSERT_EQUAL_UINT32(0, statusLockoutMs(d));
+    const Bytes fileBefore(d.storage.data, d.storage.data + d.storage.len);
+    for (int i = 0; i < 3; i++)
+        d.engine.cooldownForTest().recordFailure(T0);
+    TEST_ASSERT_TRUE_MESSAGE(fileBefore == Bytes(d.storage.data, d.storage.data + d.storage.len), "cooldown persisted");
+    TEST_ASSERT_EQUAL_UINT32(60000, statusLockoutMs(d));
+    d.clock.ms = T0 + 59999;
+    TEST_ASSERT_EQUAL_UINT32(1, statusLockoutMs(d));
+    d.clock.ms = T0 + 60000;
+    TEST_ASSERT_EQUAL_UINT32(0, statusLockoutMs(d));
+
+    // Reboot: a new engine over the same storage starts without a cooldown.
+    d.clock.ms = T0 + 70000;
+    for (int i = 0; i < 3; i++)
+        d.engine.cooldownForTest().recordFailure(d.clock.ms);
+    TEST_ASSERT_EQUAL_UINT32(60000, statusLockoutMs(d));
+    {
+        ProtocolEngine rebooted{d.store, d.clock, d.entropy, d.transport, d.status, d.haptics};
+        TEST_ASSERT_TRUE(rebooted.begin());
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, statusLockoutMs(d, rebooted), "cooldown survived the reboot");
+        TEST_ASSERT_EQUAL_UINT32(0, rebooted.cooldownForTest().failures());
+    }
+
+    // Factory reset: the engine's next main-loop pass clears the running cooldown and the counter.
+    d.engine.cooldownForTest().recordFailure(d.clock.ms);
+    EnrollmentStore::latchFactoryResetForTest();
+    d.engine.poll();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, statusLockoutMs(d), "factory reset kept the cooldown");
+    TEST_ASSERT_EQUAL_UINT32(0, d.engine.cooldownForTest().failures());
+}
+
+// D1 (store VERSION 1 -> 2): begin() over the v0 firmware's file keeps the identity and drops every slot and the
+// counter in one write, before any frame. The handshake then signs with the kept identity (the fixture's
+// DeviceChallenge byte for byte) but the v0-enrolled client_static no longer authenticates, and no cooldown is set.
+static void test_v1_store_migrated_by_begin_keeps_identity_and_no_v0_slot_authenticates(void)
+{
+    const KpV1Handshake &v = V1_HANDSHAKE;
+    Device d(true);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(489, d.storage.len, "not migrated before the first frame");
+    TEST_ASSERT_EQUAL_UINT8(EnrollmentStore::VERSION, d.storage.data[4]);
+    TEST_ASSERT_EQUAL_UINT32(0, d.store.slotsUsed());
+    TEST_ASSERT_EQUAL_MEMORY(key("device_identity").publicKey.data, d.store.identityPublic(), PUBLIC_KEY_BYTES);
+    EnrollmentStore reread(d.storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, reread.load(1));
+    TEST_ASSERT_EQUAL_UINT32(0, reread.slotsUsed());
+    TEST_ASSERT_EQUAL_MEMORY(key("device_identity").publicKey.data, reread.identityPublic(), PUBLIC_KEY_BYTES);
+
+    d.entropy.sessionId = v.sessionId;
+    d.entropy.deviceNonce = v.deviceNonce.data;
+    d.entropy.ephemeral = &key(v.deviceEphemeralKey);
+    d.engine.setDeviceVersionMaxForTest(v.deviceVersionMax);
+    d.feed(V1_HANDSHAKE_FRAMES[0].frame);
+    expectBytes(d.take("device_challenge"), V1_HANDSHAKE_FRAMES[1].frame, "challenge by the migrated identity");
+    d.feed(V1_HANDSHAKE_FRAMES[2].frame);
+    TEST_ASSERT_FALSE_MESSAGE(d.engine.sessionLive(), "a v0 slot authenticated after the migration");
+    d.transport.sent.clear();
+    TEST_ASSERT_EQUAL_UINT32(0, statusLockoutMs(d));
+}
+
 // The flagged half of the unflagged probe: the mangled names it checks are the real symbols.
 static void test_unflagged_probe_symbols_resolve_here(void)
 {
@@ -681,6 +879,11 @@ void setup()
     RUN_TEST(test_haptic_failure_long_at_0_and_1000);
     RUN_TEST(test_haptic_replace_stop_and_tick);
     RUN_TEST(test_engine_never_owns_button_without_transaction);
+    RUN_TEST(test_cooldown_constants_match_lockout_timing_policy);
+    RUN_TEST(test_cooldown_third_failure_starts_60000_ms_and_resets_counter);
+    RUN_TEST(test_cooldown_clear_resets_cooldown_and_counter);
+    RUN_TEST(test_engine_reports_cooldown_in_authorization_status_ram_only);
+    RUN_TEST(test_v1_store_migrated_by_begin_keeps_identity_and_no_v0_slot_authenticates);
     RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }

@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "EnrollCooldown.h"
 #include "EnrollmentStore.h"
 #include "FrameCodec.h"
 #include "Handshake.h"
@@ -78,6 +79,8 @@ class ProtocolEngine
     // Only the u32be(device_version_max) of transcript C (handshake.json handshake_version_range); the accepted
     // version range stays [PROTOCOL_VERSION_MIN, PROTOCOL_VERSION_MAX].
     void setDeviceVersionMaxForTest(uint32_t v) { deviceVersionMax_ = v; }
+    // The 7.4 cooldown, until the enrollment transaction records failed Proofs itself.
+    EnrollCooldown &cooldownForTest() { return cooldown_; }
 #endif
 
   private:
@@ -127,7 +130,7 @@ class ProtocolEngine
     kynoplan_gnss_v1_ErrorCode rotate();
     void handleStream();
     void handOffSample(bool ignoreQueue);
-    void fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatus &out);
+    void fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatus &out, uint32_t now);
 
     void startPlain(uint32_t requestId, pb_size_t tag);
     void sendPlain();
@@ -149,6 +152,7 @@ class ProtocolEngine
 
     bool healthy_ = false;
     bool factoryResetSeen_ = false;
+    EnrollCooldown cooldown_; // 7.4, RAM only
     // A READ_ERROR load is retried from poll(): first 1 s after it, each wait doubling up to 10 min.
     static constexpr uint32_t LOAD_RETRY_MIN_MS = 1000;
     static constexpr uint32_t LOAD_RETRY_MAX_MS = 600000;

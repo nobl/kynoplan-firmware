@@ -18,8 +18,8 @@ static_assert(PUBLIC_KEY_BYTES == crypto::P256_PUBKEY_LEN && PUBLIC_KEY_PREFIX =
 
 namespace
 {
-// EnrollmentStore::tick() has no due time; its finest step is the 10 s write retry, so idle polls need be no denser.
-constexpr uint32_t POLL_IDLE_MS = ENROLL_PERSIST_RETRY_MIN_S * 1000;
+// Nothing due: EnrollmentStore::tick() only retries a factory reset's delete, which needs no denser polls.
+constexpr uint32_t POLL_IDLE_MS = 10000;
 constexpr uint32_t POLL_PENDING_MS = 20;    // a pending sample waits for the phone queue to empty
 constexpr uint32_t POLL_STREAMING_MS = 250; // firmware default heartbeat check while a stream runs
 constexpr int SESSION_ID_DRAWS = 8;
@@ -212,6 +212,7 @@ void ProtocolEngine::applyFactoryReset()
         return;
     factoryResetSeen_ = true; // the latch holds until reboot
     store_.applyFactoryReset();
+    cooldown_.clear(); // 6.5
     teardownSession();
     discardPending();
     signals_.stop();
@@ -322,7 +323,7 @@ void ProtocolEngine::handlePlain(uint32_t now)
         return;
     case kynoplan_gnss_v1_Frame_get_authorization_status_tag:
         startPlain(rid, kynoplan_gnss_v1_Frame_authorization_status_tag);
-        fillAuthorizationStatus(tx_.body.authorization_status);
+        fillAuthorizationStatus(tx_.body.authorization_status, now);
         sendPlain();
         return;
     case kynoplan_gnss_v1_Frame_client_hello_tag:
@@ -369,7 +370,7 @@ void ProtocolEngine::handleEnrollment()
     sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
 }
 
-void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatus &s)
+void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatus &s, uint32_t now)
 {
     s = kynoplan_gnss_v1_AuthorizationStatus_init_zero;
     s.slots_used = (uint32_t)store_.slotsUsed();
@@ -378,7 +379,7 @@ void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatu
         s.device_id.size = DEVICE_ID_BYTES;
         shortKeyId(store_.identityPublic(), s.device_id.bytes);
     }
-    s.lockout_remaining_ms = store_.lockoutRemainingS(clock_.uptimeS()) * 1000u;
+    s.lockout_remaining_ms = cooldown_.remainingMs(now); // 7.4, 10.4: the frame's instant, >= 1 while it runs
     if (live_) // also while streaming: plaintext status never tells an observer that positions flow
         s.session_state = kynoplan_gnss_v1_SessionState_SESSION_STATE_ESTABLISHED;
     else if (pending_.active)

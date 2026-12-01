@@ -529,7 +529,7 @@ void test_non_ble_transports_and_non_client_sources_are_refused(void)
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, decode(kynoFrames.front()).which_body);
 }
 
-/// What a dropped frame must leave as it was: the persisted store image and the store's counters.
+/// What a dropped frame must leave as it was: the persisted store image, the slots and the cooldown's failure counter.
 struct StoreSnapshot {
     Bytes image;
     bool exists;
@@ -539,7 +539,8 @@ struct StoreSnapshot {
 
 static StoreSnapshot snapshotStore()
 {
-    return {storage->data, storage->exists, kpModule->storeForTest().slotsUsed(), kpModule->storeForTest().failureCount()};
+    return {storage->data, storage->exists, kpModule->storeForTest().slotsUsed(),
+            kpModule->engineForTest().cooldownForTest().failures()};
 }
 
 /// The vectors' client_static key (V1_HANDSHAKE key_id) in a slot, so the fixture ClientHello names an enrolled key.
@@ -581,7 +582,7 @@ static void expectNeverReachedTheEngine(const KpV1PreSession &row, const StoreSn
     TEST_ASSERT_EQUAL_MESSAGE(0, meshFrames.size(), what);
     TEST_ASSERT_TRUE_MESSAGE(before.image == storage->data && before.exists == storage->exists, what);
     TEST_ASSERT_EQUAL_MESSAGE(before.slots, kpModule->storeForTest().slotsUsed(), what);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(before.failures, kpModule->storeForTest().failureCount(), what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(before.failures, kpModule->engineForTest().cooldownForTest().failures(), what);
     if (row.transport == KP_V1_TRANSPORT_USB)
         usbRowsDropped++;
     else

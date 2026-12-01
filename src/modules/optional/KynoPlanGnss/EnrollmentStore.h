@@ -6,8 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Identity key pair, client slots and failure counter in one versioned, CRC-protected /prefs file, the private key's only
-// home. NodeDB::factoryReset() latches it and deletes the file (onFactoryReset()), then /prefs; the main loop wipes RAM.
+// Identity key pair and client slots in one versioned, CRC-protected /prefs file, the private key's only home. The
+// enrollment cooldown is RAM only (EnrollCooldown). NodeDB::factoryReset() latches the store and deletes the file
+// (onFactoryReset()), then /prefs; the main loop wipes RAM.
 namespace kynoplan
 {
 
@@ -21,18 +22,6 @@ constexpr size_t ENROLL_LABEL_MAX = 16;
 constexpr const char *ENROLLMENT_FILE_PATH = "/prefs/kynoplan_gnss.bin";
 constexpr const char *ENROLLMENT_FILE_TMP_PATH = "/prefs/kynoplan_gnss.bin.tmp"; // AtomicFileStorage's write copy
 
-// Failure counter policy (SPEC 7.4): from the 3rd failure the lockout is 10 min, doubling per further failure, 24 h cap.
-constexpr uint32_t ENROLL_FAILURES_BEFORE_LOCKOUT = 3;
-constexpr uint32_t ENROLL_LOCKOUT_BASE_S = 600;
-constexpr uint32_t ENROLL_LOCKOUT_MAX_S = 86400;
-// Countdown writes are flash wear; a reboot loses at most this much countdown (the lockout only gets longer).
-constexpr uint32_t ENROLL_LOCKOUT_PERSIST_INTERVAL_S = 600;
-// The first countdown write after load() comes this early, so frequent reboots still count down; a reboot loop shorter
-// than this makes no progress, but the persisted lockout is never shorter than the true one.
-constexpr uint32_t ENROLL_LOCKOUT_FIRST_PERSIST_S = 60;
-// A failed write is retried from tick(), the delay doubling from this up to ENROLL_LOCKOUT_PERSIST_INTERVAL_S.
-constexpr uint32_t ENROLL_PERSIST_RETRY_MIN_S = 10;
-
 enum class EnrollResult : uint8_t {
     OK = 0,
     ERROR_STORAGE,          // the file could not be written; nothing changed
@@ -42,13 +31,14 @@ enum class EnrollResult : uint8_t {
     ERROR_INVALID,          // malformed argument (key prefix, label length) or identity already present
 };
 
-// Any status but OK/MISSING fails closed (empty, writes ERROR_STORAGE, lockout ENROLL_LOCKOUT_MAX_S, !available()) until an
-// OK/MISSING load() or wipe(): a bad read, CORRUPT included, never mints a new identity or clears a lockout.
+// Any status but OK/MISSING fails closed (empty, writes ERROR_STORAGE, !available()) until an OK/MISSING load() or
+// wipe(): a bad read, CORRUPT included, never mints a new identity.
 enum class LoadStatus : uint8_t {
     OK = 0,
     MISSING,             // no file: first start or after a factory reset
-    CORRUPT,             // wrong length, bad magic, version 0 or CRC mismatch; final, never retried
-    READ_ERROR,          // the filesystem failed to open or read an existing file; the engine retries load() with backoff
+    CORRUPT,             // wrong length for its version, bad magic, version 0 or CRC mismatch; final, never retried
+    READ_ERROR,          // the filesystem failed to open or read an existing file, or the v1 migration write failed (the v1
+                         // file is untouched); the engine retries load() with backoff
     UNSUPPORTED_VERSION, // valid magic, newer format (written by newer firmware before a downgrade)
 };
 
@@ -63,7 +53,7 @@ struct EnrollmentSlot {
 
 constexpr uint8_t SLOT_FLAG_USED = 0x01;
 
-constexpr size_t ENROLLMENT_FILE_MAX_BYTES = 512; // the image is 493 bytes
+constexpr size_t ENROLLMENT_FILE_MAX_BYTES = 512; // the v2 image is 489 bytes, a v1 image 493
 
 // Byte storage behind the store. The default implementation is AtomicFileStorage on the Meshtastic filesystem; tests
 // inject failures through it.
@@ -154,12 +144,16 @@ class EnrollmentStore
 {
   public:
     static constexpr uint32_t MAGIC = 0x4E45504Bu; // "KPEN"
-    static constexpr uint8_t VERSION = 1;
+    static constexpr uint8_t VERSION = 2;
+    static constexpr uint8_t VERSION_V1 = 1; // v0 firmware: slots and a persistent failure counter, migrated by load()
 
     explicit EnrollmentStore(EnrollmentStorage &storage = defaultEnrollmentStorage()) : storage_(storage) {}
 
-    // nowS is monotonic uptime seconds. Safe to call again to retry after READ_ERROR; see LoadStatus for failure handling.
-    // With resetPendingFlag() set it first deletes the file; READ_ERROR (nothing loaded) until that delete holds.
+    // Safe to call again to retry after READ_ERROR; see LoadStatus for failure handling. The argument (uptime seconds)
+    // is unused since VERSION 2. With resetPendingFlag() set it first deletes the file; READ_ERROR (nothing loaded)
+    // until that delete holds. A VERSION_V1 file (D1) keeps its identity and loses its slots and counter in one atomic
+    // write before load() returns OK, so no v0 slot ever authenticates; while that write fails, READ_ERROR with the v1
+    // file untouched (never MISSING: that would mint a new identity).
     LoadStatus load(uint32_t nowS);
     LoadStatus lastLoadStatus() const { return loadStatus_; }
     // False while failed closed after a bad load, or after a factory reset until reboot: the feature is unavailable.
@@ -171,7 +165,7 @@ class EnrollmentStore
     const uint8_t *identityPublic() const { return st_.identityPub; }
     bool copyIdentityPrivate(uint8_t out[ENROLL_PRIVKEY_LEN]) const;
 
-    // A successful add also resets the failure counter in the same write. replaceAll revokes every other slot atomically.
+    // replaceAll revokes every other slot atomically.
     EnrollResult addSlot(const EnrollmentSlot &slot, bool replaceAll);
     EnrollResult revoke(const uint8_t keyId[ENROLL_KEY_ID_LEN]);
     EnrollResult revokeAllOthers(const uint8_t callerKeyId[ENROLL_KEY_ID_LEN]);
@@ -183,17 +177,8 @@ class EnrollmentStore
     size_t list(EnrollmentSlot *out, size_t max) const;
     size_t slotsUsed() const;
 
-    // A failed write still counts the failure in memory (fail closed): rolling it back would reward an attacker who can
-    // make the flash write fail. The result is ERROR_STORAGE in that case.
-    EnrollResult recordFailure(uint32_t nowS);
-    EnrollResult recordSuccess();
-    uint32_t failureCount() const { return st_.failureCount; }
-    // ENROLL_LOCKOUT_MAX_S while !available() (fail closed).
-    uint32_t lockoutRemainingS(uint32_t nowS) const;
-    // applyFactoryReset(); persists the decremented lockout at most every ENROLL_LOCKOUT_PERSIST_INTERVAL_S (first after
-    // load() sooner, and at expiry), and retries any state a failed write left unsaved with backoff.
+    // Main loop: applyFactoryReset(). The argument (uptime seconds) is unused since VERSION 2.
     void tick(uint32_t nowS);
-    static uint32_t lockoutForFailures(uint32_t failures);
 
     // Deletes the file and empties the store, lifting a failed-closed load. State is kept if the delete fails.
     EnrollResult wipe();
@@ -233,17 +218,15 @@ class EnrollmentStore
 
     struct State {
         uint8_t hasIdentity;
-        uint8_t failureCount;
-        uint32_t lockoutRemainingS; // as of lockoutBaseS
-        uint32_t lockoutBaseS;
         uint8_t identityPriv[ENROLL_PRIVKEY_LEN];
         uint8_t identityPub[ENROLL_PUBKEY_LEN];
         EnrollmentSlot slots[ENROLL_SLOT_COUNT];
     };
 
     bool persist();
-    // persist() for state already changed in RAM: a failure marks it unsaved for tick() to retry.
-    bool persistOrRetryLater();
+    // D1: st_ takes the identity of the VERSION_V1 image raw (n bytes) and nothing else, then one persist(). OK, CORRUPT
+    // (bad length or CRC) or READ_ERROR (the write failed; st_ emptied).
+    LoadStatus migrateV1(const uint8_t *raw, size_t n);
     int slotIndex(const uint8_t keyId[ENROLL_KEY_ID_LEN]) const;
     // Persists, restoring previous on failure; previous holds the private key and is wiped either way.
     EnrollResult commit(State &previous);
@@ -258,12 +241,6 @@ class EnrollmentStore
     bool failedClosed_ = false;
     bool resetApplied_ = false; // RAM emptied after the latch
     bool resetDurable_ = false; // file and tmp deleted after the latch
-    uint32_t lastNowS_ = 0;
-    uint32_t lastPersistS_ = 0;
-    uint32_t persistedRemainingS_ = 0;
-    bool persistedSinceLoad_ = false;
-    bool unsaved_ = false; // RAM holds state a failed write did not save
-    uint32_t retryDelayS_ = ENROLL_PERSIST_RETRY_MIN_S;
 };
 
 } // namespace kynoplan

@@ -20,8 +20,20 @@ namespace kynoplan
 namespace
 {
 
-// On-disk image, little-endian, fixed size. Changing any field means a new VERSION.
+// On-disk image (VERSION 2), little-endian, fixed size. Changing any field means a new VERSION.
 struct DiskImage {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t hasIdentity;
+    uint8_t reserved[2];
+    uint8_t identityPriv[ENROLL_PRIVKEY_LEN];
+    uint8_t identityPub[ENROLL_PUBKEY_LEN];
+    EnrollmentSlot slots[ENROLL_SLOT_COUNT];
+    uint32_t crc; // crc32 over every preceding byte
+} __attribute__((packed));
+
+// VERSION_V1 image, written by v0 firmware: read once for its identity by migrateV1(), never written.
+struct DiskImageV1 {
     uint32_t magic;
     uint8_t version;
     uint8_t hasIdentity;
@@ -31,20 +43,21 @@ struct DiskImage {
     uint8_t identityPriv[ENROLL_PRIVKEY_LEN];
     uint8_t identityPub[ENROLL_PUBKEY_LEN];
     EnrollmentSlot slots[ENROLL_SLOT_COUNT];
-    uint32_t crc; // crc32 over every preceding byte
+    uint32_t crc;
 } __attribute__((packed));
 
 static_assert(sizeof(EnrollmentSlot) == 95, "slot layout is part of the file format");
-static_assert(sizeof(DiskImage) == 493, "file layout is part of the file format");
+static_assert(sizeof(DiskImage) == 489, "file layout is part of the file format");
+static_assert(sizeof(DiskImageV1) == 493, "the v1 layout is fixed");
+static_assert(offsetof(DiskImage, version) == offsetof(DiskImageV1, version), "the header is shared by every version");
+static_assert(sizeof(DiskImageV1) <= ENROLLMENT_FILE_MAX_BYTES, "both images fit the storage limit");
 
 using meshtastic_security::secure_zero;
 
 // magic + version: enough to tell a newer format from damage, whatever the file length.
 constexpr size_t HEADER_LEN = offsetof(DiskImage, version) + 1;
-
-// ENROLL_LOCKOUT_BASE_S << this already exceeds ENROLL_LOCKOUT_MAX_S; bounding the shift keeps it from overflowing.
-constexpr uint32_t LOCKOUT_MAX_DOUBLINGS = 8;
-static_assert((ENROLL_LOCKOUT_BASE_S << LOCKOUT_MAX_DOUBLINGS) > ENROLL_LOCKOUT_MAX_S, "doubling bound below the cap");
+// The read buffer holds the larger image plus one byte, so an over-long file of either version is seen as such.
+constexpr size_t IMAGE_MAX = sizeof(DiskImageV1) > sizeof(DiskImage) ? sizeof(DiskImageV1) : sizeof(DiskImage);
 
 // Normalised-path buffer for isProtectedPath(); a longer path is refused as protected.
 constexpr size_t PROTECTED_PATH_NORM_MAX = 96;
@@ -250,45 +263,45 @@ void AtomicFileStorage::recover()
         LOG_ERROR("KynoPlan enrollment store: stale temporary file not removed");
 }
 
-uint32_t EnrollmentStore::lockoutForFailures(uint32_t failures)
-{
-    if (failures < ENROLL_FAILURES_BEFORE_LOCKOUT)
-        return 0;
-    const uint32_t doublings = failures - ENROLL_FAILURES_BEFORE_LOCKOUT;
-    if (doublings >= LOCKOUT_MAX_DOUBLINGS)
-        return ENROLL_LOCKOUT_MAX_S;
-    const uint32_t s = ENROLL_LOCKOUT_BASE_S << doublings;
-    return s > ENROLL_LOCKOUT_MAX_S ? ENROLL_LOCKOUT_MAX_S : s;
-}
-
 std::atomic<bool> EnrollmentStore::factoryResetLatched_{false};
 std::atomic<EnrollmentStore *> EnrollmentStore::factoryResetTarget_{nullptr};
 #if defined(PIO_UNIT_TESTING)
 void (*EnrollmentStore::beforeWriteForTest_)() = nullptr;
 #endif
 
-uint32_t EnrollmentStore::lockoutRemainingS(uint32_t nowS) const
-{
-    if (!available())
-        return ENROLL_LOCKOUT_MAX_S;
-    const uint32_t elapsed = nowS >= st_.lockoutBaseS ? nowS - st_.lockoutBaseS : 0;
-    return elapsed >= st_.lockoutRemainingS ? 0 : st_.lockoutRemainingS - elapsed;
-}
-
 void EnrollmentStore::clearState()
 {
     secure_zero(&st_, sizeof(st_));
-    st_.lockoutBaseS = lastNowS_;
-    persistedRemainingS_ = 0;
-    persistedSinceLoad_ = false;
-    unsaved_ = false;
-    retryDelayS_ = ENROLL_PERSIST_RETRY_MIN_S;
 }
 
-LoadStatus EnrollmentStore::load(uint32_t nowS)
+LoadStatus EnrollmentStore::migrateV1(const uint8_t *raw, size_t n)
 {
-    lastNowS_ = nowS;
-    lastPersistS_ = nowS;
+    if (n != sizeof(DiskImageV1))
+        return LoadStatus::CORRUPT;
+    DiskImageV1 old;
+    memcpy(&old, raw, sizeof(old));
+    const bool intact = crc32Buffer(&old, offsetof(DiskImageV1, crc)) == old.crc;
+    if (intact) {
+        // D1: only the identity carries over; the v0 slots and the persistent counter are dropped.
+        st_.hasIdentity = old.hasIdentity ? 1 : 0;
+        memcpy(st_.identityPriv, old.identityPriv, sizeof(st_.identityPriv));
+        memcpy(st_.identityPub, old.identityPub, sizeof(st_.identityPub));
+    }
+    secure_zero(&old, sizeof(old));
+    if (!intact)
+        return LoadStatus::CORRUPT;
+    failedClosed_ = false; // a failed earlier load() must not block the write
+    if (!persist()) {
+        clearState();
+        LOG_ERROR("KynoPlan enrollment store: v1 migration write failed, retried");
+        return LoadStatus::READ_ERROR;
+    }
+    LOG_INFO("KynoPlan enrollment store migrated from v1: identity kept, v0 enrollments removed");
+    return LoadStatus::OK;
+}
+
+LoadStatus EnrollmentStore::load(uint32_t)
+{
     clearState();
     if (resetPendingFlag().isSet()) {
         // A reset rebooted before its delete held: finish it first, and load nothing until it holds (fail closed).
@@ -304,17 +317,21 @@ LoadStatus EnrollmentStore::load(uint32_t nowS)
 
     DiskImage img;
     size_t n = 0;
-    // One byte of headroom: a file longer than the image is corrupt, not silently truncated.
-    uint8_t raw[sizeof(DiskImage) + 1];
+    // One byte of headroom: a file longer than its image is corrupt, not silently truncated.
+    uint8_t raw[IMAGE_MAX + 1];
     const auto rs = storage_.read(raw, sizeof(raw), n);
+    const bool ours = n >= HEADER_LEN && fileMagic(raw) == MAGIC;
+    const uint8_t version = n >= HEADER_LEN ? raw[offsetof(DiskImage, version)] : 0;
     LoadStatus status = LoadStatus::OK;
     if (rs == EnrollmentStorage::ReadStatus::MISSING) {
         status = LoadStatus::MISSING;
     } else if (rs == EnrollmentStorage::ReadStatus::ERROR) {
         status = LoadStatus::READ_ERROR;
-    } else if (n >= HEADER_LEN && fileMagic(raw) == MAGIC && raw[offsetof(DiskImage, version)] > VERSION) {
+    } else if (ours && version > VERSION) {
         // Checked before the length: a newer format may have a different size.
         status = LoadStatus::UNSUPPORTED_VERSION;
+    } else if (ours && version == VERSION_V1) {
+        status = migrateV1(raw, n);
     } else if (n != sizeof(DiskImage)) {
         status = LoadStatus::CORRUPT;
     } else {
@@ -323,17 +340,14 @@ LoadStatus EnrollmentStore::load(uint32_t nowS)
             status = LoadStatus::CORRUPT;
         } else {
             st_.hasIdentity = img.hasIdentity ? 1 : 0;
-            st_.failureCount = img.failureCount;
-            st_.lockoutRemainingS = img.lockoutRemainingS > ENROLL_LOCKOUT_MAX_S ? ENROLL_LOCKOUT_MAX_S : img.lockoutRemainingS;
             memcpy(st_.identityPriv, img.identityPriv, sizeof(st_.identityPriv));
             memcpy(st_.identityPub, img.identityPub, sizeof(st_.identityPub));
             memcpy(st_.slots, img.slots, sizeof(st_.slots));
-            persistedRemainingS_ = st_.lockoutRemainingS;
         }
         secure_zero(&img, sizeof(img));
     }
     secure_zero(raw, sizeof(raw));
-    // Fail closed on anything but OK/MISSING: an empty but writable store would mint a new identity and drop the lockout.
+    // Fail closed on anything but OK/MISSING: an empty but writable store would mint a new identity.
     failedClosed_ = status != LoadStatus::OK && status != LoadStatus::MISSING;
     if (failedClosed_) {
         clearState();
@@ -352,8 +366,6 @@ bool EnrollmentStore::persist()
     img.magic = MAGIC;
     img.version = VERSION;
     img.hasIdentity = st_.hasIdentity;
-    img.failureCount = st_.failureCount;
-    img.lockoutRemainingS = lockoutRemainingS(lastNowS_);
     memcpy(img.identityPriv, st_.identityPriv, sizeof(img.identityPriv));
     memcpy(img.identityPub, st_.identityPub, sizeof(img.identityPub));
     memcpy(img.slots, st_.slots, sizeof(img.slots));
@@ -365,30 +377,11 @@ bool EnrollmentStore::persist()
     // Again right before the write: a reset from another task may have latched since the check above.
     const bool ok = available() && storage_.write(reinterpret_cast<const uint8_t *>(&img), sizeof(img));
     secure_zero(&img, sizeof(img));
-    lastPersistS_ = lastNowS_;
-    if (ok) {
-        persistedRemainingS_ = lockoutRemainingS(lastNowS_);
+    if (ok)
         loadStatus_ = LoadStatus::OK;
-        persistedSinceLoad_ = true;
-        unsaved_ = false;
-        retryDelayS_ = ENROLL_PERSIST_RETRY_MIN_S;
-    } else {
-        LOG_ERROR("KynoPlan enrollment store write failed");
-    }
-    return ok;
-}
-
-bool EnrollmentStore::persistOrRetryLater()
-{
-    if (persist())
-        return true;
-    if (unsaved_)
-        retryDelayS_ =
-            retryDelayS_ >= ENROLL_LOCKOUT_PERSIST_INTERVAL_S / 2 ? ENROLL_LOCKOUT_PERSIST_INTERVAL_S : retryDelayS_ * 2;
     else
-        retryDelayS_ = ENROLL_PERSIST_RETRY_MIN_S;
-    unsaved_ = true;
-    return false;
+        LOG_ERROR("KynoPlan enrollment store write failed");
+    return ok;
 }
 
 EnrollResult EnrollmentStore::commit(State &previous)
@@ -478,8 +471,6 @@ EnrollResult EnrollmentStore::addSlot(const EnrollmentSlot &slot, bool replaceAl
     // Bytes of the label past labelLen are not meaningful; keep them zero so the file is deterministic.
     memset(st_.slots[target].label + slot.labelLen, 0, ENROLL_LABEL_MAX - slot.labelLen);
     st_.slots[target].flags = SLOT_FLAG_USED;
-    st_.failureCount = 0;
-    st_.lockoutRemainingS = 0;
     return commit(previous);
 }
 
@@ -527,49 +518,9 @@ EnrollResult EnrollmentStore::rotate(const uint8_t callerKeyId[ENROLL_KEY_ID_LEN
     return commit(previous);
 }
 
-EnrollResult EnrollmentStore::recordFailure(uint32_t nowS)
+void EnrollmentStore::tick(uint32_t)
 {
-    lastNowS_ = nowS;
-    if (!available())
-        return EnrollResult::ERROR_STORAGE; // the lockout already reads as capped
-    if (st_.failureCount < UINT8_MAX)
-        st_.failureCount++;
-    // Rebase so the remaining time is exact from now on.
-    st_.lockoutRemainingS = lockoutForFailures(st_.failureCount);
-    st_.lockoutBaseS = nowS;
-    return persistOrRetryLater() ? EnrollResult::OK : EnrollResult::ERROR_STORAGE;
-}
-
-EnrollResult EnrollmentStore::recordSuccess()
-{
-    if (!available())
-        return EnrollResult::ERROR_STORAGE;
-    State previous = st_;
-    st_.failureCount = 0;
-    st_.lockoutRemainingS = 0;
-    return commit(previous);
-}
-
-void EnrollmentStore::tick(uint32_t nowS)
-{
-    lastNowS_ = nowS;
     applyFactoryReset();
-    if (!available())
-        return;
-    const uint32_t sinceS = nowS >= lastPersistS_ ? nowS - lastPersistS_ : 0;
-    if (unsaved_) {
-        // Backoff even at expiry: a flash that keeps failing must not be written every tick.
-        if (sinceS < retryDelayS_)
-            return;
-    } else {
-        const uint32_t remaining = lockoutRemainingS(nowS);
-        if (remaining == persistedRemainingS_)
-            return;
-        const uint32_t dueS = persistedSinceLoad_ ? ENROLL_LOCKOUT_PERSIST_INTERVAL_S : ENROLL_LOCKOUT_FIRST_PERSIST_S;
-        if (remaining != 0 && sinceS < dueS)
-            return;
-    }
-    persistOrRetryLater();
 }
 
 EnrollResult EnrollmentStore::wipe()
