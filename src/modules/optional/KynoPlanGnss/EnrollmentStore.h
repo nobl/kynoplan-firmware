@@ -207,6 +207,8 @@ class EnrollmentStore
     // True for paths XModem and admin delete_file_request must refuse. The PhoneAPI file manifest still lists the file
     // (name and size only, never content).
     static bool isProtectedPath(const char *path);
+    // True for the BLE bond store (/adafruit/ once normalised, as isProtectedPath does), which XModem must refuse.
+    static bool isBondStorePath(const char *path);
 
   private:
     // "A factory reset has not yet deleted the file", owned here alone: onFactoryReset() sets it, load() clears it once

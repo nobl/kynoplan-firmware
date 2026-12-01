@@ -66,8 +66,8 @@ bool XModemAdapter::isValidFilename(const char *name)
     if (!name || name[0] == '\0')
         return false;
 #if defined(KYNOPLAN_GNSS_STREAM)
-    // The enhanced-GNSS identity key file must never be readable or writable over file transfer.
-    if (kynoplan::EnrollmentStore::isProtectedPath(name))
+    // Neither the enhanced-GNSS identity key file nor the BLE bond store may be read or written over file transfer.
+    if (kynoplan::EnrollmentStore::isProtectedPath(name) || kynoplan::EnrollmentStore::isBondStorePath(name))
         return false;
 #endif
     const bool driveLetter = (name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z');
@@ -182,6 +182,9 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
             // outside the filesystem root (real host paths on the posix daemon).
             if (!isValidFilename(filename)) {
                 LOG_WARN("XModem: rejecting unsafe filename");
+#if defined(KYNOPLAN_GNSS_STREAM)
+                filename[0] = '\0'; // a following CAN must not remove the refused path
+#endif
                 sendControl(meshtastic_XModem_Control_NAK);
                 break;
             }

@@ -61,6 +61,36 @@ constexpr size_t IMAGE_MAX = sizeof(DiskImageV1) > sizeof(DiskImage) ? sizeof(Di
 
 // Normalised-path buffer for isProtectedPath(); a longer path is refused as protected.
 constexpr size_t PROTECTED_PATH_NORM_MAX = 96;
+// Bluefruit's bond store (bond_prph, bond_cntr): every bonded phone's LTK and IRK, first segment of a normalised path.
+constexpr char BOND_STORE_DIR[] = "adafruit";
+
+// Separators of either kind collapse, "." segments drop, case folds, so "/prefs//./KYNOPLAN_gnss.bin" cannot slip past.
+// False (refuse) on any ".." segment, which could resolve onto a protected file, and on a path longer than norm.
+bool normalisePath(const char *path, char (&norm)[PROTECTED_PATH_NORM_MAX])
+{
+    size_t n = 0;
+    for (const char *seg = path; *seg;) {
+        while (*seg == '/' || *seg == '\\')
+            seg++;
+        const char *end = seg;
+        while (*end && *end != '/' && *end != '\\')
+            end++;
+        const size_t len = (size_t)(end - seg);
+        if (len == 2 && seg[0] == '.' && seg[1] == '.')
+            return false;
+        if (len && !(len == 1 && seg[0] == '.')) {
+            if (n + len + 1 >= sizeof(norm))
+                return false;
+            if (n)
+                norm[n++] = '/';
+            for (size_t i = 0; i < len; i++)
+                norm[n++] = (char)tolower((unsigned char)seg[i]);
+        }
+        seg = end;
+    }
+    norm[n] = '\0';
+    return true;
+}
 
 uint32_t fileMagic(const uint8_t *raw)
 {
@@ -567,34 +597,23 @@ bool EnrollmentStore::isProtectedPath(const char *path)
 {
     if (!path)
         return false;
-    // Normalise before comparing: separators of either kind collapse, "." segments drop, case folds, so
-    // "/prefs//./KYNOPLAN_gnss.bin" cannot slip past. Overlong paths and any ".." segment count as protected.
     char norm[PROTECTED_PATH_NORM_MAX];
-    size_t n = 0;
-    for (const char *seg = path; *seg;) {
-        while (*seg == '/' || *seg == '\\')
-            seg++;
-        const char *end = seg;
-        while (*end && *end != '/' && *end != '\\')
-            end++;
-        const size_t len = (size_t)(end - seg);
-        // Any ".." could resolve onto the file; refuse rather than resolve.
-        if (len == 2 && seg[0] == '.' && seg[1] == '.')
-            return true;
-        if (len && !(len == 1 && seg[0] == '.')) {
-            if (n + len + 1 >= sizeof(norm))
-                return true;
-            if (n)
-                norm[n++] = '/';
-            for (size_t i = 0; i < len; i++)
-                norm[n++] = (char)tolower((unsigned char)seg[i]);
-        }
-        seg = end;
-    }
-    norm[n] = '\0';
+    if (!normalisePath(path, norm))
+        return true;
     // Prefix match so the ".tmp" write copy is covered too.
     const char *protectedPath = ENROLLMENT_FILE_PATH + 1;
     return strncmp(norm, protectedPath, strlen(protectedPath)) == 0;
+}
+
+bool EnrollmentStore::isBondStorePath(const char *path)
+{
+    if (!path)
+        return false;
+    char norm[PROTECTED_PATH_NORM_MAX];
+    if (!normalisePath(path, norm))
+        return true;
+    constexpr size_t len = sizeof(BOND_STORE_DIR) - 1;
+    return strncmp(norm, BOND_STORE_DIR, len) == 0 && (norm[len] == '\0' || norm[len] == '/');
 }
 
 } // namespace kynoplan

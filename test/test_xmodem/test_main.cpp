@@ -11,12 +11,16 @@
 // ToRadio protobufs, and none of this had pinning coverage. These tests assert what the code does
 // today; the two tests marked "documents current behaviour" pin known state-confusion edges so a
 // deliberate fix has to update them consciously.
+//
+// Last group: under KYNOPLAN_GNSS_STREAM (coverage-kynoplan envs) the BLE bond store under /adafruit/ is refused for
+// GET and PUT, after path normalisation; unflagged (coverage) the same paths stay valid, as upstream has them.
 #include "TestUtil.h"
 #include "xmodem.h"
 #include <unity.h>
 
 #ifdef FSCom
 
+#include "FSCommon.h"
 #include "SPILock.h"
 #include <algorithm>
 #include <cstdio>
@@ -603,13 +607,128 @@ void test_xmodem_unknown_control_ignored(void)
     TEST_ASSERT_FALSE(xm->isBusy());
 }
 
+// --- BLE bond store (Bluefruit's /adafruit/: every bonded phone's LTK and IRK) ---
+
+static const char *kBondPath = "/adafruit/bond_prph/x";
+static const char *kLookalikePath = "/adafruit_notes.bin";
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+
+// A real bond file on disk, so a refusal cannot be mistaken for the missing-file NAK.
+static void makeBondFile(const uint8_t *data, size_t len)
+{
+    FSCom.mkdir("/adafruit");
+    FSCom.mkdir("/adafruit/bond_prph");
+    writeAll(kBondPath, data, len);
+}
+
+void test_xmodem_kynoplan_get_of_a_bond_file_is_naked(void)
+{
+    // Any passkey-paired client reaches XModem; it must not read the keys of the other phones bonded to the tracker.
+    // The file exists, so without the bond-store check the transfer would start and send its first block.
+    uint8_t bond[40];
+    fillPattern(bond, sizeof(bond), 71);
+    makeBondFile(bond, sizeof(bond));
+
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_STX, kBondPath));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    TEST_ASSERT_EQUAL_UINT16(0, xm->getForPhone().buffer.size);
+    TEST_ASSERT_FALSE(xm->isBusy());
+}
+
+void test_xmodem_kynoplan_put_over_a_bond_file_is_naked_and_leaves_it(void)
+{
+    // An upload (SOH) would remove and rewrite the bond file, forcing that phone to pair again. The refused start must
+    // touch nothing, and a CAN after it must not remove the refused path either (CAN removes the current filename).
+    uint8_t bond[40];
+    fillPattern(bond, sizeof(bond), 72);
+    makeBondFile(bond, sizeof(bond));
+
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, kBondPath));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    TEST_ASSERT_FALSE(xm->isBusy());
+
+    uint8_t junk[16];
+    fillPattern(junk, sizeof(junk), 5);
+    xm->resetForPhone();
+    xm->handlePacket(makeData(1, junk, sizeof(junk)));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NUL, xm->getForPhone().control);
+    xm->handlePacket(makeControl(meshtastic_XModem_Control_CAN));
+
+    uint8_t readBack[64];
+    TEST_ASSERT_TRUE(FSCom.exists(kBondPath));
+    TEST_ASSERT_EQUAL_size_t(sizeof(bond), readAll(kBondPath, readBack, sizeof(readBack)));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(bond, readBack, sizeof(bond));
+}
+
+void test_xmodem_kynoplan_bond_store_refused_after_normalisation(void)
+{
+    // The check compares the normalised path: case, doubled or mixed separators, "." segments and a trailing slash
+    // name the same directory on the device's filesystem and must not get past it.
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/ADAFRUIT//bond_prph/x"));
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/adafruit/./bond_cntr/x"));
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("//./AdaFruit/BOND_PRPH/x"));
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("\\adafruit\\bond_prph\\x"));
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("adafruit/bond_prph/x"));
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/adafruit/"));
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/Adafruit"));
+
+    // The same through the state machine: a disguised GET and PUT are NAKed.
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_STX, "/ADAFRUIT//bond_prph/x"));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, "/./adafruit/bond_cntr/x"));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    TEST_ASSERT_FALSE(xm->isBusy());
+}
+
+void test_xmodem_kynoplan_ordinary_paths_still_transfer(void)
+{
+    // Positive control: only the bond-store directory itself is refused, not names that merely start with its name.
+    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename(kLookalikePath));
+    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/adafruitx/bond_prph/x"));
+    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/adafruit/x"));
+    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/config.proto"));
+
+    uint8_t payload[50];
+    fillPattern(payload, sizeof(payload), 9);
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, kLookalikePath));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_ACK, xm->getForPhone().control);
+    xm->handlePacket(makeData(1, payload, sizeof(payload)));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_ACK, xm->getForPhone().control);
+    xm->handlePacket(makeControl(meshtastic_XModem_Control_EOT));
+    TEST_ASSERT_FALSE(xm->isBusy());
+
+    uint8_t readBack[64];
+    TEST_ASSERT_EQUAL_size_t(sizeof(payload), readAll(kLookalikePath, readBack, sizeof(readBack)));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(payload, readBack, sizeof(payload));
+}
+
+#else // !KYNOPLAN_GNSS_STREAM
+
+void test_xmodem_bond_store_paths_allowed_unflagged(void)
+{
+    // Without the KynoPlan flag the bond-store refusal is not compiled in: upstream behaviour is unchanged.
+    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename(kBondPath));
+    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/ADAFRUIT//bond_prph/x"));
+    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename(kLookalikePath));
+}
+
+#endif // KYNOPLAN_GNSS_STREAM
+
 // --- Unity lifecycle ---
 
-void setUp(void)
+static void removeTestFiles(void)
 {
     FSCom.remove(kRxPath);
     FSCom.remove(kRxPath2);
     FSCom.remove(kTxPath);
+    FSCom.remove(kLookalikePath);
+    rmDir("/adafruit");
+}
+
+void setUp(void)
+{
+    removeTestFiles();
     xm = new XModemTestShim();
 }
 
@@ -617,9 +736,7 @@ void tearDown(void)
 {
     delete xm; // File member closes any handle still held
     xm = nullptr;
-    FSCom.remove(kRxPath);
-    FSCom.remove(kRxPath2);
-    FSCom.remove(kTxPath);
+    removeTestFiles();
 }
 
 #else // !FSCom
@@ -675,6 +792,16 @@ void setup()
     printf("\n=== Idle replies / phone contract ===\n");
     RUN_TEST(test_xmodem_ack_nak_while_idle_provoke_can);
     RUN_TEST(test_xmodem_unknown_control_ignored);
+
+    printf("\n=== BLE bond store ===\n");
+#if defined(KYNOPLAN_GNSS_STREAM)
+    RUN_TEST(test_xmodem_kynoplan_get_of_a_bond_file_is_naked);
+    RUN_TEST(test_xmodem_kynoplan_put_over_a_bond_file_is_naked_and_leaves_it);
+    RUN_TEST(test_xmodem_kynoplan_bond_store_refused_after_normalisation);
+    RUN_TEST(test_xmodem_kynoplan_ordinary_paths_still_transfer);
+#else
+    RUN_TEST(test_xmodem_bond_store_paths_allowed_unflagged);
+#endif
 #endif
     exit(UNITY_END());
 }
