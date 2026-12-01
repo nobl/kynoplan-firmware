@@ -21,7 +21,7 @@
 #include "SPILock.h"
 #include <bluefruit.h>
 #include <utility/bonding.h>
-// The module never touches a BLEConnection (the BLE task frees it at a disconnect); this only keeps loadBondKey out.
+// Bonds are read with bond_load_keys() only: loadBondKey() would rewrite the connection's bond state the BLE task uses.
 #pragma GCC poison loadBondKey
 #endif
 
@@ -102,7 +102,7 @@ struct BluefruitBondAccess : kynoplan::BleBondAccess {
         return hit;
     }
     // InternalFS under spiLock, the lock NodeDB's factory reset holds around the filesystem. An RPA scans every bond
-    // file with one ECB each (H9); an identity address opens its file directly.
+    // file with one ECB each; an identity address opens its file directly.
     bool loadPeerId(const kynoplan::BleAddress &peer, kynoplan::BleAddress &identity,
                     uint8_t irk[kynoplan::BLE_IRK_BYTES]) override
     {
@@ -123,15 +123,17 @@ struct BluefruitBondAccess : kynoplan::BleBondAccess {
         return ok;
     }
 };
+using PlatformBondAccess = BluefruitBondAccess;
 #else
 // No BLE stack: the injected link events' addresses, no bond.
-struct BluefruitBondAccess : kynoplan::BleBondAccess {
+struct NoBleBondAccess : kynoplan::BleBondAccess {
     bool peerAddress(kynoplan::BleAddress &out) override { return KynoPlanGnssModule::linkPeerAddress(out); }
     bool resolves(const kynoplan::BleAddress &, const uint8_t *) override { return false; }
     bool loadPeerId(const kynoplan::BleAddress &, kynoplan::BleAddress &, uint8_t *) override { return false; }
 };
+using PlatformBondAccess = NoBleBondAccess;
 #endif
-BluefruitBondAccess bondAccess;
+PlatformBondAccess bondAccess;
 
 kynoplan::BleBondAccess &linkBondAccess()
 {
@@ -795,7 +797,7 @@ bool KynoPlanGnssModule::LinkAdapter::peerIdentityAtConnect(const kynoplan::Peer
 bool KynoPlanGnssModule::LinkAdapter::bondedIdentityNow(kynoplan::PeerIdentity &out)
 {
 #if KYNOPLAN_GNSS_DIAG
-    const uint32_t startUs = micros(); // H9: bond_load_keys under spiLock (an RPA scans every bond file)
+    const uint32_t startUs = micros(); // bond_load_keys under spiLock (an RPA scans every bond file)
 #endif
     const bool ok = kynoplan::bondedIdentityNow(linkBondAccess(), out);
 #if KYNOPLAN_GNSS_DIAG

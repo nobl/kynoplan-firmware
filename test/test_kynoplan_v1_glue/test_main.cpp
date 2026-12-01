@@ -381,6 +381,7 @@ static const char *kindName(Kind k)
     case Kind::DROP_LINK:
         return "drop_link";
     case Kind::HOLD_IGNORED:
+    case Kind::HOLD_COMMITS: // the fixture's hold_ignored{enrollment_transaction}
         return "hold_ignored";
     }
     return "?";

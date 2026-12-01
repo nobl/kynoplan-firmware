@@ -6,9 +6,8 @@
 #include "ProtocolConstants.h"
 #include <stdint.h>
 
-// SPEC 3.4 single-link release and handover, 7.1 released-key exception, 8.8 SessionEnded (reference:
-// kpgnss.BleLinkRelease). Pure decisions: the caller reports link events with their instants and executes the returned
-// actions in order. Deadline timers are [s, s + T).
+// SPEC 3.4 release and handover, 7.1, 8.8 (reference kpgnss.BleLinkRelease): pure decisions on link events at their
+// instants; the caller runs the returned actions in order. Deadline timers are [s, s + T).
 namespace kynoplan
 {
 
@@ -21,7 +20,8 @@ struct LinkAction {
         CANCEL_TRANSACTION, // EnrollStatus{CANCELLED, RELEASED_BY_BUTTON}, plaintext push, request_id 0
         SESSION_ENDED,      // sealed SessionEnded{why} in the live session, then the session is torn down
         DROP_LINK,          // terminate the link without a frame (no Challenge, no Error)
-        HOLD_IGNORED,       // the HOLD does nothing here (ENROLLMENT_TRANSACTION: the transaction commits it)
+        HOLD_IGNORED,       // the HOLD does nothing here
+        HOLD_COMMITS,       // rule 1: the HOLD belongs to the established transaction, which commits it
     };
     enum class Why : uint8_t {
         HOLD_BEFORE_WAITING_FOR_HOLD,
@@ -42,12 +42,15 @@ struct LinkAction {
 struct LinkActions {
     static constexpr uint8_t CAPACITY = 4;
     uint8_t count = 0;
+    bool overflowed = false; // an action did not fit: the caller fails closed (drops the link)
     LinkAction items[CAPACITY] = {};
 
     void add(LinkAction::Kind kind, LinkAction::Why why)
     {
         if (count < CAPACITY)
             items[count++] = LinkAction{kind, why};
+        else
+            overflowed = true;
     }
 };
 
@@ -74,8 +77,8 @@ class LinkPolicy
     // want_config_id or a ToRadio disconnect: session, stream and transaction end; the link, its admission deadline and
     // an armed idle release stay; the idle release is not armed.
     LinkActions configRestart(uint32_t nowMs);
-    // A factory reset ended the live session and its stream: no release, no actions, the idle release is not armed
-    // (3.4 (a) lists its triggers exhaustively; contract #46). Time-free, so no timer fires before a queued frame.
+    // A factory reset: session, stream and handover window end; nothing is armed (3.4 (a) lists its triggers
+    // exhaustively). Time-free, so no timer fires before a queued frame.
     void factoryReset();
     // StartStream from STOPPED (running: STARTING/STREAMING) or StopStream in the live session.
     LinkActions stream(uint32_t nowMs, bool running);

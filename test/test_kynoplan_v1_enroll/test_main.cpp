@@ -1934,7 +1934,10 @@ static void test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent(void
     rig.log.clear();
     rig.haptics.cues.clear();
     rig.button(true, at + ADMISSION_MS - HOLD_TICK_MS);
-    rig.button(true, at + ADMISSION_MS);
+    // A frame queued 1 ms before the deadline keeps onButton()'s own timer pass short of it (10.4 horizon), so the
+    // admission drop is fired by hold() itself, among the actions the tick decision sees.
+    rig.clock.ms = at + ADMISSION_MS;
+    rig.engine->onButton(true, at + ADMISSION_MS, true, at + ADMISSION_MS - 1);
     rig.button(false, at + ADMISSION_MS);
     const EffectLog timer = {"drop"};
     TEST_ASSERT_TRUE_MESSAGE(rig.log == timer, "the admission drop only: rule 4 plays nothing");

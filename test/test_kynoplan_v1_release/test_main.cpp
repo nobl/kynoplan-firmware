@@ -118,6 +118,7 @@ static const char *kindName(Kind k)
     case Kind::DROP_LINK:
         return "drop_link";
     case Kind::HOLD_IGNORED:
+    case Kind::HOLD_COMMITS: // the fixture's hold_ignored{enrollment_transaction}
         return "hold_ignored";
     }
     return "?";
@@ -1601,7 +1602,7 @@ static void test_rule1_established_transaction_wins_over_running_stream(void)
     p.stream(200, true);
     p.transaction(300, TxnState::WAITING_FOR_HOLD, KEY_B, 1);
     p.press(1000);
-    assertActions(p.hold(2000, PEER_B), {{Kind::HOLD_IGNORED, Why::ENROLLMENT_TRANSACTION}}, "rule 1");
+    assertActions(p.hold(2000, PEER_B), {{Kind::HOLD_COMMITS, Why::ENROLLMENT_TRANSACTION}}, "rule 1");
     TEST_ASSERT_TRUE(p.linkUp());
 }
 
@@ -1712,6 +1713,39 @@ static void test_deadlines_across_the_millis_wrap(void)
     TEST_ASSERT_FALSE(p.windowOpen());
 }
 
+// LinkActions holds at most CAPACITY actions (hold() adds three at most today). A fifth action is not silently lost:
+// `overflowed` is set, and ProtocolEngine::applyLink() then drops the link (fails closed). Kills an add() that drops
+// the action without a trace.
+static void test_link_actions_overflow_is_flagged(void)
+{
+    LinkActions a;
+    for (uint8_t i = 0; i < LinkActions::CAPACITY; i++)
+        a.add(Kind::DROP_LINK, Why::IDLE_RELEASE);
+    TEST_ASSERT_FALSE_MESSAGE(a.overflowed, "CAPACITY actions fit");
+    a.add(Kind::CANCEL_TRANSACTION, Why::HOLD_BEFORE_WAITING_FOR_HOLD);
+    TEST_ASSERT_TRUE_MESSAGE(a.overflowed, "the fifth is flagged");
+    TEST_ASSERT_EQUAL_UINT8(LinkActions::CAPACITY, a.count);
+}
+
+// BondIdentity's RAM-only rule for KynoPlan's IRK copy: a factory reset inside a handover window ends the window at
+// once and wipes the released identity (IRK included), instead of keeping it until the next expire(). Kills a
+// factoryReset() that leaves the window or the released peer in RAM.
+static void test_factory_reset_closes_the_window_and_wipes_the_released_peer(void)
+{
+    LinkPolicy p;
+    releaseA(p, 10000);
+    TEST_ASSERT_TRUE(p.windowOpen());
+    TEST_ASSERT_TRUE(p.releasedPeer().resolved());
+    p.factoryReset();
+    TEST_ASSERT_FALSE(p.windowOpen());
+    TEST_ASSERT_NULL(p.releasedKeyId());
+    const PeerIdentity &rp = p.releasedPeer();
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(&rp);
+    for (size_t i = 0; i < sizeof(PeerIdentity); i++)
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, b[i], "the released identity is wiped");
+    assertActions(p.connected(11000, PEER_A), {}, "A is no longer refused");
+}
+
 static void test_peer_identity_equality(void)
 {
     TEST_ASSERT_TRUE(PEER_A.sameAs(PEER_A));
@@ -1790,6 +1824,8 @@ void setup()
     RUN_TEST(test_released_key_session_does_not_admit);
     RUN_TEST(test_idle_release_not_armed_by_config_restart_or_stock_link);
     RUN_TEST(test_deadlines_across_the_millis_wrap);
+    RUN_TEST(test_link_actions_overflow_is_flagged);
+    RUN_TEST(test_factory_reset_closes_the_window_and_wipes_the_released_peer);
     RUN_TEST(test_peer_identity_equality);
     RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     exit(UNITY_END());

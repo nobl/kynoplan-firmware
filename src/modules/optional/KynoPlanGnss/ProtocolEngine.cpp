@@ -61,6 +61,8 @@ const char *actionName(LinkAction::Kind k)
         return "session ended";
     case LinkAction::Kind::DROP_LINK:
         return "drop link";
+    case LinkAction::Kind::HOLD_COMMITS:
+        return "hold commits";
     default:
         return "hold ignored";
     }
@@ -264,8 +266,13 @@ void ProtocolEngine::applyLink(const LinkActions &actions)
             dropLink();
             break;
         case LinkAction::Kind::HOLD_IGNORED:
+        case LinkAction::Kind::HOLD_COMMITS: // onButton() commits
             break;
         }
+    }
+    if (actions.overflowed) {
+        LOG_ERROR("KynoPlan GNSS: link actions overflowed, dropping the link");
+        dropLink(); // an action was lost: fail closed
     }
 #if KYNOPLAN_GNSS_DIAG
     if (policy_.windowOpen() != diagWindowOpen_) {
@@ -398,7 +405,7 @@ static uint32_t timerHorizon(uint32_t now, bool frameQueued, uint32_t oldestIngr
 static bool holdCommits(const LinkActions &a)
 {
     for (uint8_t i = 0; i < a.count; i++)
-        if (a.items[i].kind == LinkAction::Kind::HOLD_IGNORED && a.items[i].why == LinkAction::Why::ENROLLMENT_TRANSACTION)
+        if (a.items[i].kind == LinkAction::Kind::HOLD_COMMITS)
             return true;
     return false;
 }

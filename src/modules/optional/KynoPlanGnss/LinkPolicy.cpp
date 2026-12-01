@@ -141,6 +141,10 @@ void LinkPolicy::factoryReset()
     link_.sessionLive = false;
     memset(link_.sessionKey, 0, sizeof(link_.sessionKey));
     link_.stream = false;
+    windowOpen_ = false; // the released identity (IRK included) leaves RAM now, not at the next expire()
+    releasedKeySet_ = false;
+    releasedStartKeySet_ = false;
+    crypto::secureWipe(&releasedPeer_, sizeof(releasedPeer_));
 }
 
 LinkActions LinkPolicy::stream(uint32_t nowMs, bool running)
@@ -190,7 +194,7 @@ LinkActions LinkPolicy::hold(uint32_t nowMs, const PeerIdentity &peerAtHold)
     // Rule 1, at the press edge: the same transaction was WAITING_FOR_HOLD then and still is.
     if (edge.txn == TxnState::WAITING_FOR_HOLD && link_.txn == TxnState::WAITING_FOR_HOLD &&
         edge.txnGeneration == link_.txnGeneration) {
-        out.add(Kind::HOLD_IGNORED, Why::ENROLLMENT_TRANSACTION);
+        out.add(Kind::HOLD_COMMITS, Why::ENROLLMENT_TRANSACTION);
         return out;
     }
     // Rule 2, at the tick.

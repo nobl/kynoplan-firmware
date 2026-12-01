@@ -194,8 +194,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // (FromRadio flows only after one), down at its close and at a new connection.
     std::atomic<bool> bleUp{false};
     std::atomic<bool> awake{false}; // mirror of engine.wantsReceiverAwake() for the GPS thread
-    // requestDrop(): the connection generation it dropped (NO_DROP: none). That connection is logically gone (nothing
-    // sent or taken in); any later CONNECTED moves connGen past it, so a newer link is never muted or dropped.
+
+    // requestDrop()'s connection generation (NO_DROP: none), logically gone; a later CONNECTED moves connGen past it.
     static constexpr uint32_t NO_DROP = UINT32_MAX;
     std::atomic<uint32_t> droppedConnGen{NO_DROP};
     bool linkDropped() const { return droppedConnGen.load() == connGen.load(); }
