@@ -1682,7 +1682,7 @@ void test_enrollment_glue_hardware_id_and_owned_button(void)
     TEST_ASSERT_TRUE(r.body.enroll_result.ok);
     TEST_ASSERT_EQUAL_MEMORY(client->key.keyId, r.body.enroll_result.key_id.bytes, 8);
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->storeForTest().slotsUsed());
-    TEST_ASSERT_EQUAL_UINT32(0, kpModule->dropRequestsForTest());
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "a commit never releases the link");
     myNodeInfo.device_id = savedId;
 }
 
@@ -1753,9 +1753,10 @@ static void establishThroughModule()
 }
 
 // SPEC 10.4 through the glue: a Proof stamped at Begin + 119 999 still waits in the mailbox when ButtonThread samples a
-// press at Begin + 120 001. The button tap passes the mailbox's oldest ingress instant, so the transaction deadline does
-// not fire past the Proof: the main loop then answers it with WAITING_FOR_HOLD, not ERROR_ENROLLMENT_EXPIRED. Kills a
-// module that calls the engine's button path without the mailbox horizon.
+// press at Begin + 120 001. The tap handles the frames that arrived at or before the sample first, so the Proof is
+// judged at its own instant and gets WAITING_FOR_HOLD, not ERROR_ENROLLMENT_EXPIRED; only then does the press's instant
+// expire the transaction (CANCELLED{TIMEOUT}). Kills a module whose button path fires the deadline past the queued
+// Proof (no drain and no mailbox horizon).
 void test_button_tap_keeps_the_deadline_behind_a_queued_proof(void)
 {
     const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
@@ -1766,12 +1767,74 @@ void test_button_tap_keeps_the_deadline_behind_a_queued_proof(void)
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
     Time::advanceTestMillis(2);
     TEST_ASSERT_FALSE(kynoplanGnssOnButton(true, Time::getMillis()));
-    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().transactionForTest().active(), "the deadline fired past the Proof");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->mailboxDepthForTest(), "the Proof was handled before the press");
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().transactionForTest().active(), "the press's instant expired it");
     runModule();
-    const kptest::Frame r = decode(deviceRecv());
+    kptest::Frame r = decode(deviceRecv());
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
+    r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED, r.body.enroll_status.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_TIMEOUT, r.body.enroll_status.reason);
     kynoplanGnssOnButton(false, Time::getMillis());
+    myNodeInfo.device_id = savedId;
+}
+
+// S4 open point, fixed in S5b: the press-edge snapshot is taken after the frames that arrived at or before the press. A
+// Proof stamped before the press still waits in the mailbox when ButtonThread samples the press; the tap handles it
+// first, so the press edge sees WAITING_FOR_HOLD and the HOLD commits (rule 1, SPEC 3.4 / 6.2 step 5). Kills a tap that
+// takes the edge snapshot before draining the mailbox: the press would then be rule 3 (CANCELLED{RELEASED_BY_BUTTON}
+// and the link released) although the Proof came first.
+void test_proof_queued_before_the_press_counts_for_the_press_edge(void)
+{
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    const kptest::Frame proof = beginThroughModule();
+    Time::advanceTestMillis(100);
+    writePacket(*ble, port300Packet(encode(proof))); // stamped before the press, not yet run
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
+    Time::advanceTestMillis(1);
+    const uint32_t t = Time::getMillis();
+    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssOnButton(true, t), "the press edge saw WAITING_FOR_HOLD");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(true, t + HOLD_TICK_MS));
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10));
+    runModule();
+    kptest::Frame r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
+    r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_result_tag, r.which_body);
+    TEST_ASSERT_TRUE(r.body.enroll_result.ok);
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->storeForTest().slotsUsed());
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "a commit never releases the link");
+    myNodeInfo.device_id = savedId;
+}
+
+// SPEC 3.4 rule 3 end to end through the glue (S5b wiring onto S6a): a HOLD while the transaction is CHALLENGED pushes
+// CANCELLED{RELEASED_BY_BUTTON} (request_id 0); the engine's LinkControl is the module's LinkAdapter, so the link is
+// muted at once and dropped physically only after the phone has read the CANCELLED (drain-then-drop). Kills an engine
+// wired to no LinkControl (no drop) and a release that drops before the push reaches the phone.
+void test_hold_release_drains_cancelled_then_drops_the_link(void)
+{
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    beginThroughModule(); // CHALLENGED, the Proof not sent
+    const uint32_t t = Time::getMillis() + 10;
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t), "a press at CHALLENGED is not owned");
+    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssOnButton(true, t + HOLD_TICK_MS), "the cancelling tick owns the press");
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10));
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "the link is logically gone at the HOLD");
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, KynoPlanGnssModule::physicalDropsForTest_, "not before the CANCELLED drained");
+    const kptest::Frame r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED, r.body.enroll_status.state);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON, r.body.enroll_status.reason);
+    TEST_ASSERT_EQUAL_UINT32(0, r.request_id);
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, KynoPlanGnssModule::physicalDropsForTest_, "dropped once the side queue drained");
     myNodeInfo.device_id = savedId;
 }
 
@@ -2075,6 +2138,8 @@ void setup()
     RUN_TEST(test_enrollment_glue_hardware_id_and_owned_button);
     RUN_TEST(test_link_event_before_runOnce_ends_transaction_before_the_hold);
     RUN_TEST(test_button_tap_keeps_the_deadline_behind_a_queued_proof);
+    RUN_TEST(test_proof_queued_before_the_press_counts_for_the_press_edge);
+    RUN_TEST(test_hold_release_drains_cancelled_then_drops_the_link);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);

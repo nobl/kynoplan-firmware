@@ -77,7 +77,7 @@ KynoPlanGnssModule::KynoPlanGnssModule(kynoplan::EnrollmentStorage &storage)
     : SinglePortModule("KynoPlanGnss", (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM), concurrency::OSThread("KynoPlanGnss"),
       store(storage), adapters(*this), linkAdapter(*this), engine(store, adapters, adapters, adapters, adapters, adapters)
 {
-    engine.setLinkDrop(&adapters);
+    engine.setLinkControl(&linkAdapter); // a release is a drain-then-drop of the BLE link (SPEC 3.4)
 }
 
 KynoPlanGnssModule::~KynoPlanGnssModule()
@@ -150,7 +150,11 @@ void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 
 void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev)
 {
-    // bleUp and conn before link, so a reader that sees the new link generation also sees both
+    // the instant, bleUp and conn before link, so a reader that sees the new link generation also sees them
+    const uint32_t at = Time::getMillis();
+    linkEventMs = at;
+    if (ev == KynoplanBleLinkEvent::CONNECTED)
+        connectedMs = at; // its own stamp: a want_config right after it must not move the admission start
     bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
     if (ev == KynoplanBleLinkEvent::CONNECTED)
         connGen++; // a new physical link: no longer the dropped one; serviceDrop() cancels a pending drop
@@ -182,20 +186,46 @@ void KynoPlanGnssModule::syncLink()
     const uint32_t link = linkGen.load();
     const uint32_t conn = connGen.load();
     const uint32_t restart = configGen.load();
+    const uint32_t at = linkEventMs.load(); // no earlier than the events these generations count
     if (conn != processedConnGen) {
         processedConnGen = conn;
         processedConfigGen = restart;
         processedLinkGen = link;
-        engine.onLinkEvent(LinkEvent::NEW_CONNECTION);
+        // before any frame of the new link (3.4 released peer), at its own CONNECTED instant (the admission start)
+        engine.onLinkEvent(LinkEvent::NEW_CONNECTION, connectedMs.load());
     } else if (restart != processedConfigGen) {
         processedConfigGen = restart;
         processedLinkGen = link;
-        engine.onLinkEvent(LinkEvent::CONFIG_RESTART);
+        engine.onLinkEvent(LinkEvent::CONFIG_RESTART, at);
     } else if (link != processedLinkGen) {
         processedLinkGen = link;
-        engine.onLinkEvent(LinkEvent::CLOSED);
+        engine.onLinkEvent(LinkEvent::CLOSED, at);
     }
     syncAwake();
+}
+
+bool KynoPlanGnssModule::handleOneFrame()
+{
+    if (!mailbox.pop(rxFrame))
+        return false;
+    syncLink(); // a link event after the pop's frame was stamped makes it stale
+    if (rxFrame.linkGen == processedLinkGen) {
+#if KYNOPLAN_GNSS_DIAG
+        const uint32_t startMs = Time::getMillis();
+#endif
+        engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen, rxFrame.ingressMs);
+#if KYNOPLAN_GNSS_DIAG
+        const uint32_t heldMs = Time::getMillis() - startMs;
+        if (heldMs >= SLOW_FRAME_LOG_MS)
+            LOG_DEBUG("KynoPlan GNSS: frame held the main loop %u ms (handshake %d, session %d)", (unsigned)heldMs,
+                      (int)engine.handshakePending(), (int)engine.sessionLive());
+#endif
+    } else {
+        staleDrops++;
+    }
+    kynoplan::crypto::secureWipe(&rxFrame, sizeof(rxFrame));
+    syncAwake();
+    return true;
 }
 
 // The GPS thread reads the mirror; its false -> true edge kicks the receiver awake now, not at the next 5 s check.
@@ -212,26 +242,8 @@ int32_t KynoPlanGnssModule::runOnce()
 #if KYNOPLAN_GNSS_DIAG
     loopTask = currentTask();
 #endif
-    syncLink();
-    if (mailbox.pop(rxFrame)) {
-        syncLink(); // a link event after the pop's frame was stamped makes it stale
-        if (rxFrame.linkGen == processedLinkGen) {
-#if KYNOPLAN_GNSS_DIAG
-            const uint32_t startMs = Time::getMillis();
-#endif
-            engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen, rxFrame.ingressMs);
-#if KYNOPLAN_GNSS_DIAG
-            const uint32_t heldMs = Time::getMillis() - startMs;
-            if (heldMs >= SLOW_FRAME_LOG_MS)
-                LOG_DEBUG("KynoPlan GNSS: frame held the main loop %u ms (handshake %d, session %d)", (unsigned)heldMs,
-                          (int)engine.handshakePending(), (int)engine.sessionLive());
-#endif
-        } else {
-            staleDrops++;
-        }
-        kynoplan::crypto::secureWipe(&rxFrame, sizeof(rxFrame));
-        syncAwake();
-    }
+    syncLink(); // a CONNECTED is the engine's before any frame of its link
+    handleOneFrame();
     // now before the look: a frame pushed after it is stamped no earlier than now (SPEC 10.4).
     const uint32_t now = adapters.nowMs();
     uint32_t oldestMs = 0;
@@ -371,8 +383,13 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
         LOG_DEBUG("KynoPlan GNSS: gesture HOLD");
 #endif
     syncLink(); // a link event the BLE task raised since runOnce() ends the transaction before this sample can commit it
-    // nowMs (the sample) before the look, as in runOnce(): a frame pushed after it is stamped no earlier (SPEC 10.4).
+    // SPEC 10.4: the frames that arrived at or before the sample come first, so the press edge sees a Proof queued
+    // before it. nowMs (the sample) before the look, as in runOnce(): a frame pushed after it is stamped no earlier.
     uint32_t oldestMs = 0;
+    for (size_t i = 0;
+         i < kynoplan::INGRESS_MAILBOX_SLOTS && mailbox.oldestIngressMs(oldestMs) && Throttle::deadlinePassedAt(nowMs, oldestMs);
+         i++)
+        handleOneFrame();
     const bool queued = mailbox.oldestIngressMs(oldestMs);
     const bool owned = engine.onButton(pressed, nowMs, queued, oldestMs);
     if (owned || pressed != lastPressed)
@@ -509,12 +526,6 @@ bool KynoPlanGnssModule::Adapters::hardwareId(uint8_t out[8])
     return true;
 }
 
-// SPEC 3.4 HOLD release. Placeholder until the Bluefruit LinkControl (S6): counted only, the link stays up.
-void KynoPlanGnssModule::Adapters::requestDrop()
-{
-    module.dropRequests++;
-}
-
 // SPEC 4.2: unhealthy (the engine adds self-test, store, identity), then rebroadcast mode, then the receiver.
 // CORE_PORTNUMS_ONLY and event mode drop private ports on the mesh side, so they report REBROADCAST_MODE.
 kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
@@ -553,7 +564,7 @@ void KynoPlanGnssModule::Adapters::haptic(kynoplan::HapticCue cue)
 }
 
 // Peer identity (getPeerAddr + IRK resolution, bond_load_keys at the HOLD) is stage S6b: until then every peer is
-// unresolved, so the released-peer refusal is best effort only.
+// unresolved, so the released-peer refusal is best effort only; the released key is refused either way.
 bool KynoPlanGnssModule::LinkAdapter::peerIdentityAtConnect(const kynoplan::PeerIdentity *, kynoplan::PeerIdentity &out)
 {
     out = kynoplan::PeerIdentity();

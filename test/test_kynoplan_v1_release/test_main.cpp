@@ -4,10 +4,11 @@
 // test/support/KpProtocolVectorsV1.h: V1_RELEASE_TRACES / _STEPS / _OUTPUTS) replayed through LinkPolicy, plus the
 // orderings and edges no trace discriminates.
 //
-// Under test: kynoplan::LinkPolicy (src/modules/optional/KynoPlanGnss/LinkPolicy.cpp) and PeerIdentity
-// (LinkControl.h). LinkPolicy is pure: each trace event becomes one call at the step's instant, and each step's
-// device_events must equal the returned actions, kind and reason, in order; every `after` field (link up, session
-// key_id, admitted, release window end, released key_id, released peer) must equal the policy's state after the step.
+// Under test: kynoplan::LinkPolicy (src/modules/optional/KynoPlanGnss/LinkPolicy.cpp), PeerIdentity (LinkControl.h)
+// and its wiring in ProtocolEngine (onLinkEvent(), onButton(), applyLink(), expireTimers(), poll(), handleHello(),
+// startSession(), handleStream(); ProtocolEngine.cpp). LinkPolicy is pure: each trace event becomes one call at the step's
+// instant, and each step's device_events must equal the returned actions, kind and reason, in order; every `after` field (link
+// up, session key_id, admitted, release window end, released key_id, released peer) must equal the policy's state after the step.
 // The suite keeps the enrollment transaction's generation itself (a Begin starts a new one, the Proof keeps it), as
 // the transaction owner will.
 //
@@ -24,16 +25,25 @@
 //    with an enrolled key other than the released one within 30 000 ms of CONNECTED, an enrollment transaction does
 //    not admit, and a link that connected inside the window keeps its deadline after the window ends.
 //
-// Decision level only. The byte-level halves of these steps need the engine and are S5b's (wiring):
-//  - the sealed SessionEnded pushes of V1_RELEASE_OUTPUTS (steps 2, 13, 45, 94: RELEASED_BY_BUTTON; 101: IDLE),
-//    byte-exact (counter 2, the synthetic session keys), and sent before the drop; here only that each output belongs
-//    to exactly the step that decides SESSION_ENDED, with the same reason;
-//  - the plaintext EnrollStatus{CANCELLED, RELEASED_BY_BUTTON} push (request_id 0) before the drop at steps 57, 67;
-//  - steps 16, 60: no DeviceChallenge and no Error frame leaves the device for the dropped ClientHello;
-//  - step 48: the HOLD commits the transaction (S4, v1/ble_enrollment.json);
-//  - CONNECTED of the released peer with its first frame already queued: the drop happens before the frame;
-//  - events fed at their ingress stamps before advance(now), so a ClientAuth at +29 999 popped late still admits;
-//  - SessionEnded{IDLE} sent once (S3's idle teardown and LinkPolicy::sessionEnded(idle) must not both send it).
+// The same 14 traces through ProtocolEngine (stage S5b: LinkPolicy wired into the engine, LinkControl faked with the
+// fixture's peer identities): every step's effects, frames and the drop, exactly and in order - the step's own answer
+// (DeviceChallenge, SessionEstablished, the EndSession Ack, Challenge, CANCELLED{REPLACED}, WAITING_FOR_HOLD) followed by
+// its device_events - and every `after` field read from the engine. Byte level:
+//  - the five sealed SessionEnded outputs of V1_RELEASE_OUTPUTS (steps 2, 13, 45, 94: RELEASED_BY_BUTTON; 101: IDLE)
+//    are the fixture frames byte for byte (d2c counter 2 of the synthetic session) and come before the drop; the IDLE
+//    one is sent exactly once;
+//  - steps 57, 67: EnrollStatus{CANCELLED, RELEASED_BY_BUTTON} of the live transaction, request_id 0, byte-exact, before
+//    the drop; steps 16, 60: no DeviceChallenge and no Error, only the drop; step 48: the HOLD commits (EnrollResult ok);
+//  - each trace runs twice: at the step instants, and with every frame-like input handled up to 50 ms late after a
+//    poll with it still queued (events at their ingress instants: a ClientAuth at +29 999 popped late still admits).
+// Fixture deviations of the engine replay: the synthetic session keys cannot come from a handshake, so a
+// session_established step starts the session through establishSessionForTest() (the ClientAuth success path: the
+// SessionEstablished send and LinkPolicy's sessionEstablished); stream_running / stream_stopped change the stream
+// through setStreamForTest() without a StreamStatus (the fixture's SessionEnded is d2c counter 2, which a real
+// StreamStatus would have used; the wire path of the stream rule is test_kynoplan_v1_enroll's rule 2 cases). Plus, in
+// the engine: CONNECTED of the released peer with a frame queued drops before the frame; a real ClientHello/ClientAuth
+// admits inside the window; a CLOSED then want_config on the same connection keeps the link and its admission deadline;
+// poll()'s due time includes the admission and idle-release deadlines.
 //
 // Regressions guarded: rule order swapped, the stream checked at the press edge, the transaction checked at the tick,
 // a released key from an ended session, a candidate key winning over a live session's, admission counted from the
@@ -51,11 +61,15 @@ extern "C" void kpProbeLinkPolicyAdvance() __asm__("_ZN8kynoplan10LinkPolicy7adv
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/LinkPolicy.h"
+#include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
 #include "modules/optional/KynoPlanGnss/generated/kynoplan_gnss.pb.h" // the vector header's message types
 #include "support/KpProtocolVectorsV1.h"
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
+#include <string>
+#include <vector>
 
 using namespace kynoplan;
 using Kind = LinkAction::Kind;
@@ -397,6 +411,803 @@ static void test_trace_session_ended_idle(void)
     replayTrace(13);
 }
 
+// ---- the release traces through ProtocolEngine, byte for byte (stage S5b)
+
+namespace
+{
+typedef kynoplan_gnss_v1_Frame Frame;
+typedef kynoplan_gnss_v1_SecureMessage SecureMessage;
+typedef std::vector<uint8_t> Bytes;
+typedef std::vector<std::string> EffectLog; // "send:<body>" and "drop", in order
+
+constexpr uint32_t LAG_MS = 50; // delivery lag of the lagged replay
+
+const KpV1TestKey &v1Key(const char *name)
+{
+    for (const auto &k : V1_KEYS)
+        if (strcmp(k.name, name) == 0)
+            return k;
+    TEST_FAIL_MESSAGE(name);
+    return V1_KEYS[0];
+}
+
+// The fixture phone owning keyId (client_static = A, client_new = B, attacker_static = C).
+const KpV1TestKey &phoneKey(const KpV1Bytes &keyId)
+{
+    for (const char *name : {"client_static", "client_new", "attacker_static"}) {
+        const KpV1TestKey &k = v1Key(name);
+        uint8_t id[KEY_ID_BYTES];
+        shortKeyId(k.publicKey.data, id);
+        if (keyId.size == KEY_ID_BYTES && memcmp(id, keyId.data, KEY_ID_BYTES) == 0)
+            return k;
+    }
+    TEST_FAIL_MESSAGE("no fixture phone owns this key_id");
+    return V1_KEYS[0];
+}
+
+std::string bodyName(const uint8_t *data, size_t len)
+{
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
+    RejectStage why = RejectStage::NONE;
+    if (!decodeFrame(data, len, f, why))
+        return "undecodable";
+    switch (f.which_body) {
+    case kynoplan_gnss_v1_Frame_device_challenge_tag:
+        return "device_challenge";
+    case kynoplan_gnss_v1_Frame_enroll_challenge_tag:
+        return "challenge";
+    case kynoplan_gnss_v1_Frame_enroll_status_tag:
+        return f.body.enroll_status.state == kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED ? "cancelled" : "status";
+    case kynoplan_gnss_v1_Frame_enroll_result_tag:
+        return f.body.enroll_result.ok ? "result_ok" : "result_fail";
+    case kynoplan_gnss_v1_Frame_secure_tag:
+        return "secure";
+    case kynoplan_gnss_v1_Frame_error_tag:
+        return "error";
+    default:
+        return "other";
+    }
+}
+
+Frame decodeOk(const Bytes &b, const char *what)
+{
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
+    RejectStage why = RejectStage::NONE;
+    TEST_ASSERT_TRUE_MESSAGE(decodeFrame(b.data(), b.size(), f, why), what);
+    return f;
+}
+
+Bytes encode(const Frame &f)
+{
+    uint8_t buf[MAX_FRAME_BYTES];
+    size_t len = 0;
+    TEST_ASSERT_TRUE(encodeFrame(f, buf, sizeof(buf), len));
+    return Bytes(buf, buf + len);
+}
+
+Frame frameOf(pb_size_t tag, uint32_t requestId)
+{
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
+    f.protocol_version = PROTOCOL_VERSION;
+    f.request_id = requestId;
+    f.which_body = tag;
+    return f;
+}
+
+class MemStorage : public EnrollmentStorage
+{
+  public:
+    Bytes data;
+    bool exists = false;
+    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
+    {
+        n = 0;
+        if (!exists)
+            return ReadStatus::MISSING;
+        n = data.size() < cap ? data.size() : cap;
+        memcpy(buf, data.data(), n);
+        return ReadStatus::OK;
+    }
+    bool write(const uint8_t *buf, size_t len) override
+    {
+        data.assign(buf, buf + len);
+        exists = true;
+        return true;
+    }
+    bool remove() override
+    {
+        data.clear();
+        exists = false;
+        return true;
+    }
+};
+
+struct FakeClock : Clock {
+    uint32_t ms = 0;
+    uint32_t nowMs() override { return ms; }
+    uint32_t monotonicMs() override { return ms; }
+    uint32_t uptimeS() override { return 1; }
+    uint32_t unixTimeS() override { return 0; }
+};
+
+// Every draw distinct and non-zero; the handshake's ephemeral key is device_ephemeral.
+struct CountingEntropy : Entropy {
+    uint32_t next = 0x51000001;
+    bool random(uint8_t *out, size_t n) override
+    {
+        for (size_t i = 0; i < n; i++)
+            out[i] = (uint8_t)((next >> (8 * (3 - i % 4))) + i);
+        next++;
+        return true;
+    }
+    bool ephemeralKeyPair(uint8_t priv[32], uint8_t pub[65]) override
+    {
+        const KpV1TestKey &k = v1Key("device_ephemeral");
+        memcpy(priv, k.privateScalar.data, 32);
+        memcpy(pub, k.publicKey.data, 65);
+        return true;
+    }
+};
+
+struct RecordingTransport : PhoneTransport {
+    EffectLog *log = nullptr;
+    std::vector<Bytes> sent;
+    bool up = false;
+    bool linkUp() override { return up; }
+    bool queueEmpty() override { return true; }
+    bool sendFrame(const uint8_t *frame, size_t len) override
+    {
+        sent.emplace_back(frame, frame + len);
+        log->push_back("send:" + bodyName(frame, len));
+        return true;
+    }
+    uint32_t nodeNum() override { return 0x1234abcd; }
+    bool hardwareId(uint8_t out[8]) override
+    {
+        memset(out, 0x1e, 8);
+        return true;
+    }
+};
+
+struct AvailableStatus : DeviceStatus {
+    Availability availability() override { return kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE; }
+};
+
+struct NoSignals : SignalOutput {
+    void haptic(HapticCue) override {}
+};
+
+// The BLE link as the fixture's peers are: the identity at CONNECTED is the step's, the bond at the HOLD the current
+// link's (what the glue reads from the bond).
+struct FakeLink : LinkControl {
+    EffectLog *log = nullptr;
+    PeerIdentity atConnect;
+    PeerIdentity bonded;
+    int connectLooks = 0;
+    bool peerIdentityAtConnect(const PeerIdentity *, PeerIdentity &out) override
+    {
+        connectLooks++;
+        out = atConnect;
+        return atConnect.resolved();
+    }
+    bool bondedIdentityNow(PeerIdentity &out) override
+    {
+        out = bonded;
+        return bonded.resolved();
+    }
+    void requestDrop() override { log->push_back("drop"); }
+};
+
+// device_identity with the given phones enrolled, an engine with every fake wired.
+struct EngineRig {
+    EffectLog log;
+    MemStorage storage;
+    FakeClock clock;
+    CountingEntropy entropy;
+    RecordingTransport transport;
+    AvailableStatus status;
+    NoSignals signals;
+    FakeLink link;
+    std::unique_ptr<EnrollmentStore> store;
+    std::unique_ptr<ProtocolEngine> engine;
+    uint32_t conn = 0;
+
+    explicit EngineRig(const std::vector<const KpV1TestKey *> &enrolled)
+    {
+        transport.log = &log;
+        link.log = &log;
+        {
+            EnrollmentStore seed(storage);
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load(1));
+            const KpV1TestKey &id = v1Key("device_identity");
+            TEST_ASSERT_EQUAL(EnrollResult::OK, seed.setIdentity(id.privateScalar.data, id.publicKey.data));
+            for (const KpV1TestKey *k : enrolled) {
+                EnrollmentSlot slot = {};
+                memcpy(slot.clientPublicKey, k->publicKey.data, PUBLIC_KEY_BYTES);
+                shortKeyId(slot.clientPublicKey, slot.keyId);
+                slot.flags = SLOT_FLAG_USED;
+                TEST_ASSERT_EQUAL(EnrollResult::OK, seed.addSlot(slot, false));
+            }
+        }
+        store.reset(new EnrollmentStore(storage));
+        engine.reset(new ProtocolEngine(*store, clock, entropy, transport, status, signals));
+        engine->setLinkControl(&link);
+        TEST_ASSERT_TRUE(engine->begin());
+    }
+    ~EngineRig()
+    {
+        engine.reset();
+        store.reset();
+    }
+    void connect(uint32_t t, const PeerIdentity &peer)
+    {
+        clock.ms = t;
+        link.atConnect = peer;
+        conn++;
+        transport.up = true;
+        engine->onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION, t);
+        link.bonded = engine->linkPolicyForTest().linkUp() ? peer : PeerIdentity();
+    }
+    void frame(const Bytes &b, uint32_t t)
+    {
+        clock.ms = t;
+        engine->onFrame(b.data(), b.size(), conn, t);
+    }
+    void take(EffectLog &l, std::vector<Bytes> &s)
+    {
+        l.swap(log);
+        log.clear();
+        s.swap(transport.sent);
+        transport.sent.clear();
+    }
+};
+
+Bytes helloFrame(const uint8_t keyId[KEY_ID_BYTES], const uint8_t nonce[NONCE_BYTES])
+{
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_client_hello_tag, 21);
+    kynoplan_gnss_v1_ClientHello &h = f.body.client_hello;
+    h.key_id.size = KEY_ID_BYTES;
+    memcpy(h.key_id.bytes, keyId, KEY_ID_BYTES);
+    h.client_ephemeral_key.size = PUBLIC_KEY_BYTES;
+    memcpy(h.client_ephemeral_key.bytes, v1Key("client_ephemeral").publicKey.data, PUBLIC_KEY_BYTES);
+    h.client_nonce.size = NONCE_BYTES;
+    memcpy(h.client_nonce.bytes, nonce, NONCE_BYTES);
+    h.client_version_max = PROTOCOL_VERSION;
+    return encode(f);
+}
+
+Bytes beginFrame(const KpV1TestKey &k, bool initial)
+{
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_enroll_begin_tag, 31);
+    kynoplan_gnss_v1_EnrollBegin &b = f.body.enroll_begin;
+    b.client_public_key.size = PUBLIC_KEY_BYTES;
+    memcpy(b.client_public_key.bytes, k.publicKey.data, PUBLIC_KEY_BYTES);
+    b.client_nonce.size = NONCE_BYTES;
+    memset(b.client_nonce.bytes, 0x4e, NONCE_BYTES);
+    strcpy(b.label, "collar");
+    b.mode = initial ? kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL
+                     : kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_ADD_PHONE;
+    return encode(f);
+}
+
+// The Proof of the live transaction, signed by k over the device's own U and signature (6.2 step 3).
+Bytes proofFrame(const ProtocolEngine &engine, const KpV1TestKey &k)
+{
+    const EnrollTransaction &txn = engine.transactionForTest();
+    Frame f = frameOf(kynoplan_gnss_v1_Frame_enroll_proof_tag, 32);
+    f.body.enroll_proof.transaction_id = txn.id();
+    f.body.enroll_proof.client_signature.size = SIGNATURE_BYTES;
+    uint8_t m[ENROLL_CLIENT_MESSAGE_MAX_BYTES];
+    const size_t n = enrollClientMessage(txn.transcript(), txn.transcriptLen(), txn.deviceSignature(), m);
+    TEST_ASSERT_TRUE(crypto::ecdsaSign(k.privateScalar.data, k.publicKey.data, m, n, f.body.enroll_proof.client_signature.bytes));
+    return encode(f);
+}
+
+Bytes sealed(SecureChannel &client, pb_size_t tag, uint32_t requestId)
+{
+    SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
+    m.request_id = requestId;
+    m.which_body = tag;
+    uint8_t frame[SECURE_FRAME_BYTES];
+    TEST_ASSERT_TRUE(client.seal(m, frame));
+    return Bytes(frame, frame + secureFrameBytes(PROTOCOL_VERSION));
+}
+
+SecureMessage openWith(SecureChannel &client, const Bytes &b, const char *what)
+{
+    const Frame f = decodeOk(b, what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_secure_tag, f.which_body, what);
+    SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
+    RejectStage why = RejectStage::NONE;
+    TEST_ASSERT_TRUE_MESSAGE(client.open(f, m, why), what);
+    return m;
+}
+
+const KpV1ReleaseSession &sessionRow(uint32_t trace, const char *name)
+{
+    for (const auto &s : V1_RELEASE_SESSIONS)
+        if (s.trace == trace && strcmp(s.name, name) == 0)
+            return s;
+    TEST_FAIL_MESSAGE(name);
+    return V1_RELEASE_SESSIONS[0];
+}
+
+// The expected effect of each fixture device event.
+std::string effectOf(const char *kind, const char *reason)
+{
+    if (strcmp(kind, "transaction_cancelled") == 0)
+        return "send:cancelled";
+    if (strcmp(kind, "session_ended") == 0)
+        return "send:secure";
+    if (strcmp(kind, "drop_link") == 0)
+        return "drop";
+    if (strcmp(kind, "hold_ignored") == 0 && strcmp(reason, "enrollment_transaction") == 0)
+        return "send:result_ok"; // rule 1: the HOLD commits (v1/ble_enrollment.json)
+    return "";
+}
+
+struct TimelineEvent {
+    uint32_t t;
+    int32_t step; // V1_RELEASE_STEPS index, or -1: the press edge of the next HOLD (1 000 ms before its tick)
+};
+
+// Every step of trace ti through the engine at its instant (lag 0) or with each frame-like input popped up to LAG_MS
+// late after a poll with it still queued. Each step's effects are exactly the step's own answer (the frame-level
+// response a ClientHello, ClientAuth, EndSession, Begin or Proof gets) followed by its device_events, in order; every
+// SessionEnded is the fixture's frame byte for byte, every CANCELLED a request_id 0 push of the live transaction.
+void replayThroughEngine(size_t ti, uint32_t lag)
+{
+    const KpV1ReleaseTrace &tr = V1_RELEASE_TRACES[ti];
+    std::vector<const KpV1TestKey *> enrolled; // the phones that complete a ClientAuth in this trace
+    for (uint32_t k = 0; k < tr.stepCount; k++) {
+        const KpV1ReleaseStep &s = V1_RELEASE_STEPS[tr.firstStep + k];
+        if (s.event != KP_V1_RELEASE_EVENT_SESSION_ESTABLISHED)
+            continue;
+        const KpV1TestKey *p = &phoneKey(s.keyId);
+        bool have = false;
+        for (const KpV1TestKey *e : enrolled)
+            have = have || e == p;
+        if (!have)
+            enrolled.push_back(p);
+    }
+    EngineRig rig(enrolled);
+
+    std::vector<TimelineEvent> evs;
+    for (uint32_t k = 0; k < tr.stepCount; k++) {
+        const uint32_t si = tr.firstStep + k;
+        const KpV1ReleaseStep &s = V1_RELEASE_STEPS[si];
+        if (s.event == KP_V1_RELEASE_EVENT_HOLD && !(k > 0 && V1_RELEASE_STEPS[si - 1].event == KP_V1_RELEASE_EVENT_PRESS)) {
+            const uint32_t pressAt = s.tMs - HOLD_TICK_MS;
+            size_t pos = 0;
+            while (pos < evs.size() && evs[pos].t <= pressAt)
+                pos++;
+            evs.insert(evs.begin() + pos, TimelineEvent{pressAt, -1});
+        }
+        evs.push_back(TimelineEvent{s.tMs, (int32_t)si});
+    }
+
+    std::unique_ptr<SecureChannel> client;
+    uint32_t txnId = 0;
+    uint8_t txnKey[KEY_ID_BYTES] = {};
+    char what[240];
+    for (size_t e = 0; e < evs.size(); e++) {
+        const uint32_t t = evs[e].t;
+        if (evs[e].step < 0) {
+            snprintf(what, sizeof(what), "%s%s press edge @%u", tr.name, lag ? " (lagged)" : "", (unsigned)t);
+            rig.clock.ms = t;
+            rig.engine->onButton(true, t);
+            EffectLog l;
+            std::vector<Bytes> sent;
+            rig.take(l, sent);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, l.size(), what);
+            continue;
+        }
+        const uint32_t si = (uint32_t)evs[e].step;
+        const KpV1ReleaseStep &s = V1_RELEASE_STEPS[si];
+        snprintf(what, sizeof(what), "%s%s step %u @%u (%s)", tr.name, lag ? " (lagged)" : "", (unsigned)si, (unsigned)s.tMs,
+                 s.note);
+        const bool frameLike =
+            s.event == KP_V1_RELEASE_EVENT_CLIENT_HELLO || s.event == KP_V1_RELEASE_EVENT_SESSION_ESTABLISHED ||
+            s.event == KP_V1_RELEASE_EVENT_SESSION_ENDED || s.event == KP_V1_RELEASE_EVENT_TRANSACTION_CHALLENGED ||
+            s.event == KP_V1_RELEASE_EVENT_TRANSACTION_ESTABLISHED;
+        if (frameLike && lag) { // the main loop reaches the input late and polls first, the input still queued
+            const uint32_t nextT = e + 1 < evs.size() ? evs[e + 1].t : t + lag;
+            const uint32_t d = nextT - t < lag ? nextT - t : lag;
+            if (d) {
+                rig.clock.ms = t + d;
+                rig.engine->poll(t + d, true, t);
+            }
+        }
+        rig.clock.ms = t;
+
+        EffectLog want;
+        switch (s.event) {
+        case KP_V1_RELEASE_EVENT_CONNECTED: {
+            PeerIdentity id;
+            TEST_ASSERT_TRUE_MESSAGE(id.set(s.peerIdentity.data, s.peerIdentity.size), what);
+            rig.connect(t, id);
+            client.reset();
+            txnId = 0;
+            break;
+        }
+        case KP_V1_RELEASE_EVENT_DISCONNECTED:
+            rig.transport.up = false;
+            rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, t);
+            break;
+        case KP_V1_RELEASE_EVENT_CLIENT_HELLO: {
+            uint8_t nonce[NONCE_BYTES];
+            memset(nonce, 0x3c, sizeof(nonce));
+            rig.frame(helloFrame(s.keyId.data, nonce), t);
+            if (!(s.deviceEventCount && strcmp(s.deviceEvent0Kind, "drop_link") == 0))
+                want.push_back("send:device_challenge"); // 7.1: every well-formed Hello but the released key's
+            break;
+        }
+        case KP_V1_RELEASE_EVENT_SESSION_ESTABLISHED: {
+            const KpV1ReleaseSession &row = sessionRow((uint32_t)ti, s.session);
+            client.reset(new SecureChannel());
+            TEST_ASSERT_TRUE(
+                client->begin(row.sessionId, row.negotiatedVersion, row.kC2d.data, row.kD2c.data, SecureChannel::Role::CLIENT));
+            TEST_ASSERT_TRUE_MESSAGE(rig.engine->establishSessionForTest(row.sessionId, row.negotiatedVersion, row.kC2d.data,
+                                                                         row.kD2c.data, s.keyId.data, 22, rig.conn, t),
+                                     what);
+            want.push_back("send:secure"); // SessionEstablished, d2c counter 1
+            break;
+        }
+        case KP_V1_RELEASE_EVENT_SESSION_ENDED:
+            TEST_ASSERT_NOT_NULL_MESSAGE(client.get(), what);
+            rig.frame(sealed(*client, kynoplan_gnss_v1_SecureMessage_end_session_tag, 60), t);
+            want.push_back("send:secure"); // its Ack
+            break;
+        case KP_V1_RELEASE_EVENT_SESSION_IDLE_TIMEOUT:
+        case KP_V1_RELEASE_EVENT_TIMER:
+            rig.engine->poll(t, false, 0);
+            break;
+        case KP_V1_RELEASE_EVENT_STREAM_RUNNING:
+        case KP_V1_RELEASE_EVENT_STREAM_STOPPED:
+            rig.engine->setStreamForTest(s.event == KP_V1_RELEASE_EVENT_STREAM_RUNNING, t);
+            break;
+        case KP_V1_RELEASE_EVENT_TRANSACTION_CHALLENGED:
+        case KP_V1_RELEASE_EVENT_TRANSACTION_ESTABLISHED: {
+            const KpV1TestKey &k = phoneKey(s.keyId);
+            const bool begin =
+                s.event == KP_V1_RELEASE_EVENT_TRANSACTION_CHALLENGED || !rig.engine->transactionForTest().active();
+            if (begin) {
+                if (rig.engine->transactionForTest().active())
+                    want.push_back("send:cancelled"); // CANCELLED{REPLACED} before the new Challenge (not counted)
+                rig.frame(beginFrame(k, rig.store->slotsUsed() == 0), t);
+                want.push_back("send:challenge");
+                txnId = rig.engine->transactionForTest().id();
+                shortKeyId(k.publicKey.data, txnKey);
+            }
+            if (s.event == KP_V1_RELEASE_EVENT_TRANSACTION_ESTABLISHED) {
+                rig.frame(proofFrame(*rig.engine, k), t);
+                want.push_back("send:status"); // WAITING_FOR_HOLD
+            }
+            break;
+        }
+        case KP_V1_RELEASE_EVENT_TRANSACTION_ENDED:
+            TEST_ASSERT_FALSE_MESSAGE(rig.engine->transactionForTest().active(), what); // the commit already ended it
+            break;
+        case KP_V1_RELEASE_EVENT_HOLD:
+            rig.engine->onButton(true, t);  // the tick
+            rig.engine->onButton(false, t); // and the release
+            break;
+        case KP_V1_RELEASE_EVENT_PRESS:
+            rig.engine->onButton(true, t);
+            break;
+        case KP_V1_RELEASE_EVENT_CONFIG_RESTART:
+            rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART, t);
+            client.reset();
+            break;
+        default:
+            TEST_FAIL_MESSAGE(what);
+        }
+        const char *kinds[2] = {s.deviceEvent0Kind, s.deviceEvent1Kind};
+        const char *whys[2] = {s.deviceEvent0Reason, s.deviceEvent1Reason};
+        for (uint32_t d = 0; d < s.deviceEventCount && d < 2; d++) {
+            const std::string eff = effectOf(kinds[d], whys[d]);
+            if (!eff.empty())
+                want.push_back(eff);
+        }
+
+        EffectLog got;
+        std::vector<Bytes> sent;
+        rig.take(got, sent);
+        char msg[400];
+        std::string gotS, wantS;
+        for (const auto &x : got)
+            gotS += x + " ";
+        for (const auto &x : want)
+            wantS += x + " ";
+        snprintf(msg, sizeof(msg), "%s: effects want [%s] got [%s]", what, wantS.c_str(), gotS.c_str());
+        TEST_ASSERT_TRUE_MESSAGE(got == want, msg);
+
+        // The frames, by what they are.
+        uint32_t outputs = 0;
+        for (const Bytes &b : sent) {
+            const std::string name = bodyName(b.data(), b.size());
+            const Frame f = decodeOk(b, what);
+            if (name == "cancelled" && s.event == KP_V1_RELEASE_EVENT_HOLD) {
+                // 3.4 rule 3: EnrollStatus{CANCELLED, RELEASED_BY_BUTTON}, a plaintext push of the live transaction.
+                Frame w = frameOf(kynoplan_gnss_v1_Frame_enroll_status_tag, 0);
+                w.body.enroll_status.transaction_id = txnId;
+                w.body.enroll_status.state = kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED;
+                w.body.enroll_status.reason = kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON;
+                const Bytes wb = encode(w);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(wb.size(), b.size(), what);
+                TEST_ASSERT_EQUAL_MEMORY_MESSAGE(wb.data(), b.data(), wb.size(), what);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, f.request_id, what);
+            } else if (name == "result_ok") {
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(txnId, f.body.enroll_result.transaction_id, what);
+                TEST_ASSERT_EQUAL_MEMORY_MESSAGE(txnKey, f.body.enroll_result.key_id.bytes, KEY_ID_BYTES, what);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, f.request_id, what);
+            } else if (name == "secure" &&
+                       (s.event == KP_V1_RELEASE_EVENT_HOLD || s.event == KP_V1_RELEASE_EVENT_SESSION_IDLE_TIMEOUT)) {
+                // 8.8: the fixture's sealed SessionEnded, byte for byte (d2c counter 2 of the synthetic session).
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, s.outputCount, what);
+                const KpV1ReleaseOutput &o = V1_RELEASE_OUTPUTS[s.firstOutput];
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(si, o.step, what);
+                TEST_ASSERT_EQUAL_UINT64_MESSAGE(2, o.counter, what);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(o.frame.size, b.size(), what);
+                TEST_ASSERT_EQUAL_MEMORY_MESSAGE(o.frame.data, b.data(), o.frame.size, what);
+                outputs++;
+            } else if (name == "secure") {
+                const SecureMessage m = openWith(*client, b, what);
+                const pb_size_t wantBody = s.event == KP_V1_RELEASE_EVENT_SESSION_ESTABLISHED
+                                               ? kynoplan_gnss_v1_SecureMessage_session_established_tag
+                                               : kynoplan_gnss_v1_SecureMessage_ack_tag;
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(wantBody, m.which_body, what);
+            } else if (name == "status") {
+                TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, f.body.enroll_status.state,
+                                          what);
+            } else if (name == "cancelled") {
+                TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_REPLACED, f.body.enroll_status.reason,
+                                          what);
+            }
+        }
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.outputCount, outputs, what); // every fixture output, and only those
+
+        // Every `after` field, from the engine's policy, and the engine's own session.
+        const LinkPolicy &p = rig.engine->linkPolicyForTest();
+        snprintf(msg, sizeof(msg), "%s: after.link", what);
+        TEST_ASSERT_EQUAL_MESSAGE(s.afterLink, p.linkUp(), msg);
+        snprintf(msg, sizeof(msg), "%s: after.session_key_id", what);
+        assertBytesEqual(s.afterSessionKeyId, p.sessionKeyId(), p.sessionKeyId() ? KEY_ID_BYTES : 0, msg);
+        TEST_ASSERT_EQUAL_MESSAGE(s.afterSessionKeyId.size != 0, rig.engine->sessionLive(), msg);
+        snprintf(msg, sizeof(msg), "%s: after.admitted", what);
+        TEST_ASSERT_EQUAL_MESSAGE(s.afterAdmitted, p.admitted(), msg);
+        snprintf(msg, sizeof(msg), "%s: after.release_window_until_ms", what);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.afterReleaseWindowUntilMs, p.windowOpen() ? p.windowUntilMs() : 0, msg);
+        snprintf(msg, sizeof(msg), "%s: after.released_key_id", what);
+        assertBytesEqual(s.afterReleasedKeyId, p.releasedKeyId(), p.releasedKeyId() ? KEY_ID_BYTES : 0, msg);
+        snprintf(msg, sizeof(msg), "%s: after.released_peer", what);
+        const PeerIdentity &rp = p.releasedPeer();
+        assertBytesEqual(s.afterReleasedPeer, p.windowOpen() && rp.resolved() ? rp.bytes : nullptr, p.windowOpen() ? rp.len : 0,
+                         msg);
+        if (!p.linkUp())
+            rig.link.bonded = PeerIdentity();
+    }
+}
+
+void replayBothWays(size_t ti)
+{
+    replayThroughEngine(ti, 0);
+    replayThroughEngine(ti, LAG_MS);
+}
+
+// A's session (s1 of trace 0, synthetic keys) on A's link, released by a HOLD at holdAt: SessionEnded, then the drop.
+void releaseThroughEngine(EngineRig &rig, uint32_t holdAt)
+{
+    const KpV1ReleaseSession &s1 = V1_RELEASE_SESSIONS[V1_RELEASE_TRACES[0].firstSession];
+    rig.connect(holdAt - 5000, PEER_A);
+    uint8_t a[KEY_ID_BYTES];
+    shortKeyId(v1Key("client_static").publicKey.data, a);
+    TEST_ASSERT_TRUE(rig.engine->establishSessionForTest(s1.sessionId, s1.negotiatedVersion, s1.kC2d.data, s1.kD2c.data, a, 22,
+                                                         rig.conn, holdAt - 4000));
+    rig.engine->onButton(true, holdAt - HOLD_TICK_MS);
+    rig.engine->onButton(true, holdAt);
+    rig.engine->onButton(false, holdAt);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    const EffectLog want = {"send:secure", "send:secure", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(l == want, "SessionEstablished; SessionEnded, then the drop");
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().windowOpen());
+}
+} // namespace
+
+static void test_engine_trace_hold_release_admission_edges(void)
+{
+    replayBothWays(0);
+}
+static void test_engine_trace_released_key_id_hello_dropped(void)
+{
+    replayBothWays(1);
+}
+static void test_engine_trace_idle_release_edges(void)
+{
+    replayBothWays(2);
+}
+static void test_engine_trace_stock_link_never_released(void)
+{
+    replayBothWays(3);
+}
+static void test_engine_trace_hold_ignored_during_stream(void)
+{
+    replayBothWays(4);
+}
+static void test_engine_trace_hold_during_enrollment_transaction(void)
+{
+    replayBothWays(5);
+}
+static void test_engine_trace_squatter_begin_then_hold_releases(void)
+{
+    replayBothWays(6);
+}
+static void test_engine_trace_press_edge_before_waiting_for_hold_releases(void)
+{
+    replayBothWays(7);
+}
+static void test_engine_trace_ended_session_link_released_peer_only(void)
+{
+    replayBothWays(8);
+}
+static void test_engine_trace_ended_session_and_left_nothing_refused(void)
+{
+    replayBothWays(9);
+}
+static void test_engine_trace_stream_started_during_press_hold_ignored(void)
+{
+    replayBothWays(10);
+}
+static void test_engine_trace_stream_stopped_during_press_hold_releases(void)
+{
+    replayBothWays(11);
+}
+static void test_engine_trace_config_restart_does_not_arm_idle_release(void)
+{
+    replayBothWays(12);
+}
+static void test_engine_trace_session_ended_idle(void)
+{
+    replayBothWays(13);
+}
+
+// SPEC 3.4 released peer, CONNECTED before frames: the released peer's link connects with its first frame already
+// queued at the same instant. The engine handles the CONNECTED first (the glue's syncLink() runs before the pop) and
+// drops the link there; the frame of that link is then discarded unanswered, and so is every later one. A new link of
+// another peer is answered again. Kills a released-peer refusal that lets the link's frames through (a frame of a
+// dropped link handled) and a drop decided only after the frame.
+static void test_engine_released_peer_dropped_before_its_queued_frame(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    releaseThroughEngine(rig, 10000);
+    rig.connect(11000, PEER_A);
+    rig.frame(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 7)), 11000);
+    rig.frame(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 8)), 11500);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    const EffectLog want = {"drop"};
+    TEST_ASSERT_TRUE_MESSAGE(l == want, "the drop at CONNECTED, nothing for its frames");
+    TEST_ASSERT_TRUE(rig.engine->linkDroppedForTest());
+    rig.connect(12000, PeerIdentity());
+    rig.frame(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 9)), 12000);
+    rig.take(l, sent);
+    const EffectLog other = {"send:other"};
+    TEST_ASSERT_TRUE_MESSAGE(l == other, "another link is answered");
+}
+
+// SPEC 3.4 admission through a real handshake: inside the window phone B (unresolved, enrolled, not the released key)
+// completes ClientHello and ClientAuth through onFrame; the link is admitted and stays past its 30 s deadline. Kills a
+// ClientAuth that does not report the session to LinkPolicy (the admission timeout would drop B).
+static void test_engine_real_client_auth_admits_inside_the_window(void)
+{
+    EngineRig rig({&v1Key("client_static"), &v1Key("client_new")});
+    releaseThroughEngine(rig, 10000);
+    rig.connect(11000, PEER_B);
+    const KpV1TestKey &b = v1Key("client_new");
+    const KpV1TestKey &eph = v1Key("client_ephemeral");
+    uint8_t keyId[KEY_ID_BYTES];
+    shortKeyId(b.publicKey.data, keyId);
+    uint8_t nonce[NONCE_BYTES];
+    memset(nonce, 0x3c, sizeof(nonce));
+    rig.frame(helloFrame(keyId, nonce), 12000);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    TEST_ASSERT_EQUAL_UINT32(1, sent.size());
+    const Frame c = decodeOk(sent[0], "DeviceChallenge");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_device_challenge_tag, c.which_body);
+    const kynoplan_gnss_v1_DeviceChallenge &dc = c.body.device_challenge;
+    uint8_t h[HELLO_TRANSCRIPT_BYTES], cc[CHALLENGE_TRANSCRIPT_BYTES], m[AUTH_CLIENT_MESSAGE_BYTES];
+    helloTranscript(keyId, eph.publicKey.data, nonce, PROTOCOL_VERSION, h);
+    challengeTranscript(dc.session_id, dc.device_ephemeral_key.bytes, dc.device_nonce.bytes, PROTOCOL_VERSION,
+                        PROTOCOL_VERSION_MAX, (uint8_t)CRYPTO_SUITE, cc);
+    authClientMessage(rig.store->identityPublic(), b.publicKey.data, h, cc, dc.device_signature.bytes, m);
+    Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, 22);
+    a.body.client_auth.session_id = dc.session_id;
+    a.body.client_auth.client_signature.size = SIGNATURE_BYTES;
+    TEST_ASSERT_TRUE(
+        crypto::ecdsaSign(b.privateScalar.data, b.publicKey.data, m, sizeof(m), a.body.client_auth.client_signature.bytes));
+    rig.frame(encode(a), 12500);
+    TEST_ASSERT_TRUE_MESSAGE(rig.engine->sessionLive(), "the real handshake established B's session");
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().admitted());
+    rig.take(l, sent);
+    rig.engine->poll(11000 + ADMISSION_MS, false, 0);
+    rig.take(l, sent);
+    TEST_ASSERT_TRUE_MESSAGE(l.empty(), "an admitted link is not dropped at +30 000");
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
+}
+
+// A CLOSED without a physical disconnect (a ToRadio disconnect) then want_config on the same connection: the HOLD must
+// still release that link, and its admission deadline stays the one from its CONNECTED (no restart by cycling). A
+// CLOSED alone leaves no link (rule 4: a HOLD does nothing). Kills a config restart that does not bring the link back
+// and one that restarts the admission deadline.
+static void test_engine_close_then_config_restart_keeps_the_link(void)
+{
+    {
+        EngineRig rig({&v1Key("client_static")});
+        rig.connect(1000, PEER_A);
+        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 2000);
+        rig.engine->onButton(true, 3000);
+        rig.engine->onButton(true, 4000);
+        rig.engine->onButton(false, 4000);
+        EffectLog l;
+        std::vector<Bytes> sent;
+        rig.take(l, sent);
+        TEST_ASSERT_TRUE_MESSAGE(l.empty(), "after a CLOSED alone: no link, nothing released");
+        TEST_ASSERT_FALSE(rig.engine->linkPolicyForTest().windowOpen());
+        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART, 5000);
+        TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
+        rig.engine->onButton(true, 6000);
+        rig.engine->onButton(true, 7000);
+        rig.engine->onButton(false, 7000);
+        rig.take(l, sent);
+        const EffectLog want = {"drop"};
+        TEST_ASSERT_TRUE_MESSAGE(l == want, "the same physical link is released");
+    }
+    {
+        EngineRig rig({&v1Key("client_static")});
+        releaseThroughEngine(rig, 10000);
+        rig.connect(11000, PeerIdentity()); // admission until 41 000
+        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED, 30000);
+        rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART, 35000);
+        EffectLog l;
+        std::vector<Bytes> sent;
+        rig.engine->poll(40999, false, 0);
+        rig.take(l, sent);
+        TEST_ASSERT_TRUE(l.empty());
+        rig.engine->poll(41000, false, 0);
+        rig.take(l, sent);
+        const EffectLog want = {"drop"};
+        TEST_ASSERT_TRUE_MESSAGE(l == want, "the admission deadline from the original CONNECTED");
+    }
+}
+
+// poll()'s due time includes the admission and idle-release deadlines, so the device drops on time, not up to the
+// 10 s idle poll late. Kills a due time that ignores LinkPolicy's deadlines.
+static void test_engine_poll_due_time_includes_admission_and_idle_release(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    releaseThroughEngine(rig, 10000);
+    rig.connect(11000, PeerIdentity());
+    TEST_ASSERT_EQUAL_UINT32(3000, rig.engine->poll(11000 + ADMISSION_MS - 3000, false, 0));
+
+    EngineRig idle({&v1Key("client_static")});
+    idle.connect(1000, PEER_A);
+    const KpV1ReleaseSession &s1 = V1_RELEASE_SESSIONS[V1_RELEASE_TRACES[0].firstSession];
+    SecureChannel cl;
+    TEST_ASSERT_TRUE(cl.begin(s1.sessionId, s1.negotiatedVersion, s1.kC2d.data, s1.kD2c.data, SecureChannel::Role::CLIENT));
+    uint8_t a[KEY_ID_BYTES];
+    shortKeyId(v1Key("client_static").publicKey.data, a);
+    TEST_ASSERT_TRUE(idle.engine->establishSessionForTest(s1.sessionId, s1.negotiatedVersion, s1.kC2d.data, s1.kD2c.data, a, 22,
+                                                          idle.conn, 1500));
+    idle.frame(sealed(cl, kynoplan_gnss_v1_SecureMessage_end_session_tag, 60), 2000); // idle release at 62 000
+    TEST_ASSERT_TRUE(idle.engine->linkPolicyForTest().idleReleaseArmed());
+    TEST_ASSERT_EQUAL_UINT32(2000, idle.engine->poll(60000, false, 0));
+}
+
 // ---- edges and orderings the traces do not discriminate
 
 // A releasing HOLD from a live session at t (A's link, A's key).
@@ -606,6 +1417,24 @@ void setup()
     RUN_TEST(test_trace_stream_stopped_during_press_hold_releases);
     RUN_TEST(test_trace_config_restart_does_not_arm_idle_release);
     RUN_TEST(test_trace_session_ended_idle);
+    RUN_TEST(test_engine_trace_hold_release_admission_edges);
+    RUN_TEST(test_engine_trace_released_key_id_hello_dropped);
+    RUN_TEST(test_engine_trace_idle_release_edges);
+    RUN_TEST(test_engine_trace_stock_link_never_released);
+    RUN_TEST(test_engine_trace_hold_ignored_during_stream);
+    RUN_TEST(test_engine_trace_hold_during_enrollment_transaction);
+    RUN_TEST(test_engine_trace_squatter_begin_then_hold_releases);
+    RUN_TEST(test_engine_trace_press_edge_before_waiting_for_hold_releases);
+    RUN_TEST(test_engine_trace_ended_session_link_released_peer_only);
+    RUN_TEST(test_engine_trace_ended_session_and_left_nothing_refused);
+    RUN_TEST(test_engine_trace_stream_started_during_press_hold_ignored);
+    RUN_TEST(test_engine_trace_stream_stopped_during_press_hold_releases);
+    RUN_TEST(test_engine_trace_config_restart_does_not_arm_idle_release);
+    RUN_TEST(test_engine_trace_session_ended_idle);
+    RUN_TEST(test_engine_released_peer_dropped_before_its_queued_frame);
+    RUN_TEST(test_engine_real_client_auth_admits_inside_the_window);
+    RUN_TEST(test_engine_close_then_config_restart_keeps_the_link);
+    RUN_TEST(test_engine_poll_due_time_includes_admission_and_idle_release);
     RUN_TEST(test_window_ends_at_exactly_120000_after_the_hold);
     RUN_TEST(test_hold_with_no_link_opens_no_window);
     RUN_TEST(test_session_ended_before_hold_releases_no_key);

@@ -153,7 +153,7 @@ void ProtocolEngine::resetHelloThrottles()
     helloSpaced_ = false;
 }
 
-void ProtocolEngine::newConnection(uint32_t connGen)
+void ProtocolEngine::newConnection(uint32_t connGen, uint32_t now)
 {
     teardownSession();
     discardPending();
@@ -161,9 +161,14 @@ void ProtocolEngine::newConnection(uint32_t connGen)
     resetHelloThrottles();
     connGen_ = connGen;
     haveConnGen_ = true;
+    if (!linkAnnounced_) { // a caller that reports no link events: the first frame is the link's CONNECTED
+        linkDropped_ = false;
+        connectLink(now);
+    }
+    linkAnnounced_ = false;
 }
 
-void ProtocolEngine::onLinkEvent(LinkEvent ev)
+void ProtocolEngine::onLinkEvent(LinkEvent ev, uint32_t at)
 {
     teardownSession();
     discardPending();
@@ -173,7 +178,90 @@ void ProtocolEngine::onLinkEvent(LinkEvent ev)
     if (ev == LinkEvent::NEW_CONNECTION) {
         resetHelloThrottles();
         haveConnGen_ = false;
+        linkAnnounced_ = true;
+        linkDropped_ = false;
+        connectLink(at); // before any frame of the link (3.4: the released peer is refused at CONNECTED)
+    } else if (ev == LinkEvent::CLOSED) {
+        applyLink(policy_.disconnected(at));
+    } else if (policy_.linkUp()) {
+        applyLink(policy_.configRestart(at)); // the idle release is not armed (3.4 (a))
+    } else if (linkKnown_ && !linkDropped_) {
+        connectLink(connectedAtMs_); // want_config after a ToRadio disconnect: the same physical link
     }
+}
+
+void ProtocolEngine::connectLink(uint32_t at)
+{
+    linkKnown_ = true;
+    connectedAtMs_ = at;
+    PeerIdentity peer;
+    if (!linkControl_ || !linkControl_->peerIdentityAtConnect(policy_.windowOpen() ? &policy_.releasedPeer() : nullptr, peer))
+        peer = PeerIdentity(); // unresolvable (unbonded RPA, NO_PIN): the refusal is best effort
+    applyLink(policy_.connected(at, peer));
+}
+
+void ProtocolEngine::applyLink(const LinkActions &actions)
+{
+    for (uint8_t i = 0; i < actions.count; i++) {
+        const LinkAction &a = actions.items[i];
+        switch (a.kind) {
+        case LinkAction::Kind::CANCEL_TRANSACTION:
+            if (txn_.active()) {
+                signals_.cue(HapticCue::TICK);
+                cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON); // push, not counted
+            }
+            break;
+        case LinkAction::Kind::SESSION_ENDED:
+            if (live_)
+                endSessionWith(a.why == LinkAction::Why::IDLE
+                                   ? kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE
+                                   : kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_RELEASED_BY_BUTTON);
+            break;
+        case LinkAction::Kind::DROP_LINK:
+            dropLink();
+            break;
+        case LinkAction::Kind::HOLD_IGNORED:
+            break;
+        }
+    }
+}
+
+// The link is logically gone at once (3.4): nothing more is sealed for it and its frames are discarded; the glue drops
+// it physically (drain-then-drop).
+void ProtocolEngine::dropLink()
+{
+    teardownSession();
+    discardPending();
+    txn_.end();
+    linkDropped_ = true;
+    if (linkControl_)
+        linkControl_->requestDrop();
+}
+
+void ProtocolEngine::syncTransaction(uint32_t now)
+{
+    const TxnState state = txn_.established() ? TxnState::WAITING_FOR_HOLD
+                           : txn_.active()    ? TxnState::CHALLENGED
+                                              : TxnState::NONE;
+    if (state == fedTxnState_ && (state == TxnState::NONE || txn_.generation() == fedTxnGeneration_))
+        return; // no transaction then and now: an end's new generation changes nothing
+    fedTxnState_ = state;
+    fedTxnGeneration_ = txn_.generation();
+    uint8_t candidate[KEY_ID_BYTES];
+    if (state != TxnState::NONE)
+        shortKeyId(txn_.clientPublicKey(), candidate);
+    applyLink(policy_.transaction(now, state, state != TxnState::NONE ? candidate : nullptr, fedTxnGeneration_));
+}
+
+void ProtocolEngine::syncSession(uint32_t now)
+{
+    if (!live_ && policy_.sessionKeyId())
+        applyLink(policy_.sessionEnded(now, false));
+}
+
+void ProtocolEngine::streamChanged(uint32_t now)
+{
+    applyLink(policy_.stream(now, live_ && stream_.running()));
 }
 
 void ProtocolEngine::discardPending()
@@ -212,10 +300,14 @@ void ProtocolEngine::expireTimers(uint32_t now)
         helloFailures_++; // SPEC 5: an expired handshake counts as a failure
         discardPending();
     }
-    if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_))
-        endSessionWith(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE);
+    if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_)) {
+        applyLink(policy_.sessionEnded(now, true)); // SESSION_ENDED{IDLE}: the one notice, then the teardown (8.8)
+        if (live_)
+            teardownSession(); // fails closed should LinkPolicy not track the session
+    }
     if (helloSpaced_ && now - helloAtMs_ >= HELLO_MIN_INTERVAL_MS)
-        helloSpaced_ = false; // elapsed form: no idle time reads as a spacing still running (7.4)
+        helloSpaced_ = false;        // elapsed form: no idle time reads as a spacing still running (7.4)
+    applyLink(policy_.advance(now)); // admission and idle release (3.4); the window's end
 }
 
 void ProtocolEngine::applyFactoryReset()
@@ -238,6 +330,23 @@ static uint32_t timerHorizon(uint32_t now, bool frameQueued, uint32_t oldestIngr
     return frameQueued && !Throttle::deadlinePassedAt(oldestIngressMs, now) ? oldestIngressMs : now;
 }
 
+// Rule 1: the HOLD belongs to the established transaction it was pressed on.
+static bool holdCommits(const LinkActions &a)
+{
+    for (uint8_t i = 0; i < a.count; i++)
+        if (a.items[i].kind == LinkAction::Kind::HOLD_IGNORED && a.items[i].why == LinkAction::Why::ENROLLMENT_TRANSACTION)
+            return true;
+    return false;
+}
+
+static bool holdCancels(const LinkActions &a)
+{
+    for (uint8_t i = 0; i < a.count; i++)
+        if (a.items[i].kind == LinkAction::Kind::CANCEL_TRANSACTION)
+            return true;
+    return false;
+}
+
 bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
 {
     applyFactoryReset();
@@ -245,20 +354,27 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint
     // Proof that arrived before the deadline is still handled first. The handshake and session deadlines stay in poll().
     if (pressed || arbiter_.pressed())
         expireTransaction(timerHorizon(now, frameQueued, oldestIngressMs));
-    const ButtonArbiter::View view{txn_.generation(), txn_.active(), txn_.established(), live_ && stream_.running(),
-                                   txn_.active() || transport_.linkUp()};
-    const ButtonArbiter::Result r = arbiter_.sample(pressed, now, view);
-    switch (r.decision) {
-    case ButtonArbiter::Decision::COMMIT:
-        commitHold(now);
-        break;
-    case ButtonArbiter::Decision::CANCEL:
-        releaseHold();
-        break;
-    default: // rule 2 ignores the HOLD without a signal (Q8); the plain release (rule 3 without a transaction) is S5b
-        break;
+    syncTransaction(now);
+    const Gesture::Event ev = arbiter_.sample(pressed, now, txn_.established());
+    if (ev == Gesture::Event::PRESS) {
+        applyLink(policy_.press(now)); // the transaction rules use this edge (3.4, ENR-2)
+    } else if (ev == Gesture::Event::TICK) {
+        PeerIdentity peer; // the released peer, read from the link's bond at the HOLD
+        if (policy_.linkUp() && linkControl_ && !linkControl_->bondedIdentityNow(peer))
+            peer = PeerIdentity();
+        const LinkActions a = policy_.hold(now, peer);
+        if (holdCommits(a) && txn_.established()) {
+            arbiter_.claim();
+            commitHold(now);
+        } else {
+            if (holdCancels(a) && txn_.active())
+                arbiter_.claim(); // the cancelling press stays owned to its release
+            applyLink(a);         // rule 2 and rule 4 do nothing and signal nothing (Q8); rule 3 releases
+        }
     }
-    return r.owned;
+    syncTransaction(now);
+    syncSession(now);
+    return arbiter_.owned();
 }
 
 void ProtocolEngine::expireTransaction(uint32_t now)
@@ -334,22 +450,13 @@ void ProtocolEngine::commitHold(uint32_t now)
     sendPlain();
 }
 
-void ProtocolEngine::releaseHold()
-{
-    signals_.cue(HapticCue::TICK);
-    cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON);
-    if (live_)
-        endSessionWith(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_RELEASED_BY_BUTTON);
-    if (linkDrop_)
-        linkDrop_->requestDrop();
-}
-
 uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
 {
     applyFactoryReset();
     const uint32_t retryIn = retryLoad(now);
-    // A queued frame is judged at its arrival: no timer may fire past it first.
-    expireTimers(timerHorizon(now, frameQueued, oldestIngressMs));
+    // A queued frame is judged at its arrival: no timer may fire past it first, LinkPolicy's included.
+    const uint32_t horizon = timerHorizon(now, frameQueued, oldestIngressMs);
+    expireTimers(horizon);
     store_.tick(clock_.uptimeS());
     uint32_t next = signals_.update(now);
     next = next < POLL_IDLE_MS ? next : POLL_IDLE_MS;
@@ -366,6 +473,14 @@ uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIng
         uint32_t r = remainingUntil(now, sessionExpiresAtMs_);
         next = r < next ? r : next;
     }
+    if (policy_.admissionArmed()) {
+        uint32_t r = remainingUntil(now, policy_.admissionDeadlineMs());
+        next = r < next ? r : next;
+    }
+    if (policy_.idleReleaseArmed()) {
+        uint32_t r = remainingUntil(now, policy_.idleReleaseAtMs());
+        next = r < next ? r : next;
+    }
     if (live_ && stream_.running()) {
         const uint32_t mono = clock_.monotonicMs();
         stream_.checkSilence(mono, availability());
@@ -380,6 +495,8 @@ uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIng
         r = s < r ? s : r;
         next = r < next ? r : next;
     }
+    syncTransaction(horizon);
+    syncSession(horizon); // a hand-off that exhausted the counter ended the session
     return next;
 }
 
@@ -387,9 +504,15 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
 {
     applyFactoryReset();
     if (!haveConnGen_ || connGen != connGen_)
-        newConnection(connGen);
+        newConnection(connGen, now);
     expireTimers(now);
     stage_ = RejectStage::NONE;
+    if (!policy_.linkUp() && !linkDropped_)
+        connectLink(connectedAtMs_); // a frame after a ToRadio disconnect: the same physical link (want_config came first)
+    if (linkDropped_) {
+        stage_ = RejectStage::LINK_DOWN; // LinkPolicy dropped this link: nothing of it is handled or answered (3.4)
+        return;
+    }
     RejectStage why = RejectStage::NONE;
     if (!decodeFrame(data, len, rx_, why)) {
         stage_ = why;
@@ -402,14 +525,14 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
             // An undecodable frame has no trustworthy request_id (3.6b).
             sendError(0, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         }
-        crypto::secureWipe(&rx_, sizeof(rx_));
-        return;
-    }
-    if (rx_.which_body == kynoplan_gnss_v1_Frame_secure_tag)
+    } else if (rx_.which_body == kynoplan_gnss_v1_Frame_secure_tag) {
         handleSecure(now);
-    else
+    } else {
         handlePlain(now);
+    }
     crypto::secureWipe(&rx_, sizeof(rx_));
+    syncTransaction(now);
+    syncSession(now);
 }
 
 // 6.4.2: version (only GetCapabilities answers any version), then the body, then the 3.6 lengths, then the body's rules.
@@ -642,6 +765,15 @@ void ProtocolEngine::handleHello(uint32_t now)
 {
     const uint32_t rid = rx_.request_id;
     const kynoplan_gnss_v1_ClientHello &hello = rx_.body.client_hello;
+    // 7.1 exception, before every answer: a Hello naming the released key_id terminates the link, no DeviceChallenge,
+    // no Error, nothing counted or spaced.
+    if (hello.key_id.size == KEY_ID_BYTES) {
+        applyLink(policy_.clientHello(now, hello.key_id.bytes));
+        if (linkDropped_) {
+            stage_ = RejectStage::LINK_DOWN;
+            return;
+        }
+    }
     if (!acceptsAuthRequests()) {
         stage_ = RejectStage::AVAILABILITY;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
@@ -793,24 +925,31 @@ void ProtocolEngine::handleAuth(uint32_t now)
         countHandshakeFailure(rid, RejectStage::NONE);
         return;
     }
-    // The old session (if any) ends here; its stream is interrupted without a STOPPED status.
-    teardownSession();
-    ok = channel_.begin(pending_.sessionId, pending_.selectedVersion, kC2d, kD2c);
+    const uint32_t sessionId = pending_.sessionId;
+    const uint32_t version = pending_.selectedVersion;
+    discardPending();
+    startSession(sessionId, version, kC2d, kD2c, *slot, th, rid, now);
     crypto::secureWipe(kC2d, sizeof(kC2d));
     crypto::secureWipe(kD2c, sizeof(kD2c));
-    if (ok) {
-        memcpy(callerKeyId_, slot->keyId, KEY_ID_BYTES);
-        memcpy(callerPub_, slot->clientPublicKey, PUBLIC_KEY_BYTES);
-        memcpy(th_, th, sizeof(th_));
-        live_ = true;
-        sessionExpiresAtMs_ = now + SESSION_TIMEOUT_MS;
-    }
     crypto::secureWipe(th, sizeof(th));
-    discardPending();
-    if (!ok) {
+}
+
+void ProtocolEngine::startSession(uint32_t sessionId, uint32_t version, const uint8_t kC2d[crypto::AES128_KEY_LEN],
+                                  const uint8_t kD2c[crypto::AES128_KEY_LEN], const EnrollmentSlot &slot,
+                                  const uint8_t th[crypto::SHA256_LEN], uint32_t rid, uint32_t now)
+{
+    // The old session (if any) ends here; its stream is interrupted without a STOPPED status.
+    teardownSession();
+    if (!channel_.begin(sessionId, version, kC2d, kD2c)) {
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_INTERNAL);
         return;
     }
+    memcpy(callerKeyId_, slot.keyId, KEY_ID_BYTES);
+    memcpy(callerPub_, slot.clientPublicKey, PUBLIC_KEY_BYTES);
+    memcpy(th_, th, sizeof(th_));
+    live_ = true;
+    sessionExpiresAtMs_ = now + SESSION_TIMEOUT_MS;
+    applyLink(policy_.sessionEstablished(now, slot.keyId)); // admits the link unless it is the released key (3.4)
     // 8.5: key confirmation, d2c counter 1, echoing the ClientAuth frame's request_id.
     out_ = kynoplan_gnss_v1_SecureMessage_init_zero;
     out_.request_id = rid;
@@ -836,7 +975,7 @@ void ProtocolEngine::handleSecure(uint32_t now)
         return;
     }
     sessionExpiresAtMs_ = now + SESSION_TIMEOUT_MS;
-    handleSessionRequest();
+    handleSessionRequest(now);
     crypto::secureWipe(&in_, sizeof(in_));
 }
 
@@ -889,7 +1028,7 @@ void ProtocolEngine::remember(uint32_t requestId, pb_size_t tag, kynoplan_gnss_v
     cacheNext_ = (cacheNext_ + 1) % RETRANSMIT_CACHE_ENTRIES;
 }
 
-void ProtocolEngine::handleSessionRequest()
+void ProtocolEngine::handleSessionRequest(uint32_t now)
 {
     const pb_size_t tag = in_.which_body;
     const bool cached = tag == kynoplan_gnss_v1_SecureMessage_revoke_enrollment_tag ||
@@ -949,7 +1088,7 @@ void ProtocolEngine::handleSessionRequest()
     case kynoplan_gnss_v1_SecureMessage_set_stream_rate_tag:
     case kynoplan_gnss_v1_SecureMessage_get_stream_status_tag:
     case kynoplan_gnss_v1_SecureMessage_stop_stream_tag:
-        handleStream();
+        handleStream(now);
         return;
     default: // 12: a body this version does not know
         stage_ = RejectStage::BODY;
@@ -1021,7 +1160,7 @@ kynoplan_gnss_v1_ErrorCode ProtocolEngine::rotate()
 
 // 9.1, 9.6: one StreamStatus or Error per request. StopStream and GetStreamStatus while STOPPED read the frozen status,
 // so a retried StopStream needs no retransmit cache.
-void ProtocolEngine::handleStream()
+void ProtocolEngine::handleStream(uint32_t now)
 {
     const uint32_t mono = clock_.monotonicMs();
     const Availability avail = availability();
@@ -1044,6 +1183,7 @@ void ProtocolEngine::handleStream()
     default: // GetStreamStatus
         break;
     }
+    streamChanged(now); // 3.4 rule 2 is evaluated at the tick against this state
     if (code != kynoplan_gnss_v1_ErrorCode_ERROR_NONE) {
         sendSecureResult(code);
         return;
@@ -1091,6 +1231,39 @@ void ProtocolEngine::sendError(uint32_t requestId, kynoplan_gnss_v1_ErrorCode co
     tx_.body.error.retry_after_ms = retryAfterMs;
     sendPlain();
 }
+
+#if defined(PIO_UNIT_TESTING)
+bool ProtocolEngine::establishSessionForTest(uint32_t sessionId, uint32_t version, const uint8_t kC2d[16], const uint8_t kD2c[16],
+                                             const uint8_t keyId[KEY_ID_BYTES], uint32_t requestId, uint32_t connGen,
+                                             uint32_t atMs)
+{
+    applyFactoryReset();
+    if (!haveConnGen_ || connGen != connGen_) // as the ClientAuth frame it stands for
+        newConnection(connGen, atMs);
+    expireTimers(atMs);
+    const EnrollmentSlot *slot = store_.find(keyId);
+    if (linkDropped_ || !slot)
+        return false;
+    const uint8_t th[crypto::SHA256_LEN] = {};
+    discardPending();
+    startSession(sessionId, version, kC2d, kD2c, *slot, th, requestId, atMs);
+    syncTransaction(atMs);
+    syncSession(atMs);
+    return live_;
+}
+
+void ProtocolEngine::setStreamForTest(bool running, uint32_t atMs)
+{
+    applyFactoryReset();
+    expireTimers(atMs);
+    const uint32_t mono = clock_.monotonicMs();
+    if (running && live_ && !stream_.running())
+        stream_.start(RECEIVER_NATIVE_PERIOD_MS, availability(), mono, stage_);
+    else if (!running && stream_.running())
+        stream_.stop(mono, availability());
+    streamChanged(atMs);
+}
+#endif
 
 } // namespace kynoplan
 

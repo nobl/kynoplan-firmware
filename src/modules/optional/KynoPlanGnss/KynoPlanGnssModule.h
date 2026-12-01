@@ -78,7 +78,6 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool markersOkForTest() const { return markersOk; }
     kynoplan::EnrollmentStore &storeForTest() { return store; }
     kynoplan::ProtocolEngine &engineForTest() { return engine; }
-    uint32_t dropRequestsForTest() const { return dropRequests; }
 #endif
 
   protected:
@@ -92,8 +91,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
                       kynoplan::Entropy,
                       kynoplan::PhoneTransport,
                       kynoplan::DeviceStatus,
-                      kynoplan::SignalOutput,
-                      kynoplan::LinkDropHook {
+                      kynoplan::SignalOutput {
         explicit Adapters(KynoPlanGnssModule &m) : module(m) {}
         uint32_t nowMs() override;
         uint32_t monotonicMs() override;
@@ -108,11 +106,10 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
         bool hardwareId(uint8_t out[8]) override;
         kynoplan::Availability availability() override;
         void haptic(kynoplan::HapticCue cue) override;
-        void requestDrop() override; // LinkDropHook (S4): counted only until LinkControl is wired (S5b)
         KynoPlanGnssModule &module;
     };
 
-    // The BLE LinkControl (drain-then-drop); separate from Adapters so the engine's LinkDropHook stays S4's until S5b.
+    // The engine's BLE LinkControl (SPEC 3.4 release: drain-then-drop; peer identities are S6b's).
     struct LinkAdapter : kynoplan::LinkControl {
         explicit LinkAdapter(KynoPlanGnssModule &m) : module(m) {}
         bool peerIdentityAtConnect(const kynoplan::PeerIdentity *released, kynoplan::PeerIdentity &out) override;
@@ -126,6 +123,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // until it must be looked at again (UINT32_MAX: nothing pending).
     uint32_t serviceDrop(uint32_t nowMs);
     static void dropBleLink();
+    // One queued frame, judged against the link it arrived on, at its ingress instant. False: the mailbox was empty.
+    bool handleOneFrame();
     void syncLink();
     void syncAwake();
     // A frame or a link event the main loop has not taken yet (a wake() from another task may have announced it).
@@ -154,10 +153,12 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
 
     bool markersOk = false;
     bool lastPressed = false;
-    std::atomic<uint32_t> linkGen{0};   // bumped on every link event: ends sessions (SPEC 5)
-    std::atomic<uint32_t> connGen{0};   // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
-    std::atomic<uint32_t> configGen{0}; // bumped on CONFIG_START: a config restart also resets the failure count (3.4)
-    uint32_t processedLinkGen = 0;      // main loop: what the engine has been told about
+    std::atomic<uint32_t> linkGen{0};     // bumped on every link event: ends sessions (SPEC 5)
+    std::atomic<uint32_t> connGen{0};     // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
+    std::atomic<uint32_t> configGen{0};   // bumped on CONFIG_START: a config restart also resets the failure count (3.4)
+    std::atomic<uint32_t> linkEventMs{0}; // the last link event's instant
+    std::atomic<uint32_t> connectedMs{0}; // the last CONNECTED's instant: the 3.4 admission starts there
+    uint32_t processedLinkGen = 0;        // main loop: what the engine has been told about
     uint32_t processedConnGen = 0;
     uint32_t processedConfigGen = 0;
     // The BLE PhoneAPI's own link, not MeshService::api_state (a serial client flips that): up from its want_config
@@ -174,7 +175,6 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     std::atomic<uint32_t> fullDrops{0};
     std::atomic<uint32_t> linkDownDrops{0};
     uint32_t staleDrops = 0;
-    uint32_t dropRequests = 0; // HOLD releases the engine asked for (the Bluefruit drop is S6)
 
 #if KYNOPLAN_GNSS_DIAG
     uint32_t loggedDrops = 0;

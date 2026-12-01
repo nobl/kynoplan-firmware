@@ -2,14 +2,16 @@
 // enrollment_recovery.json (kynoplan-protocol tag contract-v1.0, exported as test/support/KpProtocolVectorsV1.h).
 //
 // Under test: ProtocolEngine::onFrame() / handlePlain() / handleEnrollment() / handleBegin() / handleProof() /
-// onButton() / commitHold() / releaseHold() / expireTransaction() / applyFactoryReset() and fillCapabilities()
+// onButton() / commitHold() / applyLink() / expireTransaction() / applyFactoryReset() and fillCapabilities()
 // (src/modules/optional/KynoPlanGnss/ProtocolEngine.cpp), EnrollTransaction (EnrollTransaction.cpp), ButtonArbiter
-// (ButtonArbiter.cpp), enrollTranscript() / enrollDeviceMessage() / enrollClientMessage() (Transcripts.cpp),
-// decodeFrame() and frameFieldLengthsValid() (FrameCodec.cpp), the handshake transcripts and key schedule
-// (Transcripts.cpp, Handshake.cpp), SecureChannel::open() (SecureChannel.cpp), Gesture::sample() (Gesture.cpp) and
-// SignalPlayer (Signals.cpp), with the real crypto, a real EnrollmentStore on in-memory storage (slots seeded with
-// addSlot(), reboots rebuild engine and store over the same bytes) and fakes for the clock, entropy (an ordered draw
-// queue: a swapped draw order fails), transport, haptics and the link drop hook, all writing one ordered effect log.
+// (ButtonArbiter.cpp), the HOLD precedence of LinkPolicy (LinkPolicy.cpp), enrollTranscript() / enrollDeviceMessage() /
+// enrollClientMessage() (Transcripts.cpp), decodeFrame() and frameFieldLengthsValid() (FrameCodec.cpp), the handshake transcripts
+// and key schedule (Transcripts.cpp, Handshake.cpp), SecureChannel::open() (SecureChannel.cpp), Gesture::sample() (Gesture.cpp)
+// and SignalPlayer (Signals.cpp), with the real crypto, a real EnrollmentStore on in-memory storage (slots seeded with addSlot(),
+// reboots rebuild engine and store over the same bytes) and fakes for the clock, entropy (an ordered draw queue: a swapped draw
+// order fails), transport, haptics and the LinkControl drop, all writing one ordered effect log. These fixtures model the
+// enrollment state only (their notes): a link after a rule 3 HOLD starts without the release window, which
+// test_kynoplan_v1_release replays.
 //
 // Part 2 (the transaction, stage S4) pins:
 //  - every ble_enrollment flow (25), lockout_timing flow (7) and enrollment_recovery flow (14): each output byte for
@@ -23,7 +25,8 @@
 //  - ENR-3 order: durable write, success haptic, EnrollResult; a failed write is FAILURE then Result{STORAGE} with
 //    nothing stored, and a reboot keeps exactly what was durably written;
 //  - ownership: owned on every sample at WAITING_FOR_HOLD and through a committing 4 s hold to its release; not owned
-//    at NONE or CHALLENGED before the tick; a plain HOLD without a transaction is never owned and does nothing (Q2);
+//    at NONE or CHALLENGED before the tick; a plain HOLD without a transaction is never owned (Q2) and, with the link
+//    up, releases it with nothing sent (rule 3 through LinkPolicy, stage S5b);
 //  - the HOLD precedence: rule 1 needs the same transaction established at the press edge and the tick (a replacement
 //    established during the press is cancelled, not committed); rule 2 at the tick (a stream started during the press
 //    holds the HOLD back silently, one stopped during the press does not); rule 3 sends CANCELLED{RELEASED_BY_BUTTON}
@@ -284,14 +287,24 @@ struct RecordingTransport : PhoneTransport {
     }
 };
 
-struct RecordingDrop : LinkDropHook {
+// The BLE link: every peer unresolved (these fixtures model no peers); a drop takes the link down, so the next frame
+// arrives on a new connection.
+struct RecordingDrop : LinkControl {
     int drops = 0;
     EffectLog *log = nullptr;
+    bool *linkDown = nullptr;
+    bool *transportUp = nullptr;
+    bool peerIdentityAtConnect(const PeerIdentity *, PeerIdentity &) override { return false; }
+    bool bondedIdentityNow(PeerIdentity &) override { return false; }
     void requestDrop() override
     {
         drops++;
         if (log)
             log->push_back("drop");
+        if (linkDown)
+            *linkDown = true;
+        if (transportUp)
+            *transportUp = false;
     }
 };
 
@@ -1026,6 +1039,8 @@ struct Rig {
         haptics.log = &log;
         haptics.clock = &clock.ms;
         drop.log = &log;
+        drop.linkDown = &linkDown;
+        drop.transportUp = &transport.up;
         {
             EnrollmentStore seed(storage);
             TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load(1));
@@ -1046,7 +1061,7 @@ struct Rig {
         engine.reset();
         store.reset(new EnrollmentStore(storage));
         engine.reset(new ProtocolEngine(*store, clock, entropy, transport, status, haptics));
-        engine->setLinkDrop(&drop);
+        engine->setLinkControl(&drop);
         TEST_ASSERT_TRUE(engine->begin());
     }
     // Power cycle: the link, the transaction and the 7.4 cooldown are gone; a factory reset completes.
@@ -1060,6 +1075,8 @@ struct Rig {
         boot();
         TEST_ASSERT_TRUE_MESSAGE(entropy.keys.empty(), "the new identity was generated at boot");
     }
+    // A new link at the clock's instant. These fixtures model the enrollment state only; the release window of a rule 3
+    // HOLD before it is v1/device_timing_traces.json's (test_kynoplan_v1_release), so it is forgotten here (fixture notes).
     void ensureLink()
     {
         if (!linkDown)
@@ -1067,12 +1084,13 @@ struct Rig {
         conn++;
         transport.up = true;
         linkDown = false;
+        engine->forgetReleaseWindowForTest();
         engine->onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION);
     }
     void frame(const uint8_t *data, size_t len, uint32_t t)
     {
-        ensureLink();
         clock.ms = t;
+        ensureLink();
         engine->onFrame(data, len, conn, t);
     }
     void frame(KpV1Bytes b, uint32_t t) { frame(b.data, b.size, t); }
@@ -1815,9 +1833,10 @@ static void test_ownership_commit_press_owned_until_release_4s(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig->store->slotsUsed(), "one press, one commit");
 }
 
-// Ownership at NONE and CHALLENGED: nothing is owned before the tick. A plain HOLD with no transaction (link up) is
-// observed, not owned, and sends and drops nothing in S4 (Q2; the plain release is S5b). A HOLD at CHALLENGED cancels
-// at its tick and is owned from then until its release.
+// Ownership at NONE and CHALLENGED: nothing is owned before the tick. A plain HOLD with no transaction is observed, not
+// owned (Q2); before the first frame there is no link (rule 4), so it sends and drops nothing (the plain release with a
+// link is test_plain_hold_releases_the_link_unowned). A HOLD at CHALLENGED cancels at its tick and is owned from then
+// until its release.
 static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(void)
 {
     auto rig = emptyRig();
@@ -1847,6 +1866,29 @@ static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(vo
     TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, c.body.enroll_status.transaction_id);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, c.request_id, "a push, never the Begin's request id");
     TEST_ASSERT_EQUAL_UINT32(0, rig->engine->cooldownForTest().failures());
+}
+
+// SPEC 3.4 rule 3 without a transaction (S5b): with the link up and nothing on it, a HOLD releases it at its tick - no
+// frame (nothing to cancel, no session), no haptic, the drop, and the 120 s window from the tick. It is never owned
+// (Q2: the stock long press stays reachable). Kills a plain HOLD that does nothing (the S4 placeholder), one that claims
+// the press, and one that plays a cue.
+static void test_plain_hold_releases_the_link_unowned(void)
+{
+    auto rig = emptyRig();
+    rig->frame(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 5)), 1000); // the link is up
+    rig->takeSent();
+    rig->log.clear();
+    TEST_ASSERT_FALSE(rig->button(true, 2000));
+    TEST_ASSERT_FALSE(rig->button(true, 2999));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, rig->drop.drops, "nothing before the tick");
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 3000), "the releasing tick is not owned");
+    TEST_ASSERT_FALSE(rig->button(true, 6000));
+    TEST_ASSERT_FALSE(rig->button(false, 6050));
+    const EffectLog want = {"drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "only the drop: no frame, no haptic");
+    TEST_ASSERT_TRUE(rig->takeSent().empty());
+    TEST_ASSERT_TRUE(rig->engine->linkPolicyForTest().windowOpen());
+    TEST_ASSERT_EQUAL_UINT32(3000 + RELEASE_WINDOW_MS, rig->engine->linkPolicyForTest().windowUntilMs());
 }
 
 // ENR-2, same transaction: a press at WAITING_FOR_HOLD of transaction A, then a replacement B that is established before
@@ -2174,6 +2216,7 @@ void setup()
     RUN_TEST(test_power_loss_at_every_write_operation_of_the_commit);
     RUN_TEST(test_ownership_commit_press_owned_until_release_4s);
     RUN_TEST(test_ownership_none_and_challenged_not_owned_plain_hold_not_owned);
+    RUN_TEST(test_plain_hold_releases_the_link_unowned);
     RUN_TEST(test_press_edge_on_replaced_transaction_never_commits_the_new_one);
     RUN_TEST(test_rule3_with_live_session_sessionEnded_before_drop);
     RUN_TEST(test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels);

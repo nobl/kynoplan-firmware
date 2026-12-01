@@ -37,12 +37,6 @@ struct PhoneTransport {
     virtual bool hardwareId(uint8_t out[8]) = 0;
 };
 
-// Terminates the current BLE link (3.4 HOLD release). Placeholder for LinkControl::requestDrop() (S5b, S6).
-struct LinkDropHook {
-    virtual ~LinkDropHook() {}
-    virtual void requestDrop() = 0;
-};
-
 struct DeviceStatus {
     virtual ~DeviceStatus() {}
     virtual Availability availability() = 0; // glue checks; engine health (begin()) overrides with UNSPECIFIED
