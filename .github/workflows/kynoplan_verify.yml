@@ -1,7 +1,8 @@
 name: KynoPlan Verification
 
 # Fork-only gate for the KynoPlan Enhanced GNSS work: the whole native suite set (upstream's own sharded
-# runner, which includes the coverage-kynoplan shard), a strict KynoPlan suite check, and the X1 build.
+# runner, which includes the coverage-kynoplan shard), a strict KynoPlan suite check, and the X1 build (also with
+# KYNOPLAN_GNSS_DIAG=0) plus the vendored contract pin check.
 # It deliberately does not call main_matrix.yml (the full hardware build matrix).
 
 on:
@@ -143,7 +144,7 @@ jobs:
     name: X1 firmware build
     if: github.repository_owner != 'meshtastic'
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -170,6 +171,36 @@ jobs:
             grep -E "^(RAM|Flash):" build.log || true
             grep "nrf52_warm_region" build.log | tail -1 || true
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build ${{ env.X1_ENV }} with KYNOPLAN_GNSS_DIAG=0 (release configuration)
+        env:
+          PLATFORMIO_BUILD_DIR: ${{ github.workspace }}/.pio/build-diag0
+          PLATFORMIO_BUILD_FLAGS: -DKYNOPLAN_GNSS_DIAG=0
+          PLATFORMIO_BUILD_UNFLAGS: -DKYNOPLAN_GNSS_DIAG=1
+        run: |
+          set -euo pipefail
+          platformio run -e "$X1_ENV" 2>&1 | tee build-diag0.log
+          if grep -q '"KYNOPLAN_GNSS_DIAG" redefined' build-diag0.log; then
+            echo "::error title=X1 DIAG=0 build::KYNOPLAN_GNSS_DIAG redefined: the unflag did not apply"; exit 1
+          fi
+          diag1_elf=$(ls -t .pio/build/"$X1_ENV"/firmware*.elf | head -1)
+          diag0_elf=$(ls -t "$PLATFORMIO_BUILD_DIR/$X1_ENV"/firmware*.elf | head -1)
+          # LOG_DEBUG text compiled only under DIAG: present in the DIAG=1 image, absent from the DIAG=0 one.
+          for needle in "frame held the main loop" "KynoPlan GNSS: link event"; do
+            grep -qaF "$needle" "$diag1_elf" \
+              || { echo "::error title=X1 DIAG=0 build::'$needle' is not in the DIAG=1 image; the check is vacuous"; exit 1; }
+            if grep -qaF "$needle" "$diag0_elf"; then
+              echo "::error title=X1 DIAG=0 build::'$needle' is still in the DIAG=0 image"; exit 1
+            fi
+          done
+          {
+            echo "## $X1_ENV, KYNOPLAN_GNSS_DIAG=0"
+            grep -E "^(RAM|Flash):" build-diag0.log || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: KynoPlan contract pins and nanopb output (regen.py --check --vendored)
+        # Needs the Nanopb generator the build put in .pio/libdeps; the tag comparison stays local (no protocol repo here).
+        run: python3 src/modules/optional/KynoPlanGnss/proto/regen.py --check --vendored
 
   verdict:
     # The one status to require in branch protection and to read in release readiness.

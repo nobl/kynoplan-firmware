@@ -2,15 +2,19 @@
 """Regenerate (or check) the nanopb code for the vendored KynoPlan GNSS contract schema.
 
     ~/.platformio/penv/bin/python src/modules/optional/KynoPlanGnss/proto/regen.py [--check]
-        [--protocol-repo ../kynoplan-protocol] [--ref contract-v1.0.2]
+        [--protocol-repo ../kynoplan-protocol] [--ref contract-v1.0.2] [--vendored]
 
 Refuses unless the ref resolves to the pinned contract commit, the vendored .proto/.options are byte-equal to that
 commit, and the generator is the pinned nanopb. Writes generated/kynoplan_gnss.pb.h and .pb.c.inc; with --check it
 generates into a temporary directory and exits 1 if the committed files are stale. See VENDORED.txt.
+
+With --vendored (for CI, where the protocol repo is absent) the tag check is replaced by the sha256 pins in
+VENDORED.txt: the vendored .proto/.options and test/support/KpProtocolVectorsV1.h must match them.
 """
 
 import argparse
 import glob
+import hashlib
 import os
 import re
 import subprocess
@@ -27,6 +31,9 @@ CONTRACT_COMMIT = "0e5f8d11001612027ac1774b596e36154cbe9cae"
 CONTRACT_PATH = "proto/kynoplan/gnss/v1"
 VENDORED = ("kynoplan_gnss.proto", "kynoplan_gnss.options")
 OUTPUTS = ("kynoplan_gnss.pb.h", "kynoplan_gnss.pb.c.inc")
+VENDORED_TXT = os.path.join(PROTO_DIR, "VENDORED.txt")
+VECTORS_HEADER = os.path.join(FIRMWARE_ROOT, "test", "support", "KpProtocolVectorsV1.h")
+PIN_LINE = re.compile(r"^\s+(\S+)\s+sha256 ([0-9a-f]{64})\s*$", re.MULTILINE)
 NANOPB_VERSION = "nanopb-0.4.9.3"
 NANOPB_PIN = (
     "https://github.com/nanopb/nanopb/archive/0.4.93.zip"  # platformio.ini lib_deps
@@ -57,6 +64,20 @@ def check_contract(repo, ref):
         with open(os.path.join(PROTO_DIR, name), "rb") as f:
             if f.read() != want:
                 fail(f"proto/{name} differs from {ref}:{CONTRACT_PATH}/{name}")
+
+
+def check_vendored_pins():
+    with open(VENDORED_TXT, encoding="utf-8") as f:
+        pins = dict(PIN_LINE.findall(f.read()))
+    files = {name: os.path.join(PROTO_DIR, name) for name in VENDORED}
+    files[os.path.basename(VECTORS_HEADER)] = VECTORS_HEADER
+    for name, path in files.items():
+        if name not in pins:
+            fail(f"VENDORED.txt pins no sha256 for {name}")
+        with open(path, "rb") as f:
+            got = hashlib.sha256(f.read()).hexdigest()
+        if got != pins[name]:
+            fail(f"{name} has sha256 {got}, VENDORED.txt pins {pins[name]}")
 
 
 def find_generator():
@@ -129,9 +150,17 @@ def main():
         default=os.path.join(FIRMWARE_ROOT, "..", "kynoplan-protocol"),
     )
     ap.add_argument("--ref", default=CONTRACT_REF)
+    ap.add_argument(
+        "--vendored",
+        action="store_true",
+        help="check the VENDORED.txt sha256 pins instead of the protocol repo tag",
+    )
     args = ap.parse_args()
 
-    check_contract(args.protocol_repo, args.ref)
+    if args.vendored:
+        check_vendored_pins()
+    else:
+        check_contract(args.protocol_repo, args.ref)
     gen = find_generator()
     with tempfile.TemporaryDirectory() as tmp:
         texts = generate(gen, tmp)
@@ -153,7 +182,8 @@ def main():
         print(
             f"STALE generated/{', '.join(stale)}"
             if stale
-            else "OK generated/ matches " + CONTRACT_REF
+            else "OK generated/ matches "
+            + ("the VENDORED.txt pins" if args.vendored else CONTRACT_REF)
         )
         return 1 if stale else 0
     print(
