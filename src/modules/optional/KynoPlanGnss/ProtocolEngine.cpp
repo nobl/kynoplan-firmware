@@ -232,13 +232,19 @@ void ProtocolEngine::applyFactoryReset()
     signals_.stop();
 }
 
-bool ProtocolEngine::onButton(bool pressed, uint32_t now)
+// A deadline may fire only up to the instant of a frame still queued (wrap-safe min): that frame came first (10.4).
+static uint32_t timerHorizon(uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
+{
+    return frameQueued && !Throttle::deadlinePassedAt(oldestIngressMs, now) ? oldestIngressMs : now;
+}
+
+bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
 {
     applyFactoryReset();
-    // A press is judged after the transaction deadline due at its instant (10.4). Only that timer: the handshake and
-    // session deadlines keep the poll horizon of a queued frame.
+    // A press is judged after the transaction deadline due at its instant (10.4), but never past a queued frame: a
+    // Proof that arrived before the deadline is still handled first. The handshake and session deadlines stay in poll().
     if (pressed || arbiter_.pressed())
-        expireTransaction(now);
+        expireTransaction(timerHorizon(now, frameQueued, oldestIngressMs));
     const ButtonArbiter::View view{txn_.generation(), txn_.active(), txn_.established(), live_ && stream_.running(),
                                    txn_.active() || transport_.linkUp()};
     const ButtonArbiter::Result r = arbiter_.sample(pressed, now, view);
@@ -342,8 +348,8 @@ uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIng
 {
     applyFactoryReset();
     const uint32_t retryIn = retryLoad(now);
-    // A queued frame is judged at its arrival: no timer may fire past it first (wrap-safe min).
-    expireTimers(frameQueued && !Throttle::deadlinePassedAt(oldestIngressMs, now) ? oldestIngressMs : now);
+    // A queued frame is judged at its arrival: no timer may fire past it first.
+    expireTimers(timerHorizon(now, frameQueued, oldestIngressMs));
     store_.tick(clock_.uptimeS());
     uint32_t next = signals_.update(now);
     next = next < POLL_IDLE_MS ? next : POLL_IDLE_MS;

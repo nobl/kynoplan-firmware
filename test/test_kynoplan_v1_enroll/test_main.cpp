@@ -2010,6 +2010,44 @@ static void test_tick_after_transaction_deadline_commits_nothing(void)
     TEST_ASSERT_FALSE(rig->button(false, 10000 + ENROLL_TRANSACTION_MS + 700));
 }
 
+// 10.4 at the button with a frame queued: a Proof that arrived at Begin + 119 999 and still waits in the mailbox when a
+// press is sampled at Begin + 120 001 is handled first (the deadline fires only up to the queued frame's instant), so
+// it gets WAITING_FOR_HOLD, not ERROR_ENROLLMENT_EXPIRED; the deadline then fires at the next sample. Without a queued
+// frame the same press expires the transaction at once. Kills a button path that expires at the sample's instant.
+static void test_button_deadline_waits_for_queued_proof(void)
+{
+    const KpV1Flow &f = V1_FLOWS[0];
+    const KpV1Step &begin = V1_STEPS[f.firstStep];
+    const KpV1Bytes proof = V1_STEPS[f.firstStep + 1].inputFrame;
+    for (int queued = 1; queued >= 0; queued--) {
+        auto rig = emptyRig();
+        rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+        rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+        const uint32_t s = 10000;
+        rig->frame(begin.inputFrame, s);
+        rig->takeSent();
+        const uint32_t proofAt = s + ENROLL_TRANSACTION_MS - 1;
+        rig->clock.ms = s + ENROLL_TRANSACTION_MS + 1;
+        TEST_ASSERT_FALSE(rig->engine->onButton(true, s + ENROLL_TRANSACTION_MS + 1, queued != 0, proofAt));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(queued ? 0 : 1, rig->transport.sent.size(), "no timeout past the queued Proof");
+        rig->takeSent();
+        rig->engine->onFrame(proof.data, proof.size, rig->conn, proofAt); // the main loop pops the Proof
+        const Frame r = decodeSent(rig->takeSent().at(0));
+        if (queued) {
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+            TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
+            // The next sample (nothing queued) fires the deadline: CANCELLED{TIMEOUT}, nothing committed at the tick.
+            rig->button(true, s + ENROLL_TRANSACTION_MS + 1 + HOLD_TICK_MS);
+            const Frame c = decodeSent(rig->takeSent().at(0));
+            TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_TIMEOUT, c.body.enroll_status.reason);
+            TEST_ASSERT_EQUAL_UINT32(0, rig->store->slotsUsed());
+        } else {
+            TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_ENROLLMENT_EXPIRED, r.body.error.code);
+        }
+        rig->button(false, s + ENROLL_TRANSACTION_MS + 2000);
+    }
+}
+
 // poll() wakes for the transaction deadline: its due time is the remaining time to Begin + 120 000, not the 10 s idle.
 static void test_poll_due_time_includes_transaction_deadline(void)
 {
@@ -2142,6 +2180,7 @@ void setup()
     RUN_TEST(test_short_device_id_begin_unavailable_no_draw);
     RUN_TEST(test_begin_redraws_zero_transaction_id);
     RUN_TEST(test_tick_after_transaction_deadline_commits_nothing);
+    RUN_TEST(test_button_deadline_waits_for_queued_proof);
     RUN_TEST(test_poll_due_time_includes_transaction_deadline);
     RUN_TEST(test_factory_reset_cancels_transaction_only_while_link_up);
     RUN_TEST(test_hold_recheck_slots_full_and_initial_slot_present);

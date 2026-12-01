@@ -1342,6 +1342,7 @@ void test_user_button_is_never_owned(void)
 }
 
 static void establishThroughModule();
+static kptest::Frame beginThroughModule();
 
 /// An INITIAL EnrollBegin of `cl`'s key on the module's BLE link; returns the device's answer.
 static kptest::Frame enrollBegin(KpClient &cl, const uint8_t clientNonce[16])
@@ -1434,9 +1435,9 @@ void test_link_event_before_runOnce_ends_transaction_before_the_hold(void)
     myNodeInfo.device_id = savedId;
 }
 
-/// INITIAL Begin and Proof of `client`'s key through the module, with MyNodeInfo.device_id set to 16 bytes; asserts
-/// the Challenge binds device_id[0..8] and the node number into U and the transaction is at WAITING_FOR_HOLD.
-static void establishThroughModule()
+/// INITIAL Begin of `client`'s key through the module, with MyNodeInfo.device_id set to 16 bytes; asserts the Challenge
+/// binds device_id[0..8] and the node number into U, and returns the matching EnrollProof (not sent).
+static kptest::Frame beginThroughModule()
 {
     const uint8_t nonce[16] = {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7};
     myNodeInfo.device_id.size = 16;
@@ -1460,9 +1461,38 @@ static void establishThroughModule()
     p.body.enroll_proof.client_signature.size = 64;
     n = enrollClientMessage(u, uLen, c.device_signature.bytes, m);
     TEST_ASSERT_TRUE(crypto::ecdsaSign(client->key.priv, client->key.pub, m, n, p.body.enroll_proof.client_signature.bytes));
-    r = client->request(p);
+    return p;
+}
+
+/// beginThroughModule(), then its Proof: the transaction is at WAITING_FOR_HOLD.
+static void establishThroughModule()
+{
+    const kptest::Frame r = client->request(beginThroughModule());
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
+}
+
+// SPEC 10.4 through the glue: a Proof stamped at Begin + 119 999 still waits in the mailbox when ButtonThread samples a
+// press at Begin + 120 001. The button tap passes the mailbox's oldest ingress instant, so the transaction deadline does
+// not fire past the Proof: the main loop then answers it with WAITING_FOR_HOLD, not ERROR_ENROLLMENT_EXPIRED. Kills a
+// module that calls the engine's button path without the mailbox horizon.
+void test_button_tap_keeps_the_deadline_behind_a_queued_proof(void)
+{
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    const kptest::Frame proof = beginThroughModule();
+    Time::advanceTestMillis(ENROLL_TRANSACTION_MS - 1);
+    writePacket(*ble, port300Packet(encode(proof))); // stamped at Begin + 119 999, not yet run
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
+    Time::advanceTestMillis(2);
+    TEST_ASSERT_FALSE(kynoplanGnssOnButton(true, Time::getMillis()));
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().transactionForTest().active(), "the deadline fired past the Proof");
+    runModule();
+    const kptest::Frame r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
+    kynoplanGnssOnButton(false, Time::getMillis());
+    myNodeInfo.device_id = savedId;
 }
 
 // Q1: under CORE_PORTNUMS_ONLY the BLE client's request still reaches the module, which reports REBROADCAST_MODE and
@@ -1811,6 +1841,7 @@ void setup()
     RUN_TEST(test_user_button_is_never_owned);
     RUN_TEST(test_enrollment_glue_hardware_id_and_owned_button);
     RUN_TEST(test_link_event_before_runOnce_ends_transaction_before_the_hold);
+    RUN_TEST(test_button_tap_keeps_the_deadline_behind_a_queued_proof);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);

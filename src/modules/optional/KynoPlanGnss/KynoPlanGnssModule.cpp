@@ -299,7 +299,10 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
         LOG_DEBUG("KynoPlan GNSS: gesture HOLD");
 #endif
     syncLink(); // a link event the BLE task raised since runOnce() ends the transaction before this sample can commit it
-    const bool owned = engine.onButton(pressed, nowMs);
+    // nowMs (the sample) before the look, as in runOnce(): a frame pushed after it is stamped no earlier (SPEC 10.4).
+    uint32_t oldestMs = 0;
+    const bool queued = mailbox.oldestIngressMs(oldestMs);
+    const bool owned = engine.onButton(pressed, nowMs, queued, oldestMs);
     if (owned || pressed != lastPressed)
         wake(); // poll() schedules any haptic signal from here
     lastPressed = pressed;

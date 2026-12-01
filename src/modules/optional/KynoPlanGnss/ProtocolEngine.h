@@ -52,7 +52,8 @@ class ProtocolEngine
     // One user button sample (ButtonThread, main loop) at its instant: the 3.4 HOLD precedence (ButtonArbiter). True =
     // the engine owns the button and nothing else may act on it: while a transaction is established, and a committing or
     // cancelling press until its release. A plain HOLD outside a transaction is never owned (stock shutdown stays).
-    bool onButton(bool pressed, uint32_t nowMs);
+    // The transaction deadline fires only up to a queued frame's ingress instant, as in poll() (10.4).
+    bool onButton(bool pressed, uint32_t nowMs, bool frameQueued = false, uint32_t oldestIngressMs = 0);
     // 3.4 HOLD release: the link is dropped after CANCELLED (and SessionEnded) were queued. nullptr: no drop.
     void setLinkDrop(LinkDropHook *hook) { linkDrop_ = hook; }
     // One assembled epoch (GPS drain, main loop): produces or replaces the pending sample only; poll() hands it off.
