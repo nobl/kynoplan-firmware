@@ -65,8 +65,7 @@ void Stream::onEpoch(const GnssEpoch &e, Availability availability)
         todCount_++;
     if (!selectForPeriod(e, periodMs_))
         return; // 9.2: decimated, neither loss nor drop
-    // 9.2 selects by UTC second: a receiver running above 1 Hz gives one sample per selected second (its first epoch),
-    // the rest are decimated like unselected seconds, not superseded samples.
+    // 9.2 selects by UTC second: above 1 Hz the second's first epoch is its sample, the rest are decimated.
     const int64_t second = epochUtcSecond(e);
     if (haveSelectedSecond_ && second == selectedSecond_)
         return;

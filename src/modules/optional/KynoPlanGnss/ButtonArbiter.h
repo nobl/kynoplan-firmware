@@ -5,9 +5,8 @@
 #include "Gesture.h"
 #include <stdint.h>
 
-// SPEC 3.4 / 6.2 step 4 ownership of the user button samples. The HOLD precedence itself is LinkPolicy's: the engine
-// feeds it the press edge and the tick this recogniser reports and claims the press when the tick commits or cancels
-// the transaction. Main loop only.
+// SPEC 3.4 / 6.2 step 4 ownership of the user button samples; the HOLD precedence is LinkPolicy's, and the engine
+// claims the press when the tick commits or cancels the transaction. Main loop only.
 namespace kynoplan
 {
 
@@ -22,9 +21,8 @@ class ButtonArbiter
         latched_ = true;
         owned_ = true;
     }
-    // True: the press belongs to the enrollment and nothing else may act on this sample (6.2 step 4). Every sample
-    // while a transaction is established, and a press that was pressed at WAITING_FOR_HOLD or claimed, up to and
-    // including its release. A plain HOLD outside a transaction is never owned (Q2).
+    // True (6.2 step 4): every sample while a transaction is established, and a press made at WAITING_FOR_HOLD or
+    // claimed, up to its release. A plain HOLD outside a transaction is never owned.
     bool owned() const { return owned_; }
     bool pressed() const { return gesture_.pressed(); }
 

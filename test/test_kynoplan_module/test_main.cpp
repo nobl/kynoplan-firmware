@@ -93,15 +93,18 @@
 // teardown; the kick lost; the module claiming the user button; a rebroadcast mode silencing the module; the side-queue
 // pull without its TYPE_BLE check or ahead of getForPhone(); port 300 still sent through toPhoneQueue; no flush at a
 // close or want_config; queueEmpty() ignoring the side queue; no fromNum bump; a drop before the side queue drained or
-// the grace ended, a frame accepted after the request, or a new connection dropped for the old one.
+// the grace ended, a frame accepted after the request, or a new connection dropped for the old one; a packetPool
+// allocation on the BLE task (takeForPhone()) or a frame queued without its packet; an idle button sample that runs the
+// queued frames on ButtonThread, or a press that handles fewer than every frame stamped before it.
 //
 // Known limitation: toPhoneQueue is shared and close() does not flush it (a purge would race the BLE task's unlocked
 // dequeue, review RISK-102), but port 300 never enters it; one port-300 packet already pulled into a PhoneAPI's
 // packetForPhone is released at its close(), not at a want_config restart (stock PhoneAPI behaviour).
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled: the suite checks that it is not
-// linked and runs the flag-independent stock-client control, so its persisted-state footprint (state-manifest.tsv) is the
-// same in both envs. The full suite runs in [env:coverage-kynoplan].
+// linked and runs the flag-independent stock-client control. The full suite runs in [env:coverage-kynoplan] (and, with
+// the diagnostics compiled out, coverage-kynoplan-nodiag); its persisted-state footprint differs from the unflagged one
+// (the warm store and the admin factory reset), so state-manifest.tsv declares it per env (writes@<env>).
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
 #include <unity.h>
@@ -270,6 +273,7 @@ static void stockClientControl(void (*whileConnected)())
 #include "gps/GPS.h"
 #include "input/ButtonThread.h"
 #include "main.h"
+#include "memory/MemAudit.h"
 #include "modules/AdminModule.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnss.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
@@ -504,6 +508,7 @@ void tearDown(void)
     KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
     KynoPlanGnssModule::physicalDropForTest_ = nullptr;
     KynoPlanGnssModule::bondAccessForTest_ = nullptr;
+    KynoPlanGnssModule::phonePoolDryForTest_ = false;
     if (savedUserButton) {
         UserButtonThread = savedUserButton;
         savedUserButton = nullptr;
@@ -873,7 +878,7 @@ void test_physical_reconnect_resets_the_throttles(void)
 }
 
 // Review DEF-101 defence in depth: a ClientHello whose challenge could not be queued (the side queue holds three unread
-// answers, so linkUp() is false) gets no point validation, key generation or sign, and no pending handshake or
+// answers, so linkUp() is false) gets no key generation or sign, and no pending handshake or
 // spacing. Frames that arrive after a ToRadio disconnect, before the next want_config (the PhoneAPI then delivers
 // nothing), are dropped at ingress and change nothing. Control: with room again the same client's Hello is answered.
 void test_no_hello_crypto_while_the_link_is_down(void)
@@ -1753,8 +1758,8 @@ template <typename Stop> static void pollButtonFor(ButtonThread &bt, uint32_t ms
 
 /// A click on the simulated user-button pin with the real OneButton logic: held past its 1 ms debounce, released, then
 /// polled until an event arrives or the click window (20 ms without a screen, BUTTON_CLICK_MS with one) has clearly
-/// passed. A press stalled by a loaded host stays far below the 60 s long-press time configured below.
-static int clickUserButton(ButtonThread &bt, uint8_t pin)
+/// passed. The caller checks `last`: a press stalled past the long-press time configured below would be ALT_LONG.
+static EventCounter clickUserButton(ButtonThread &bt, uint8_t pin)
 {
     EventCounter counter;
     CallbackObserver<EventCounter, const InputEvent *> obs(&counter, &EventCounter::onEvent);
@@ -1764,7 +1769,7 @@ static int clickUserButton(ButtonThread &bt, uint8_t pin)
     digitalWrite(pin, LOW);
     pollButtonFor(bt, BUTTON_CLICK_MS + 200, [&counter] { return counter.events > 0; });
     obs.unobserve(&bt);
-    return counter.events;
+    return counter;
 }
 
 /// A long press with the real OneButton logic: held until the long-press event arrives or well past its press time.
@@ -1789,7 +1794,9 @@ static EventCounter longPressUserButton(ButtonThread &bt, uint8_t pin, uint32_t 
 void test_user_button_is_never_owned(void)
 {
     constexpr uint8_t PIN = 40;
-    constexpr uint16_t LONG_PRESS_MS = 300; // far below longLongPressTime (3900 ms): one long-press event only
+    // Far below longLongPressTime (3900 ms): one long-press event only; far above a click, so a host stall cannot turn
+    // the clicks into long presses.
+    constexpr uint16_t LONG_PRESS_MS = 2000;
     testButton = new ButtonThread("UserButton");
     savedUserButton = UserButtonThread;
     UserButtonThread = testButton;
@@ -1802,10 +1809,14 @@ void test_user_button_is_never_owned(void)
     testButton->initButton(cfg);
     digitalWrite(PIN, LOW);
 
-    TEST_ASSERT_EQUAL_MESSAGE(1, clickUserButton(*testButton, PIN), "control: a click is an input event");
+    const EventCounter before = clickUserButton(*testButton, PIN);
+    TEST_ASSERT_EQUAL_MESSAGE(1, before.events, "control: a click is an input event");
+    TEST_ASSERT_EQUAL_MESSAGE(INPUT_BROKER_USER_PRESS, before.last, "control: as the single-press event");
     holdThroughTap();
     expectNoKynoFrame("a HOLD is never announced");
-    TEST_ASSERT_EQUAL_MESSAGE(1, clickUserButton(*testButton, PIN), "after a HOLD a click is still an input event");
+    const EventCounter after = clickUserButton(*testButton, PIN);
+    TEST_ASSERT_EQUAL_MESSAGE(1, after.events, "after a HOLD a click is still an input event");
+    TEST_ASSERT_EQUAL_MESSAGE(INPUT_BROKER_USER_PRESS, after.last, "as the single-press event");
     const EventCounter lp = longPressUserButton(*testButton, PIN, LONG_PRESS_MS);
     TEST_ASSERT_EQUAL_MESSAGE(1, lp.events, "a long press reaches ButtonThread's long-press handling");
     TEST_ASSERT_EQUAL_MESSAGE(INPUT_BROKER_ALT_LONG, lp.last, "as the configured long-press event");
@@ -2003,6 +2014,105 @@ void test_proof_queued_before_the_press_counts_for_the_press_edge(void)
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->storeForTest().slotsUsed());
     TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "a commit never releases the link");
     myNodeInfo.device_id = savedId;
+}
+
+// SPEC 10.4 at the button tap, bounded: only a sample that can act (pressed, a release edge, or one the engine owns)
+// handles the frames that arrived at or before it; an idle sample leaves them to runOnce(), one per run. A press then
+// handles every earlier frame, not just one: with a GetAuthorizationStatus queued ahead of the Proof, the press edge
+// still sees WAITING_FOR_HOLD and the HOLD commits. Kills an idle sample that runs the queued (possibly P-256) frames
+// back to back on ButtonThread, and a press that drains a single frame (the edge would see CHALLENGED: rule 3).
+void test_idle_button_sample_drains_nothing_a_press_drains_every_earlier_frame(void)
+{
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    const kptest::Frame proof = beginThroughModule();
+    Time::advanceTestMillis(100);
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 40))));
+    writePacket(*ble, port300Packet(encode(proof)));
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->mailboxDepthForTest());
+    Time::advanceTestMillis(1);
+    TEST_ASSERT_FALSE(kynoplanGnssOnButton(false, Time::getMillis()));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, kpModule->mailboxDepthForTest(), "an idle sample handles no frame");
+    Time::advanceTestMillis(1);
+    const uint32_t t = Time::getMillis();
+    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssOnButton(true, t), "the press edge saw WAITING_FOR_HOLD");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(true, t + HOLD_TICK_MS));
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10));
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_authorization_status_tag, decode(deviceRecv()).which_body);
+    kptest::Frame r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
+    r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_result_tag, r.which_body);
+    TEST_ASSERT_TRUE(r.body.enroll_result.ok);
+    myNodeInfo.device_id = savedId;
+}
+
+static int32_t pktpoolLiveBytes()
+{
+    memaudit::Tag tags[memaudit::kMaxTags];
+    const size_t n = memaudit::snapshot(tags, memaudit::kMaxTags);
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(tags[i].tag, "pktpool(live)") == 0)
+            return tags[i].bytes;
+    return 0;
+}
+
+// packetPool's alloc() takes no lock and the X1's pool is the static MemoryPool, so the BLE task must never allocate
+// from it: takeForPhone() (BLE PhoneAPI::available(), BLE task) only hands over a packet sendFrame() allocated on the
+// main loop, one per queued frame, so the live pool bytes do not move at the take and every queued frame finds one.
+// Once the side queue is empty the main loop gives the spares back. Kills an allocation in takeForPhone() (the pool
+// audit grows at the take) and a spare count below the queue depth (the third read would find no packet).
+void test_take_for_phone_allocates_nothing_on_the_ble_task(void)
+{
+    const kptest::Frame caps = frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 1);
+    for (uint32_t i = 0; i < kynoplan::PHONE_SIDE_QUEUE_SLOTS; i++) {
+        kptest::Frame f = caps;
+        f.request_id = 50 + i;
+        writePacket(*ble, port300Packet(encode(f)));
+        kpModule->runOnceForTest();
+    }
+    TEST_ASSERT_EQUAL_UINT32(kynoplan::PHONE_SIDE_QUEUE_SLOTS, kpModule->sideQueueDepthForTest());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan::PHONE_SIDE_QUEUE_SLOTS, kpModule->phonePacketsHeldForTest());
+    for (uint32_t i = 0; i < kynoplan::PHONE_SIDE_QUEUE_SLOTS; i++) {
+        const int32_t before = pktpoolLiveBytes();
+        meshtastic_MeshPacket *p = kpModule->takeForPhone();
+        TEST_ASSERT_NOT_NULL_MESSAGE(p, "every queued frame has its packet");
+        TEST_ASSERT_EQUAL_INT32_MESSAGE(before, pktpoolLiveBytes(), "takeForPhone() allocated from packetPool");
+        TEST_ASSERT_EQUAL(KYNOPLAN_GNSS_PORTNUM, p->decoded.portnum);
+        packetPool.release(p);
+    }
+    TEST_ASSERT_NULL(kpModule->takeForPhone());
+
+    // A frame flushed by a link event leaves its packet behind; the next run returns it to the pool.
+    writePacket(*ble, port300Packet(encode(caps)));
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->phonePacketsHeldForTest());
+    wantConfig(*ble);
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->sideQueueDepthForTest());
+    const int32_t held = pktpoolLiveBytes();
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->phonePacketsHeldForTest(), "an empty side queue holds no spare");
+    TEST_ASSERT_EQUAL_INT32(held - (int32_t)sizeof(meshtastic_MeshPacket), pktpoolLiveBytes());
+}
+
+// Fails closed on an exhausted packetPool: sendFrame() allocates the frame's packet before it queues the frame, so a
+// dry pool refuses the send (nothing queued, nothing the BLE task could find without a packet), and the next request
+// after the pool recovers is answered. Kills a send that queues a frame without its packet.
+void test_send_with_packet_pool_dry_queues_nothing(void)
+{
+    KynoPlanGnssModule::phonePoolDryForTest_ = true;
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 61))));
+    runModule();
+    KynoPlanGnssModule::phonePoolDryForTest_ = false;
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->sideQueueDepthForTest());
+    expectNoKynoFrame("no packet, no frame");
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 62))));
+    runModule();
+    const kptest::Frame r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, r.which_body);
+    TEST_ASSERT_EQUAL_UINT32(62, r.request_id);
 }
 
 // SPEC 3.4 rule 3 end to end through the glue (S5b wiring onto S6a): a HOLD while the transaction is CHALLENGED pushes
@@ -2806,6 +2916,8 @@ void test_priv1_diagnostics_never_log_identifiers(void)
     TEST_ASSERT_TRUE_MESSAGE(kpModule->start(), "a boot's start (its InternalFS line) inside the capture");
     runEndToEnd(&needles);
     const std::string log = stopLogCapture();
+    // The positive control: with KYNOPLAN_GNSS_DIAG the lines are there, without it (the release configuration,
+    // coverage-kynoplan-nodiag) none is; the negative needles below hold either way.
     for (const char *line :
          {"KynoPlan GNSS: enrollment transaction challenged -> waiting_for_hold", "KynoPlan GNSS: enrollment committed",
           "KynoPlan GNSS: link hold ignored (stream running)", "KynoPlan GNSS: link session ended (released by button)",
@@ -2814,7 +2926,7 @@ void test_priv1_diagnostics_never_log_identifiers(void)
           "KynoPlan GNSS: link drop link (admission timeout)", "KynoPlan GNSS: link drop link (released peer)",
           "KynoPlan GNSS: link drop link (released key_id)", "KynoPlan GNSS: handover window closed",
           "KynoPlan GNSS: link event connected", "KynoPlan GNSS: InternalFS ", "KynoPlan GNSS: bond read at the HOLD took "})
-        TEST_ASSERT_TRUE_MESSAGE(log.find(line) != std::string::npos, line);
+        TEST_ASSERT_TRUE_MESSAGE((log.find(line) != std::string::npos) == (KYNOPLAN_GNSS_DIAG != 0), line);
     TEST_ASSERT_GREATER_THAN_UINT(10, needles.items.size());
     // U embeds public fields (the node number 0x0a0a0a0a, logged by every stock node line, and the protocol version):
     // 8-byte windows for U; its identifying parts (hardware id, keys, label) are needles of their own at 4 bytes.
@@ -3000,6 +3112,9 @@ void setup()
     RUN_TEST(test_link_event_before_runOnce_ends_transaction_before_the_hold);
     RUN_TEST(test_button_tap_keeps_the_deadline_behind_a_queued_proof);
     RUN_TEST(test_proof_queued_before_the_press_counts_for_the_press_edge);
+    RUN_TEST(test_idle_button_sample_drains_nothing_a_press_drains_every_earlier_frame);
+    RUN_TEST(test_take_for_phone_allocates_nothing_on_the_ble_task);
+    RUN_TEST(test_send_with_packet_pool_dry_queues_nothing);
     RUN_TEST(test_hold_release_drains_cancelled_then_drops_the_link);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);

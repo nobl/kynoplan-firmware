@@ -13,7 +13,7 @@ struct Cue {
     HapticCue cue;
 };
 
-// The cues of s in time order; false past the last one.
+// The cues of s in time order, for an output without pattern() (no DRV2605; the native fakes); false past the last.
 bool cueOf(Signal s, size_t i, Cue &out)
 {
     switch (s) {

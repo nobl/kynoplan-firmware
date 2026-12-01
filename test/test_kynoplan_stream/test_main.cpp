@@ -153,7 +153,6 @@ struct FakeClock : Clock {
     uint32_t ms = T0;
     uint32_t nowMs() override { return ms; }
     uint32_t monotonicMs() override { return ms - MONO_BEHIND; }
-    uint32_t uptimeS() override { return 100; }
     uint32_t unixTimeS() override { return 0; }
 };
 
@@ -388,7 +387,7 @@ void freshRig(bool connect = true)
 {
     rig.reset(new Rig());
     rig->device.generate();
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, rig->store.load(100));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, rig->store.load());
     TEST_ASSERT_EQUAL(EnrollResult::OK, rig->store.setIdentity(rig->device.priv, rig->device.pub));
     Client &cl = rig->client;
     cl.key.generate();

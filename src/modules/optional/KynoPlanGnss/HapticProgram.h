@@ -6,9 +6,8 @@
 #include "ProtocolConstants.h"
 #include <stdint.h>
 
-// SPEC 6.2 owner signals as DRV2605 waveform-sequencer programs (registers 0x04-0x0B): each slot is a library effect
-// (1..123) or a wait (bit 7 set, bits 6:0 in 10 ms steps); a 0 slot ends the sequence. The chip times the whole
-// pattern, so the main loop never does. Effect ids and nominal durations are starting values, to be tuned on HW (H5).
+// SPEC 6.2 owner signals as DRV2605 sequencer programs (registers 0x04-0x0B, timed by the chip): a slot is a library
+// effect (1..123) or a 10 ms-step wait (bit 7 set); 0 ends it. Effect ids and durations still need tuning on hardware.
 namespace kynoplan
 {
 
@@ -57,14 +56,13 @@ struct HapticDriver {
 // ExternalNotificationModule shares the driver and leaves its own slots behind.
 void playHapticProgram(HapticDriver &driver, const HapticProgram &program);
 
-// What ExternalNotificationModule::triggerVibraOutput() writes before its go(): effect 16 in slots 0, 2, 4, 6 and 0 in
-// 1, 3, 5, 7. Its nag cycle later calls a bare go() (ExternalNotificationModule.cpp runOnce and setExternalState) that
+// ExternalNotificationModule::triggerVibraOutput()'s slots (effect 16 in 0, 2, 4, 6): its nag cycle's bare go()
 // replays whatever the slots hold, so every KynoPlan program is followed by these slots again.
 constexpr uint8_t UPSTREAM_VIBRA_EFFECT = 16;
 HapticProgram upstreamVibraProgram();
 // Nominal playing time of a program (effects at their nominal duration, waits exact).
 uint32_t hapticProgramMs(const HapticProgram &program);
-constexpr uint32_t HAPTIC_RESTORE_MARGIN_MS = 250; // past the nominal end; effect durations are nominal (H5)
+constexpr uint32_t HAPTIC_RESTORE_MARGIN_MS = 250; // past the nominal end; effect durations are nominal
 
 // The KynoPlan side of the shared DRV2605: plays a program, then rewrites the upstream slots (no stop, no go) once it
 // has ended, or at once when stopped. Main loop.

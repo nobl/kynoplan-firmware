@@ -2,17 +2,17 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "ProtocolConstants.h"
 #include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
-// Identity key pair and client slots in one versioned, CRC-protected /prefs file, the private key's only home. The
-// enrollment cooldown is RAM only (EnrollCooldown). NodeDB::factoryReset() latches the store and deletes the file
-// (onFactoryReset()), then /prefs; the main loop wipes RAM.
+// Identity key pair and client slots in one versioned, CRC-protected /prefs file, the private key's only home.
+// NodeDB::factoryReset() latches the store and deletes the file (onFactoryReset()); the main loop wipes RAM.
 namespace kynoplan
 {
 
-constexpr size_t ENROLL_SLOT_COUNT = 4;
+constexpr size_t ENROLL_SLOT_COUNT = ENROLLMENT_SLOTS;
 constexpr size_t ENROLL_PUBKEY_LEN = 65;
 constexpr uint8_t ENROLL_PUBKEY_PREFIX = 0x04; // uncompressed P-256 point
 constexpr size_t ENROLL_PRIVKEY_LEN = 32;
@@ -149,12 +149,9 @@ class EnrollmentStore
 
     explicit EnrollmentStore(EnrollmentStorage &storage = defaultEnrollmentStorage()) : storage_(storage) {}
 
-    // Safe to call again to retry after READ_ERROR; see LoadStatus for failure handling. The argument (uptime seconds)
-    // is unused since VERSION 2. With resetPendingFlag() set it first deletes the file; READ_ERROR (nothing loaded)
-    // until that delete holds. A VERSION_V1 file (D1) keeps its identity and loses its slots and counter in one atomic
-    // write before load() returns OK, so no v0 slot ever authenticates; while that write fails, READ_ERROR with the v1
-    // file untouched (never MISSING: that would mint a new identity).
-    LoadStatus load(uint32_t nowS);
+    // Retry after READ_ERROR by calling it again. A pending reset deletes the file first; a VERSION_V1 file keeps its
+    // identity and loses its slots in one atomic write, and READ_ERROR (never MISSING) leaves it untouched while that fails.
+    LoadStatus load();
     LoadStatus lastLoadStatus() const { return loadStatus_; }
     // False while failed closed after a bad load, or after a factory reset until reboot: the feature is unavailable.
     bool available() const { return !failedClosed_ && !factoryResetLatched_.load(); }
@@ -177,8 +174,8 @@ class EnrollmentStore
     size_t list(EnrollmentSlot *out, size_t max) const;
     size_t slotsUsed() const;
 
-    // Main loop: applyFactoryReset(). The argument (uptime seconds) is unused since VERSION 2.
-    void tick(uint32_t nowS);
+    // Main loop: applyFactoryReset().
+    void tick();
 
     // Deletes the file and empties the store, lifting a failed-closed load. State is kept if the delete fails.
     EnrollResult wipe();
@@ -224,7 +221,7 @@ class EnrollmentStore
     };
 
     bool persist();
-    // D1: st_ takes the identity of the VERSION_V1 image raw (n bytes) and nothing else, then one persist(). OK, CORRUPT
+    // st_ takes the identity of the VERSION_V1 image raw (n bytes) and nothing else, then one persist(). OK, CORRUPT
     // (bad length or CRC) or READ_ERROR (the write failed; st_ emptied).
     LoadStatus migrateV1(const uint8_t *raw, size_t n);
     int slotIndex(const uint8_t keyId[ENROLL_KEY_ID_LEN]) const;

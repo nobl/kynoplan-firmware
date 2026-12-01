@@ -45,15 +45,17 @@
 // admits inside the window; a ToRadio disconnect (CLOSED) keeps the link, its admission deadline, an armed idle release
 // and an admission already earned, while a physical DISCONNECTED ends the link; a HOLD at the session's idle deadline
 // fires that deadline first; the idle release counts from the idle deadline; a rotated session releases both its keys;
-// poll()'s due time includes the admission and idle-release deadlines. Stage S7: a factory reset that ends the session
-// does not arm the idle release (SPEC 3.4 (a) is exhaustive, contract #46) and ends LinkPolicy's stream; the engine's
-// own peer-identity copies (CONNECTED, HOLD) are wiped before the actions run (the IRK stays in RAM in LinkPolicy only).
+// poll()'s due time includes the admission and idle-release deadlines; a malformed or off-curve ClientHello naming the
+// released key is MALFORMED and drops nothing (7.1 applies to well-formed Hellos only). Stage S7: a factory reset that
+// ends the session does not arm the idle release (SPEC 3.4 (a) is exhaustive, contract #46) and ends LinkPolicy's
+// stream; the engine's own peer-identity copies (CONNECTED, HOLD) are wiped before the actions run (the IRK stays in
+// RAM in LinkPolicy only).
 //
 // Regressions guarded: rule order swapped, the stream checked at the press edge, the transaction checked at the tick,
 // a released key from an ended session, a candidate key winning over a live session's, admission counted from the
 // HOLD, an enrollment admitting, the idle release armed on a stock link or by a config restart or not cancelled by a
-// ClientAuth, the window started at the physical drop, a window opened by a no-link HOLD, and an off-by-one at any of
-// the 30 000 / 60 000 / 120 000 edges.
+// ClientAuth, the window started at the physical drop, a window opened by a no-link HOLD, an off-by-one at any of
+// the 30 000 / 60 000 / 120 000 edges, and a malformed Hello naming the released key that drops the link.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled, so this suite runs one case:
 // LinkPolicy must not be linked into an unflagged build (probed through its mangled symbol).
@@ -533,7 +535,6 @@ struct FakeClock : Clock {
     uint32_t ms = 0;
     uint32_t nowMs() override { return ms; }
     uint32_t monotonicMs() override { return ms; }
-    uint32_t uptimeS() override { return 1; }
     uint32_t unixTimeS() override { return 0; }
 };
 
@@ -643,7 +644,7 @@ struct EngineRig {
         link.log = &log;
         {
             EnrollmentStore seed(storage);
-            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load(1));
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load());
             const KpV1TestKey &id = v1Key("device_identity");
             TEST_ASSERT_EQUAL(EnrollResult::OK, seed.setIdentity(id.privateScalar.data, id.publicKey.data));
             for (const KpV1TestKey *k : enrolled) {
@@ -1121,6 +1122,55 @@ static void test_engine_released_peer_dropped_before_its_queued_frame(void)
     rig.take(l, sent);
     const EffectLog other = {"send:other"};
     TEST_ASSERT_TRUE_MESSAGE(l == other, "another link is answered");
+}
+
+// SPEC 7.1 / 6.4.2 step 6: the released-key exception applies to a well-formed ClientHello only. Inside the window a
+// Hello naming the released key with a field missing, or with an off-curve ephemeral key, gets ERROR_MALFORMED and
+// changes nothing (no drop, the link stays up), also when no answer can be sent (linkUp() false); the same Hello
+// well-formed then drops the link unanswered. No fixture row sends a malformed Hello in a window. Kills the
+// released-key check placed before the length or point check, and a point check skipped while the link is down.
+static void test_engine_malformed_hello_naming_the_released_key_is_malformed_not_dropped(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    releaseThroughEngine(rig, 10000);
+    rig.connect(11000, PeerIdentity());
+    uint8_t released[KEY_ID_BYTES];
+    shortKeyId(v1Key("client_static").publicKey.data, released);
+    uint8_t nonce[NONCE_BYTES];
+    memset(nonce, 0x3d, sizeof(nonce));
+    const Bytes good = helloFrame(released, nonce);
+    Frame missing = decodeOk(good, "hello");
+    missing.body.client_hello.client_nonce.size = 0;
+    Frame offCurve = decodeOk(good, "hello");
+    offCurve.body.client_hello.client_ephemeral_key.bytes[64] ^= 0x01;
+    const EffectLog malformed = {"send:error"};
+    const Frame *bad[] = {&missing, &offCurve};
+    uint32_t t = 12000;
+    for (const Frame *f : bad) {
+        rig.frame(encode(*f), t += 100);
+        EffectLog l;
+        std::vector<Bytes> sent;
+        rig.take(l, sent);
+        TEST_ASSERT_TRUE_MESSAGE(l == malformed, "a malformed Hello is answered, not dropped");
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, decodeOk(sent.at(0), "error").body.error.code);
+        TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
+        TEST_ASSERT_FALSE(rig.engine->linkDroppedForTest());
+    }
+    // An answer that cannot be sent (linkUp() false, e.g. a full side queue) still validates the point first.
+    rig.transport.up = false;
+    rig.frame(encode(offCurve), t += 100);
+    EffectLog quiet;
+    std::vector<Bytes> none;
+    rig.take(quiet, none);
+    TEST_ASSERT_TRUE_MESSAGE(quiet.empty(), "an off-curve Hello with no answer possible drops nothing");
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().linkUp());
+    rig.transport.up = true;
+    rig.frame(good, t + 100);
+    EffectLog l;
+    std::vector<Bytes> sent;
+    rig.take(l, sent);
+    const EffectLog dropped = {"drop"};
+    TEST_ASSERT_TRUE_MESSAGE(l == dropped, "the well-formed Hello naming the released key drops the link unanswered");
 }
 
 // SPEC 3.4 admission through a real handshake: inside the window phone B (unresolved, enrolled, not the released key)
@@ -1717,6 +1767,7 @@ void setup()
     RUN_TEST(test_engine_trace_config_restart_does_not_arm_idle_release);
     RUN_TEST(test_engine_trace_session_ended_idle);
     RUN_TEST(test_engine_released_peer_dropped_before_its_queued_frame);
+    RUN_TEST(test_engine_malformed_hello_naming_the_released_key_is_malformed_not_dropped);
     RUN_TEST(test_engine_real_client_auth_admits_inside_the_window);
     RUN_TEST(test_engine_toradio_disconnect_keeps_the_link_for_the_hold);
     RUN_TEST(test_engine_toradio_disconnect_keeps_the_admission_deadline);

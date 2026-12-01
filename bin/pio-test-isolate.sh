@@ -87,6 +87,9 @@ CHANGED="$(state_changed_paths "$BEFORE" "$AFTER")"
 
 FLAGS="$(state_manifest_flags "$SUITE" "$MANIFEST")"
 DECLARED="$(state_flag_value writes "$FLAGS")"
+# writes@<env>= replaces writes= in that env; the env is the program's build dir (${build_dir}/<env>/meshtasticd).
+ENV_DECLARED="$(state_flag_value "writes@$(basename "$(dirname "${1:-}")")" "$FLAGS")"
+[[ -n $ENV_DECLARED ]] && DECLARED="$ENV_DECLARED"
 GRANULARITY="$(state_flag_value state "$FLAGS")"
 [[ -z $GRANULARITY ]] && GRANULARITY="per-test"
 

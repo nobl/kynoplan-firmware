@@ -25,9 +25,9 @@
 #pragma GCC poison loadBondKey
 #endif
 
-// Only NRF52Bluetooth.cpp reports CONNECTED and DISCONNECTED, the physical link (SPEC 3.4, 7.4). Native builds have no
-// BLE stack (the suites inject the events).
-#if !defined(ARCH_NRF52) && !defined(ARCH_PORTDUINO)
+// Only NRF52Bluetooth.cpp reports CONNECTED and DISCONNECTED, the physical link (SPEC 3.4, 7.4); natively only the
+// test harness, which injects the link events, may build the module.
+#if !defined(ARCH_NRF52) && !(defined(ARCH_PORTDUINO) && defined(KYNOPLAN_NATIVE_HARNESS))
 #error "KynoPlan GNSS: KynoplanBleLinkEvent::CONNECTED is reported by NRF52Bluetooth only"
 #endif
 
@@ -39,6 +39,7 @@ void (*KynoPlanGnssModule::beforeEnqueueForTest_)() = nullptr;
 uint32_t KynoPlanGnssModule::physicalDropsForTest_ = 0;
 void (*KynoPlanGnssModule::physicalDropForTest_)() = nullptr;
 kynoplan::BleBondAccess *KynoPlanGnssModule::bondAccessForTest_ = nullptr;
+bool KynoPlanGnssModule::phonePoolDryForTest_ = false;
 #endif
 
 namespace
@@ -177,6 +178,7 @@ KynoPlanGnssModule::~KynoPlanGnssModule()
     }
     if (kynoplanGnssModule == this)
         kynoplanGnssModule = nullptr;
+    releasePhonePackets(); // the pull tap is unhooked above
     kynoplan::crypto::secureWipe(&rxFrame, sizeof(rxFrame));
 }
 
@@ -403,6 +405,8 @@ int32_t KynoPlanGnssModule::runOnce()
     const uint32_t dropDue = serviceDrop(now);
     if (dropDue < next)
         next = dropDue;
+    if (sideQueue.empty())
+        releasePhonePackets();
 #ifdef HAS_DRV2605
     const uint32_t hapticDue = haptics.poll(now);
     if (hapticDue < next)
@@ -468,6 +472,26 @@ void KynoPlanGnssModule::dropBleLink()
 #endif
 }
 
+bool KynoPlanGnssModule::fillPhonePackets(size_t n)
+{
+    return phonePackets.fill(
+        n,
+        []() -> meshtastic_MeshPacket * {
+#if defined(PIO_UNIT_TESTING)
+            if (phonePoolDryForTest_)
+                return nullptr;
+#endif
+            return packetPool.allocZeroed();
+        },
+        [](meshtastic_MeshPacket *p) { packetPool.release(p); });
+}
+
+// Main loop, with the side queue empty: no other task can take a packet now.
+void KynoPlanGnssModule::releasePhonePackets()
+{
+    phonePackets.drain([](meshtastic_MeshPacket *p) { packetPool.release(p); });
+}
+
 meshtastic_MeshPacket *KynoPlanGnssModule::takeForPhone()
 {
     if (sideQueue.empty()) {
@@ -476,13 +500,14 @@ meshtastic_MeshPacket *KynoPlanGnssModule::takeForPhone()
             wake();
         return nullptr;
     }
-    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    meshtastic_MeshPacket *p = phonePackets.take(); // allocated on the main loop by sendFrame(), one per queued frame
     if (!p)
-        return nullptr; // the frame stays queued; the next available() asks again
+        return nullptr;
     size_t len = 0, remaining = 0;
     uint32_t id = 0;
     if (!sideQueue.pop(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), len, id, remaining)) {
-        packetPool.release(p); // a link event flushed it meanwhile
+        if (!phonePackets.put(p)) // a link event flushed it meanwhile
+            packetPool.release(p);
         return nullptr;
     }
     // The shape the phone has always received: from and to this node, decoded, hop limit 0, a fresh id
@@ -516,8 +541,8 @@ void KynoPlanGnssModule::logTransitions()
 #endif
 }
 
-// Once at boot, after the store loaded (H4: does a bond save have room?): the internal filesystem's use in bytes. On
-// nRF52 fsUsedBytes() is one read-only lfs_traverse() of littlefs v1 (metadata blocks only); numbers only (PRIV-1).
+// Once at boot, after the store loaded: InternalFS use in bytes (room for a bond save?), numbers only. On nRF52
+// fsUsedBytes() is one read-only lfs_traverse() of littlefs v1 (metadata blocks only).
 void KynoPlanGnssModule::logFilesystem()
 {
 #if KYNOPLAN_GNSS_DIAG
@@ -567,11 +592,12 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
         LOG_DEBUG("KynoPlan GNSS: gesture HOLD");
 #endif
     syncLink(); // a link event the BLE task raised since runOnce() ends the transaction before this sample can commit it
-    // SPEC 10.4: the frames that arrived at or before the sample come first, so the press edge sees a Proof queued
-    // before it. nowMs (the sample) before the look, as in runOnce(): a frame pushed after it is stamped no earlier.
     uint32_t oldestMs = 0;
-    for (size_t i = 0;
-         i < kynoplan::INGRESS_MAILBOX_SLOTS && mailbox.oldestIngressMs(oldestMs) && Throttle::deadlinePassedAt(nowMs, oldestMs);
+    // SPEC 10.4: a sample that can act sees the frames that arrived at or before it first (nowMs taken before the look,
+    // as in runOnce()); an idle one leaves them to runOnce().
+    const bool canAct = pressed || pressed != lastPressed || lastOwned;
+    for (size_t i = 0; canAct && i < kynoplan::INGRESS_MAILBOX_SLOTS && mailbox.oldestIngressMs(oldestMs) &&
+                       Throttle::deadlinePassedAt(nowMs, oldestMs);
          i++)
         handleOneFrame();
     const bool queued = mailbox.oldestIngressMs(oldestMs);
@@ -579,6 +605,7 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
     if (owned || pressed != lastPressed)
         wake(); // poll() schedules any haptic signal from here
     lastPressed = pressed;
+    lastOwned = owned;
     syncAwake();
     return owned;
 }
@@ -643,11 +670,6 @@ uint32_t KynoPlanGnssModule::Adapters::monotonicMs()
     return (uint32_t)Time::getMillisMonotonic();
 }
 
-uint32_t KynoPlanGnssModule::Adapters::uptimeS()
-{
-    return Time::getUptimeSecs();
-}
-
 uint32_t KynoPlanGnssModule::Adapters::unixTimeS()
 {
     return getValidTime(RTCQualityDevice);
@@ -677,12 +699,11 @@ bool KynoPlanGnssModule::Adapters::queueEmpty()
     return service && service->isToPhoneQueueEmpty() && module.sideQueue.empty();
 }
 
-// The BLE link only: the side queue the BLE PhoneAPI pulls, never toPhoneQueue, sendToMesh() or Router::send() (SPEC
-// 3.4, 11). True only if the frame is queued: no link, a drop requested, a full side queue or a link event since the
-// engine's last look is false (fails closed; the sample stays pending).
+// The BLE side queue only, never toPhoneQueue, sendToMesh() or Router::send() (SPEC 3.4, 11). True only if queued
+// with its packet: no link, a drop, a full queue, an unseen link event or a dry packetPool fail closed.
 bool KynoPlanGnssModule::Adapters::sendFrame(const uint8_t *frame, size_t len)
 {
-    if (len > kynoplan::MAX_FRAME_BYTES || !linkUp())
+    if (len > kynoplan::MAX_FRAME_BYTES || !linkUp() || !module.fillPhonePackets(module.sideQueue.size() + 1))
         return false;
     const uint32_t id = generatePacketId(); // main loop, as allocForSending() drew it
 #if defined(PIO_UNIT_TESTING)

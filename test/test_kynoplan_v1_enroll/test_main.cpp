@@ -38,7 +38,10 @@
 // Regressions guarded by part 2: a snapshot taken at the tick instead of the press edge, a dropped same-transaction
 // check, a commit at the release, a haptic or Result before the write, a removed re-check, a failed Proof not counted or
 // a timeout / replacement / KEY_ID_COLLISION counted, U with fields swapped or the label length missing, the draw order
-// swapped, a CANCELLED echoing the request id, ownership dropped at the commit, a stale S1 ERROR_UNAVAILABLE.
+// swapped, a CANCELLED echoing the request id, ownership dropped at the commit, a stale S1 ERROR_UNAVAILABLE; a rule 3
+// release without its haptic tick (SPEC 6.2 step 5) or a tick for a timer drop before rule 4; a Begin that draws or
+// signs while its Challenge cannot be sent, or replaces a live transaction then; a cooldown that expires only lazily
+// and reads as running again after the millis() wrap; a Frame{error} sent to the device left unanswered.
 //
 // Part 1 pins:
 //  - SPEC 6.4.2 pre-session check order on the BLE link, every V1_PRE_SESSION row: size and decode, then the version
@@ -178,7 +181,6 @@ struct FakeClock : Clock {
     uint32_t ms = 1000;
     uint32_t nowMs() override { return ms; }
     uint32_t monotonicMs() override { return ms; }
-    uint32_t uptimeS() override { return 1; }
     uint32_t unixTimeS() override { return 0; }
 };
 
@@ -384,7 +386,7 @@ struct Device {
             storage.len = sizeof(img);
             storage.exists = true;
         } else {
-            TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load());
             TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
             TEST_ASSERT_EQUAL(EnrollResult::OK, store.addSlot(clientStaticSlot(), false));
         }
@@ -579,16 +581,30 @@ static void test_getAuthorizationStatus_not_exempt_from_version_check(void)
     TEST_ASSERT_EQUAL_UINT32(DEVICE_ID_BYTES, g.body.authorization_status.device_id.size);
 }
 
-// A received Error is never answered (two peers cannot ping-pong errors), whatever its version.
-static void test_received_error_frame_never_answered(void)
+// SPEC 6.4.1 / 6.4.2 step 4: an Error is a device -> client body, so one sent to the device is refused like any other
+// such body (reference v1_pre_session: "error" is not in V1_DEVICE_RX_BODIES), after the version step. No fixture row
+// sends an Error. Kills the earlier silent drop and a drop placed before the version check.
+static void test_received_error_frame_answered_unsupported_message_after_version(void)
 {
     Device d;
-    Frame e = frameOf(kynoplan_gnss_v1_Frame_error_tag, 61);
-    e.body.error.code = kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED;
+    Frame e = frameOf(kynoplan_gnss_v1_Frame_error_tag, 31);
     d.feed(encode(e));
+    const uint8_t want[] = {0x08, 0x80, 0x80, 0x04, 0x10, 0x1f, 0xaa, 0x01, 0x02, 0x08, 0x03};
+    const Bytes out = d.take("v1 error");
+    TEST_ASSERT_EQUAL_UINT32(sizeof(want), out.size());
+    TEST_ASSERT_EQUAL_MEMORY(want, out.data(), sizeof(want));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE,
+                      decodeOk(out.data(), out.size(), "v1").body.error.code);
+    TEST_ASSERT_EQUAL_STRING("body", d.stage());
+
     e.protocol_version = 1;
     d.feed(encode(e));
-    TEST_ASSERT_EQUAL_UINT32(0, d.transport.sent.size());
+    const Bytes out2 = d.take("v0 error");
+    const Frame g = decodeOk(out2.data(), out2.size(), "v0 error");
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_VERSION_UNSUPPORTED, g.body.error.code);
+    TEST_ASSERT_EQUAL_UINT32(31, g.request_id);
+    TEST_ASSERT_EQUAL_STRING("version", d.stage());
+    expectNoStateChange(d, "error body");
 }
 
 // SPEC 4.2: ble_only_on_ble byte-exact once the build-dependent strings are the fixture's.
@@ -973,7 +989,7 @@ static void test_v1_store_migrated_by_begin_keeps_identity_and_no_v0_slot_authen
     TEST_ASSERT_EQUAL_UINT32(0, d.store.slotsUsed());
     TEST_ASSERT_EQUAL_MEMORY(key("device_identity").publicKey.data, d.store.identityPublic(), PUBLIC_KEY_BYTES);
     EnrollmentStore reread(d.storage);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, reread.load(1));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, reread.load());
     TEST_ASSERT_EQUAL_UINT32(0, reread.slotsUsed());
     TEST_ASSERT_EQUAL_MEMORY(key("device_identity").publicKey.data, reread.identityPublic(), PUBLIC_KEY_BYTES);
 
@@ -1043,7 +1059,7 @@ struct Rig {
         drop.transportUp = &transport.up;
         {
             EnrollmentStore seed(storage);
-            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load(1));
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load());
             TEST_ASSERT_EQUAL(EnrollResult::OK, seed.setIdentity(identity.privateScalar.data, identity.publicKey.data));
             for (const KpV1TestKey *k : enrolled)
                 TEST_ASSERT_EQUAL(EnrollResult::OK, seed.addSlot(slotOf(*k), false));
@@ -1766,7 +1782,7 @@ static void test_power_loss_at_every_write_operation_of_the_commit(void)
         AtomicFileStorage storage(fs);
         {
             EnrollmentStore seed(storage);
-            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load(1));
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load());
             TEST_ASSERT_EQUAL(EnrollResult::OK,
                               seed.setIdentity(key("device_identity").privateScalar.data, key("device_identity").publicKey.data));
         }
@@ -1868,10 +1884,10 @@ static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(vo
     TEST_ASSERT_EQUAL_UINT32(0, rig->engine->cooldownForTest().failures());
 }
 
-// SPEC 3.4 rule 3 without a transaction (S5b): with the link up and nothing on it, a HOLD releases it at its tick - no
-// frame (nothing to cancel, no session), no haptic, the drop, and the 120 s window from the tick. It is never owned
-// (Q2: the stock long press stays reachable). Kills a plain HOLD that does nothing (the S4 placeholder), one that claims
-// the press, and one that plays a cue.
+// SPEC 3.4 rule 3 without a transaction: with the link up and nothing on it, a HOLD releases it at its tick - no frame
+// (nothing to cancel, no session), the haptic tick (6.2 step 5: "press until the haptic tick", so the handler lets go
+// before the stock long press), the drop, and the 120 s window from the tick. It is never owned (the stock long press
+// stays reachable). Kills a plain HOLD that does nothing, one that claims the press, and a release without its tick.
 static void test_plain_hold_releases_the_link_unowned(void)
 {
     auto rig = emptyRig();
@@ -1884,11 +1900,45 @@ static void test_plain_hold_releases_the_link_unowned(void)
     TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 3000), "the releasing tick is not owned");
     TEST_ASSERT_FALSE(rig->button(true, 6000));
     TEST_ASSERT_FALSE(rig->button(false, 6050));
-    const EffectLog want = {"drop"};
-    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "only the drop: no frame, no haptic");
+    const EffectLog want = {"haptic:tick", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "the tick, then the drop: no frame");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig->haptics.cues.size(), "one tick, at the HOLD tick");
+    TEST_ASSERT_EQUAL_UINT32(3000, rig->haptics.cues[0].atMs);
     TEST_ASSERT_TRUE(rig->takeSent().empty());
     TEST_ASSERT_TRUE(rig->engine->linkPolicyForTest().windowOpen());
     TEST_ASSERT_EQUAL_UINT32(3000 + RELEASE_WINDOW_MS, rig->engine->linkPolicyForTest().windowUntilMs());
+}
+
+// SPEC 6.2 step 5 / 3.4: every rule 3 release ticks exactly once at the HOLD tick, before its frames (a session-only
+// release: tick, SessionEnded, drop), while a HOLD that releases nothing stays silent. Rule 4 after a timer drop is the
+// discriminating case: hold() fires the expired admission deadline first (DROP_LINK, ADMISSION_TIMEOUT) and then finds no
+// link, so the drop is the timer's and no tick may play. Rule 1 (SUCCESS only) and rule 2 (nothing) are pinned by
+// test_commit_order_write_then_haptic_then_result and test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels.
+// Kills a tick for any DROP_LINK, a second tick from the cancel path, and a release without a tick.
+static void test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent(void)
+{
+    Rig rig(key("device_identity"), {&key("client_static")});
+    rig.establishFixtureSession();
+    rig.hold(rig.clock.ms + 100);
+    const EffectLog want = {"haptic:tick", "send:secure", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig.log == want, "session-only release: tick, SessionEnded, drop");
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().windowOpen());
+
+    // A new link inside the window (its admission deadline armed), never admitted; the HOLD comes after the deadline.
+    const uint32_t at = rig.clock.ms + 1000;
+    rig.conn++;
+    rig.transport.up = true;
+    rig.linkDown = false;
+    rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION, at);
+    TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().admissionArmed());
+    rig.log.clear();
+    rig.haptics.cues.clear();
+    rig.button(true, at + ADMISSION_MS - HOLD_TICK_MS);
+    rig.button(true, at + ADMISSION_MS);
+    rig.button(false, at + ADMISSION_MS);
+    const EffectLog timer = {"drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig.log == timer, "the admission drop only: rule 4 plays nothing");
+    TEST_ASSERT_EQUAL_UINT32(0, rig.haptics.cues.size());
 }
 
 // ENR-2, same transaction: a press at WAITING_FOR_HOLD of transaction A, then a replacement B that is established before
@@ -2020,6 +2070,54 @@ static void test_short_device_id_begin_unavailable_no_draw(void)
     TEST_ASSERT_EQUAL_STRING("availability", rejectStageName(rig->engine->lastRejectStage()));
     TEST_ASSERT_EQUAL_INT(0, rig->entropy.draws);
     TEST_ASSERT_FALSE(rig->engine->transactionForTest().active());
+}
+
+// A Begin whose Challenge cannot be sent (linkUp() false: no BLE link, a drop pending, a full side queue) costs no
+// draw and no signature, as handleHello() does, and leaves a live transaction alone: no CANCELLED{REPLACED}, the same
+// transaction id. Bounds a Begin flood to the answers the link can carry. Kills a Begin that signs (draws) before the
+// link check or replaces the live transaction first.
+static void test_begin_with_link_down_draws_and_signs_nothing_live_transaction_kept(void)
+{
+    auto rig = emptyRig();
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[0].firstStep];
+    rig->transport.up = false;
+    rig->frame(begin.inputFrame, 1000);
+    TEST_ASSERT_TRUE(rig->takeSent().empty());
+    TEST_ASSERT_EQUAL_STRING("link_down", rejectStageName(rig->engine->lastRejectStage()));
+    TEST_ASSERT_EQUAL_INT(0, rig->entropy.draws);
+    TEST_ASSERT_FALSE(rig->engine->transactionForTest().active());
+
+    rig->transport.up = true;
+    rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig->frame(begin.inputFrame, 2000);
+    expectBytes(rig->takeSent().at(0), V1_OUTPUTS[begin.firstOutput].frame, "Challenge with the link up");
+    const int draws = rig->entropy.draws;
+    rig->transport.up = false;
+    rig->frame(begin.inputFrame, 3000);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(draws, rig->entropy.draws, "a replacing Begin drew with the link down");
+    TEST_ASSERT_TRUE(rig->engine->transactionForTest().active());
+    TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, rig->engine->transactionForTest().id());
+    TEST_ASSERT_TRUE(rig->takeSent().empty());
+}
+
+// SPEC 7.4 cooldown across the 32-bit wrap: poll() ends an expired cooldown, so a Begin long afterwards whose instant has
+// wrapped back inside [s, s + 60 000) of the old start (here s = 0, the Begin at 10) is not refused. Without the expiry
+// in poll() only the next query clears it, and a query 2^32 ms later reads it as running again. Kills a cooldown that
+// expires lazily only.
+static void test_cooldown_expired_by_poll_survives_the_millis_wrap(void)
+{
+    auto rig = emptyRig();
+    for (uint32_t i = 0; i < ENROLL_COOLDOWN_FAILURES; i++)
+        rig->engine->cooldownForTest().recordFailure(0);
+    rig->engine->poll(ENROLL_COOLDOWN_MS - 1, false, 0);
+    TEST_ASSERT_EQUAL_UINT32(1, rig->engine->cooldownForTest().remainingMs(ENROLL_COOLDOWN_MS - 1)); // still running
+    rig->engine->poll(ENROLL_COOLDOWN_MS, false, 0);
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[0].firstStep];
+    rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig->frame(begin.inputFrame, 10); // 2^32 + 10 ms after the start
+    expectBytes(rig->takeSent().at(0), V1_OUTPUTS[begin.firstOutput].frame, "Challenge, not RATE_LIMITED");
 }
 
 // Draw order per Begin: random(4) transaction_id big-endian, redrawn while 0, then random(16) device_nonce; the
@@ -2186,7 +2284,7 @@ void setup()
     RUN_TEST(test_preSession_rows_byteExact_at_fixture_stage);
     RUN_TEST(test_v0_frame_with_bad_field_length_refused_at_version_not_field_length);
     RUN_TEST(test_getAuthorizationStatus_not_exempt_from_version_check);
-    RUN_TEST(test_received_error_frame_never_answered);
+    RUN_TEST(test_received_error_frame_answered_unsupported_message_after_version);
     RUN_TEST(test_capabilities_ble_only_on_ble_byteExact);
     RUN_TEST(test_handshake_v1_transcripts_labels_and_keys_byteExact);
     RUN_TEST(test_v0_label_check_device_signature_does_not_verify);
@@ -2217,10 +2315,13 @@ void setup()
     RUN_TEST(test_ownership_commit_press_owned_until_release_4s);
     RUN_TEST(test_ownership_none_and_challenged_not_owned_plain_hold_not_owned);
     RUN_TEST(test_plain_hold_releases_the_link_unowned);
+    RUN_TEST(test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent);
     RUN_TEST(test_press_edge_on_replaced_transaction_never_commits_the_new_one);
     RUN_TEST(test_rule3_with_live_session_sessionEnded_before_drop);
     RUN_TEST(test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels);
     RUN_TEST(test_short_device_id_begin_unavailable_no_draw);
+    RUN_TEST(test_begin_with_link_down_draws_and_signs_nothing_live_transaction_kept);
+    RUN_TEST(test_cooldown_expired_by_poll_survives_the_millis_wrap);
     RUN_TEST(test_begin_redraws_zero_transaction_id);
     RUN_TEST(test_tick_after_transaction_deadline_commits_nothing);
     RUN_TEST(test_button_deadline_waits_for_queued_proof);

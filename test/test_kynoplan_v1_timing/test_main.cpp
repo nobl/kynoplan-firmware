@@ -136,7 +136,6 @@ class MemStorage : public EnrollmentStorage
 struct TraceClock : Clock {
     uint32_t nowMs() override { return Time::getMillis(); }
     uint32_t monotonicMs() override { return (uint32_t)Time::getMillisMonotonic(); }
-    uint32_t uptimeS() override { return 1; }
     uint32_t unixTimeS() override { return 0; }
 };
 
@@ -219,7 +218,7 @@ struct Device {
         TEST_ASSERT_EQUAL_UINT32(32, idPriv.size);
         TEST_ASSERT_EQUAL_UINT32(PUBLIC_KEY_BYTES, idPub.size);
         TEST_ASSERT_EQUAL_UINT32(PUBLIC_KEY_BYTES, clientPub.size);
-        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
+        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load());
         TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(idPriv.data, idPub.data));
         EnrollmentSlot slot = {};
         memcpy(slot.clientPublicKey, clientPub.data, PUBLIC_KEY_BYTES);

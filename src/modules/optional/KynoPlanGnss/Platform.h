@@ -16,7 +16,6 @@ struct Clock {
     virtual ~Clock() {}
     virtual uint32_t nowMs() = 0;       // Time::getMillis(); deadlines are compared with Throttle::deadlinePassedAt()
     virtual uint32_t monotonicMs() = 0; // (uint32_t)Time::getMillisMonotonic()
-    virtual uint32_t uptimeS() = 0;     // EnrollmentStore::load()/tick() argument, unused since store VERSION 2
     virtual uint32_t unixTimeS() = 0;   // 0 if unknown
 };
 

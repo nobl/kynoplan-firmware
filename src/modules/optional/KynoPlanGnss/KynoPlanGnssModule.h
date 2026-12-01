@@ -9,6 +9,7 @@
 #include "KynoPlanGnssHooks.h"
 #include "LinkControl.h"
 #include "NmeaEpochAssembler.h"
+#include "PacketStash.h"
 #include "PhoneSideQueue.h"
 #include "Platform.h"
 #include "ProtocolEngine.h"
@@ -22,9 +23,8 @@
 #define KYNOPLAN_GNSS_DIAG 0
 #endif
 
-// Device glue for ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): the BLE task only copies port-300 frames into the
-// mailbox; runOnce() and the GPS and button hooks (main loop) do the rest. Responses go to the BLE PhoneAPI only,
-// through the side queue it pulls after the shared toPhoneQueue.
+// Device glue for ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): the BLE task only copies port-300 frames in and takes
+// queued answers out; the main loop does the rest. Answers reach the BLE PhoneAPI only, after the shared toPhoneQueue.
 class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThread
 {
   public:
@@ -75,6 +75,9 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     static void (*physicalDropForTest_)();
     // The BLE stack linkControl() reads peer addresses and bonds from (null: none, every link unresolved).
     static kynoplan::BleBondAccess *bondAccessForTest_;
+    // packetPool exhausted for the side-queue packets sendFrame() allocates.
+    static bool phonePoolDryForTest_;
+    size_t phonePacketsHeldForTest() const { return phonePackets.held(); }
     bool dropPendingForTest() const { return dropPending.load(); }
     bool linkDroppedForTest() const { return linkDropped(); }
     uint32_t staleDropsForTest() const { return staleDrops; }
@@ -100,7 +103,6 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
         explicit Adapters(KynoPlanGnssModule &m) : module(m) {}
         uint32_t nowMs() override;
         uint32_t monotonicMs() override;
-        uint32_t uptimeS() override;
         uint32_t unixTimeS() override;
         bool random(uint8_t *out, size_t n) override;
         bool ephemeralKeyPair(uint8_t priv[32], uint8_t pub[65]) override;
@@ -131,6 +133,9 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     uint32_t serviceDrop(uint32_t nowMs);
     // Disconnects the requested connection, only if it is still the live one (checked under linkLock).
     void dropBleLink();
+    // Main loop: at least n packets for takeForPhone() (false: packetPool dry), and their release.
+    bool fillPhonePackets(size_t n);
+    void releasePhonePackets();
     // One queued frame, judged against the link it arrived on, at its ingress instant. False: the mailbox was empty.
     bool handleOneFrame();
     void syncLink();
@@ -158,6 +163,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     kynoplan::NmeaEpochAssembler assembler;
     kynoplan::IngressMailbox mailbox;
     kynoplan::PhoneSideQueue sideQueue;
+    kynoplan::PacketStash<meshtastic_MeshPacket, kynoplan::PHONE_SIDE_QUEUE_SLOTS> phonePackets;
     kynoplan::IngressMailbox::Frame rxFrame = {}; // main-loop scratch for the frame being processed
 
     bool markersOk = false;
@@ -180,6 +186,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     std::atomic<uint32_t> linkGen{0}; // bumped on every link event: ends sessions (SPEC 5)
     std::atomic<uint32_t> connGen{0}; // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
     uint32_t processedLinkGen = 0;    // main loop: what the engine has been told about
+    bool lastOwned = false;           // the engine's answer to the previous button sample
     uint32_t processedConnGen = 0;
     bool processedPhysUp = false; // main loop: the engine's connection is physically up, with processedPeer
     kynoplan::BleAddress processedPeer;

@@ -32,6 +32,7 @@ cat >"$MANIFEST" <<EOF
 test_fixture_declared	writes=nodes.proto	fixture: writes exactly what it declares
 test_fixture_undeclared	writes=nodes.proto	fixture: declares one file and writes two
 test_fixture_missing	writes=warm.dat	fixture: declares a write it never makes
+test_fixture_perenv	writes=nodes.proto writes@envx=warm.dat	fixture: another footprint in env envx
 EOF
 
 # Stand-in for a suite binary. Writes the files named in FIXTURE_WRITES into its own $HOME, and
@@ -55,7 +56,7 @@ FAILURES=0
 
 # Run one fixture through the real wrapper and compare the verdict it recorded.
 expect_verdict() {
-	local label="$1" suite="$2" writes="$3" want="$4"
+	local label="$1" suite="$2" writes="$3" want="$4" program="${5:-$FAKE}"
 	local state_dir="$WORK/state-$suite"
 	local summary="$state_dir/summary.tsv"
 	rm -rf "$state_dir"
@@ -65,7 +66,7 @@ expect_verdict() {
 		MESHTASTIC_TEST_STATE_DIR="$state_dir" \
 		MESHTASTIC_TEST_STATE_SUMMARY="$summary" \
 		MESHTASTIC_TEST_STATE_MANIFEST="$MANIFEST" \
-		"$SCRIPT_DIR/pio-test-isolate.sh" "$FAKE" >/dev/null 2>&1
+		"$SCRIPT_DIR/pio-test-isolate.sh" "$program" >/dev/null 2>&1
 
 	local got
 	got="$(awk -F'\t' -v s="$suite" '$1 == s { print $3; exit }' "$summary" 2>/dev/null)"
@@ -83,6 +84,14 @@ expect_verdict "writes nothing" test_fixture_clean "" CLEAN
 expect_verdict "writes what it declares" test_fixture_declared "nodes.proto" CLEAN
 expect_verdict "writes something undeclared" test_fixture_undeclared "nodes.proto warm.dat" DIRTY
 expect_verdict "declares a write it skips" test_fixture_missing "" MISSING
+
+# writes@<env>= replaces writes= when the program sits in that env's build dir, and only there.
+mkdir -p "$WORK/envx"
+cp "$FAKE" "$WORK/envx/meshtasticd"
+expect_verdict "other env: the default writes" test_fixture_perenv "nodes.proto" CLEAN
+expect_verdict "per-env writes in their env" test_fixture_perenv "warm.dat" CLEAN "$WORK/envx/meshtasticd"
+expect_verdict "per-env writes replace the default" test_fixture_perenv "nodes.proto warm.dat" DIRTY "$WORK/envx/meshtasticd"
+expect_verdict "per-env declared write skipped" test_fixture_perenv "" MISSING "$WORK/envx/meshtasticd"
 
 # Survivor axis. Stands in for a suite that ends on a bare UNITY_END(): it prints its Unity line and
 # returns, but leaves a process running inside the sandbox $HOME, exactly as the runtime's loop()

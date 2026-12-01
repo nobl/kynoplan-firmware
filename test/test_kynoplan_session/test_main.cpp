@@ -14,7 +14,7 @@
 //    the range [0x00010000, 0x00010000], request_id echoed, before the body or a field length is looked at (v0's
 //    version 1 too); an undecodable frame gets Error{MALFORMED} with request_id 0, a decoded frame with a bad field
 //    length gets it with its own request_id; no body, a reserved v0 enrollment number (14-17, 22) or a device->client
-//    body gets UNSUPPORTED_MESSAGE at stage body, a received Error gets nothing; a secure frame without a session is
+//    body (a received Error included) gets UNSUPPORTED_MESSAGE at stage body; a secure frame without a session is
 //    dropped silently; nothing is ever sent unprompted outside a session (no handshake expiry message; the session
 //    timeout's only frame is SessionEnded{IDLE}, sealed in that session before its teardown, SPEC 8.8). Unhealthy
 //    (begin() failed or never ran) or REBROADCAST_MODE refuse Hello, Auth, EnrollBegin and EnrollProof with
@@ -29,8 +29,8 @@
 //    undecodable frame (MALFORMED, request_id 0);
 //  - poll() asks for 10 s when nothing is due (the EnrollmentStore tick step, no 1 Hz idle wake), otherwise the nearest
 //    handshake or session deadline;
-//  - SPEC 7.1 / 7.4 handshake throttles, per BLE connection: the rate limits are checked before the point validation, so
-//    an invalid-point Hello inside the spacing or after three failures is RATE_LIMITED unvalidated; a malformed Hello
+//  - SPEC 7.1 / 7.4 handshake throttles, per BLE connection: the point validation (6.4.2 step 6) comes before the rate
+//    limits, so an invalid-point Hello inside the spacing or after three failures is MALFORMED; a malformed Hello
 //    (missing or wrong-length field, invalid point) gets MALFORMED and changes nothing, not even the 2 s spacing (7.1 /
 //    10.4: the spacing runs from the accepted Hello; the phase-4 invalid-point spacing is reverted) and is not counted;
 //    the 2 s spacing is measured from the last challenged Hello, so no idle time (2^31 ms and more) leaves it stuck; a
@@ -69,7 +69,7 @@
 // VERSION_UNSUPPORTED without its range; GetAuthorizationStatus re-exempted from the version check; the field-length
 // check moved before the version (a v0 client then gets MALFORMED instead of the range); a reserved v0 enrollment body
 // treated as known; an enrollment request that stores, counts a failure or disturbs a session or handshake before a
-// transaction exists; the request_id of a garbled frame echoed; an Error answered (ping-pong); a
+// transaction exists; the request_id of a garbled frame echoed; an Error sent to the device left unanswered; a
 // malformed or rate-limited Hello moving the throttle or killing the pending handshake, an invalid-point Hello starting
 // the spacing again or counted as a failure (three bad points would lock the connection); the 2 s window off by one or
 // without retry_after_ms; a superseded Hello counted (three retries would lock the connection); a config restart
@@ -162,7 +162,6 @@ struct FakeClock : Clock {
     uint32_t ms = T0;
     uint32_t nowMs() override { return ms; }
     uint32_t monotonicMs() override { return ms; }
-    uint32_t uptimeS() override { return 100; }
     uint32_t unixTimeS() override { return 0; }
 };
 
@@ -269,7 +268,7 @@ void freshRig(bool begin = true)
 {
     rig.reset(new Rig());
     rig->device.generate();
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, rig->store.load(100));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, rig->store.load());
     TEST_ASSERT_EQUAL(EnrollResult::OK, rig->store.setIdentity(rig->device.priv, rig->device.pub));
     if (begin)
         TEST_ASSERT_TRUE(rig->engine.begin());
@@ -866,8 +865,8 @@ static void test_undecodable_frame_malformed_with_request_id_0_bad_length_echoes
 }
 
 // 6.4.2 step 4: no body, a reserved v0 enrollment number (14-17, 22: nanopb skips it, so no body) or a device ->
-// client body is UNSUPPORTED_MESSAGE at stage body, request_id echoed.
-static void test_unknown_reserved_and_device_to_client_bodies_unsupported_received_error_ignored(void)
+// client body, Error included (6.4.1), is UNSUPPORTED_MESSAGE at stage body, request_id echoed.
+static void test_unknown_reserved_and_device_to_client_bodies_unsupported(void)
 {
     feed(encode(frameOf(0, 41)));
     expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE, 41);
@@ -890,7 +889,8 @@ static void test_unknown_reserved_and_device_to_client_bodies_unsupported_receiv
     Frame e = frameOf(kynoplan_gnss_v1_Frame_error_tag, 43);
     e.body.error.code = kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE;
     feed(encode(e));
-    expectNothingSent();
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE, 43);
+    TEST_ASSERT_EQUAL_STRING("body", stage());
 }
 
 static void test_secure_frame_without_session_dropped_silently(void)
@@ -1784,10 +1784,11 @@ static void test_hello_spacing_not_stuck_after_2_31_ms_idle(void)
     expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 3, HELLO_MIN_INTERVAL_MS - 1);
 }
 
-// SPEC 7.4/7.5: the Hello rate limits come before the point validation: inside the 2 s spacing and after three failures
-// an invalid-point Hello gets RATE_LIMITED (stage rate_limit) unvalidated, exactly as a valid one would, and leaves the
-// pending handshake alone.
-static void test_hello_rate_limits_checked_before_point_validation(void)
+// SPEC 6.4.2 step 6 before step 7, 7.1: point validation is part of a well-formed Hello, so it comes before the rate
+// limits. Inside the 2 s spacing and after three failures an invalid-point Hello gets MALFORMED (stage validate_point),
+// leaves the pending handshake alone and moves no throttle: a valid Hello right after it still gets the spacing's exact
+// remaining wait. Kills the earlier throttles-first order (RATE_LIMITED for an off-curve point).
+static void test_hello_point_validated_before_the_rate_limits(void)
 {
     PeerClient cl, bad;
     enroll(cl.key);
@@ -1801,22 +1802,25 @@ static void test_hello_rate_limits_checked_before_point_validation(void)
     hello(cl, 1);
     advance(1);
     feed(offCurve);
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 7, HELLO_MIN_INTERVAL_MS - 1);
-    TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
-    TEST_ASSERT_TRUE(rig->engine.handshakePending());
-
-    advance(HELLO_MIN_INTERVAL_MS);
-    feed(offCurve); // outside the limits the point is validated
     expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
     TEST_ASSERT_EQUAL_STRING("validate_point", stage());
+    TEST_ASSERT_TRUE(rig->engine.handshakePending());
+    feed(helloFrame(cl, 8));
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 8, HELLO_MIN_INTERVAL_MS - 1);
+    TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
+
+    advance(HELLO_MIN_INTERVAL_MS);
     for (int i = 0; i < 3; i++) {
         hello(cl, 10 + i);
         failOnce(cl, 20 + i);
         advance(HELLO_MIN_INTERVAL_MS);
     }
     feed(offCurve);
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 7, 0);
-    TEST_ASSERT_EQUAL_STRING("rate_limit", stage());
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 7);
+    TEST_ASSERT_EQUAL_STRING("validate_point", stage());
+    TEST_ASSERT_EQUAL_UINT32(3, rig->engine.helloFailuresForTest());
+    feed(helloFrame(cl, 9));
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, 9, 0);
 }
 
 // SPEC 7.1 / 10.4: the 2 s spacing runs from the accepted ClientHello only. A Hello whose point fails validation gets
@@ -1880,7 +1884,7 @@ void setup()
     RUN_TEST(test_getAuthorizationStatus_reports_slots_device_id_lockout_and_session);
     RUN_TEST(test_version_rule_every_request_but_getCapabilities_needs_v1_0_and_gets_the_range);
     RUN_TEST(test_undecodable_frame_malformed_with_request_id_0_bad_length_echoes_it);
-    RUN_TEST(test_unknown_reserved_and_device_to_client_bodies_unsupported_received_error_ignored);
+    RUN_TEST(test_unknown_reserved_and_device_to_client_bodies_unsupported);
     RUN_TEST(test_secure_frame_without_session_dropped_silently);
     RUN_TEST(test_timers_send_only_sessionEnded_idle_in_the_session);
     RUN_TEST(test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gnss_allows);
@@ -1919,7 +1923,7 @@ void setup()
     RUN_TEST(test_oversize_secure_frame_in_session_dropped_silently_and_counted);
     RUN_TEST(test_oversize_enrollment_field_malformed_at_decode_or_field_length_nothing_counted);
     RUN_TEST(test_hello_spacing_not_stuck_after_2_31_ms_idle);
-    RUN_TEST(test_hello_rate_limits_checked_before_point_validation);
+    RUN_TEST(test_hello_point_validated_before_the_rate_limits);
     RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }

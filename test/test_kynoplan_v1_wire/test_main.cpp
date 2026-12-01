@@ -977,7 +977,6 @@ struct FixedClock : Clock {
     uint32_t ms = 1000;
     uint32_t nowMs() override { return ms; }
     uint32_t monotonicMs() override { return ms; }
-    uint32_t uptimeS() override { return 1; }
     uint32_t unixTimeS() override { return 0; }
 };
 
@@ -1056,7 +1055,7 @@ struct Device {
     Device()
     {
         const KpV1MirrorTestKey &id = testKey("device_identity");
-        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
+        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load());
         TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
         EnrollmentSlot slot = {};
         memcpy(slot.clientPublicKey, pubOf("client_static"), PUBLIC_KEY_BYTES);
@@ -1549,7 +1548,6 @@ void setTraceTime(uint32_t tMs)
 struct TraceClock : Clock {
     uint32_t nowMs() override { return Time::getMillis(); }
     uint32_t monotonicMs() override { return (uint32_t)Time::getMillisMonotonic(); }
-    uint32_t uptimeS() override { return 1; }
     uint32_t unixTimeS() override { return 0; }
 };
 
@@ -1621,7 +1619,7 @@ struct TraceDevice {
     TraceDevice()
     {
         const KpV1MirrorTestKey &id = testKey("device_identity");
-        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load(1));
+        TEST_ASSERT_EQUAL(LoadStatus::MISSING, store.load());
         TEST_ASSERT_EQUAL(EnrollResult::OK, store.setIdentity(id.privateScalar.data, id.publicKey.data));
         EnrollmentSlot slot = {};
         memcpy(slot.clientPublicKey, pubOf("client_static"), PUBLIC_KEY_BYTES);

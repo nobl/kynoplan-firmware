@@ -49,7 +49,7 @@ class EnrollTransaction
     State state() const { return state_; }
     bool active() const { return state_ != State::NONE; }
     bool established() const { return state_ == State::WAITING_FOR_HOLD; }
-    // Changes at every start and end: a press-edge snapshot names one transaction (ENR-2), never a replacement.
+    // Changes at every start and end: a press-edge snapshot names one transaction, never a replacement.
     uint32_t generation() const { return generation_; }
     uint32_t id() const { return id_; }
     uint8_t mode() const { return mode_; }

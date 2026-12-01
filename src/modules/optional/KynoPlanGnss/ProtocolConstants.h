@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Every number of KynoPlan GNSS contract v1.0 (kynoplan-protocol SPEC.md, tag contract-v1.0.2) with its section.
+// Every number of KynoPlan GNSS contract v1 (kynoplan-protocol SPEC.md at the tag proto/VENDORED.txt pins) with its section.
 // Values marked "default" are firmware choices for points the SPEC leaves open, not contract numbers.
 namespace kynoplan
 {
@@ -89,7 +89,7 @@ constexpr uint32_t SAMPLE_EXPIRY_MS = 1500;    // older at encryption: dropped a
 constexpr uint32_t CLIENT_STALE_AGE_MS = 2000; // 9.3 client rule; the device never sends an age above the expiry
 static_assert(SAMPLE_EXPIRY_MS < CLIENT_STALE_AGE_MS, "9.3: a handed-off sample is never stale");
 constexpr uint32_t RECEIVER_SILENT_MS = 3000; // more than this without an epoch: SILENT
-constexpr size_t MEDIAN_INTERVAL_EPOCHS = 15; // 9.5 (v0.1.3): median over the last 15 epochs of the stream
+constexpr size_t MEDIAN_INTERVAL_EPOCHS = 15; // 9.5: median over the last 15 epochs of the stream
 constexpr uint32_t MS_PER_DAY = 86400000;     // utcTodMs deltas are taken modulo one day (midnight)
 
 } // namespace kynoplan

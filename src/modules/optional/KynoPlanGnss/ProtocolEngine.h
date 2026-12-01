@@ -25,11 +25,8 @@ namespace kynoplan
 // 4.3 X1 Capabilities for the given availability.
 void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &out);
 
-// SPEC 3.6-3.8, 4-9, 12: pre-session requests, the BLE enrollment transaction with its HOLD (6.2-6.4), the throttled
-// handshake, one session and its stream; main loop.
-// Draws per ClientHello: random(4) session_id (big-endian, redrawn while 0 or live), random(16) nonce, ephemeralKeyPair().
-// Draws per accepted EnrollBegin: random(4) transaction_id (big-endian, redrawn while 0), random(16) device_nonce; a
-// refused Begin draws nothing.
+// SPEC 3.6-3.8, 4-9, 12 on the main loop: pre-session requests, the BLE enrollment with its HOLD, the handshake, one
+// session and its stream. Draws per answered Hello / Begin: id (redrawn while 0), nonce, and the Hello's ephemeral key.
 class ProtocolEngine
 {
   public:
@@ -49,12 +46,8 @@ class ProtocolEngine
     // link; NEW_CONNECTION resets both Hello throttles (7.4), CONFIG_RESTART only the failure count.
     enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION, DISCONNECTED };
     void onLinkEvent(LinkEvent ev, uint32_t atMs);
-    // One user button sample (ButtonThread, main loop) at its instant. The press edge and the HOLD tick are LinkPolicy
-    // events (3.4 precedence): rule 1 commits, rule 2 ignores, rule 3 releases (CANCELLED, SessionEnded, drop), rule 4
-    // does nothing. True = the engine owns the button and nothing else may act on it: while a transaction is
-    // established, and a committing or cancelling press until its release. A plain HOLD is never owned (stock shutdown
-    // stays). Due deadlines fire first, only up to a queued frame's ingress instant, as in poll() (10.4); the glue
-    // handles the frames stamped at or before the sample first.
+    // One button sample at its instant, after the deadlines due then: the HOLD commits (rule 1), is ignored (2, 4) or
+    // releases with a tick (3). True: the engine owns the button (an established transaction, or a deciding press).
     bool onButton(bool pressed, uint32_t nowMs, bool frameQueued = false, uint32_t oldestIngressMs = 0);
     // The BLE link: peer identities for the handover window and the drop. nullptr: every peer unresolved, no drop.
     void setLinkControl(LinkControl *link) { linkControl_ = link; }
@@ -64,10 +57,8 @@ class ProtocolEngine
         applyFactoryReset();
         stream_.onEpoch(e, availability());
     }
-    // Timers (with the 3.4 admission and idle release), store tick, haptic signals, heartbeat, sample hand-off (9.6: phone
-    // queue empty) and expiry; ms until the next due time: at most 10000 idle, 250 while streaming, 20 (or the expiry, if
-    // nearer) while a sample is pending.
-    // Deadline timers fire only up to a queued frame's ingress instant (10.4); nowMs is read before the mailbox is.
+    // Timers (up to a queued frame's ingress instant, 10.4), store tick, signals, heartbeat and sample hand-off; ms until
+    // the next due time (at most 10000 idle, 250 streaming, 20 with a sample pending).
     uint32_t poll(uint32_t nowMs, bool frameQueued, uint32_t oldestIngressMs);
     // True from StartStream until StopStream or the session end (9.2: the receiver stays awake while streaming). The
     // glue kicks the GPS thread on its false -> true edge.
@@ -83,10 +74,8 @@ class ProtocolEngine
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen) { onFrame(data, len, connGen, clock_.nowMs()); }
     void onLinkEvent(LinkEvent ev) { onLinkEvent(ev, clock_.nowMs()); }
     uint32_t poll() { return poll(clock_.nowMs(), false, 0); }
-    // A session with the given keys as a successful ClientAuth of the enrolled keyId at atMs would start it (the same
-    // path: SessionEstablished at d2c counter 1, echoing requestId, and LinkPolicy's sessionEstablished). For synthetic
-    // fixture keys no handshake can derive, on connection connGen as that frame's. False: no such slot, or the link was
-    // dropped.
+    // The session a successful ClientAuth of keyId at atMs on connGen would start (same path), for fixture keys no
+    // handshake can derive. False: no such slot, or the link was dropped.
     bool establishSessionForTest(uint32_t sessionId, uint32_t version, const uint8_t kC2d[16], const uint8_t kD2c[16],
                                  const uint8_t keyId[KEY_ID_BYTES], uint32_t requestId, uint32_t connGen, uint32_t atMs);
     // StartStream (running) or StopStream accepted at atMs without their StreamStatus (the fixture's abstract stream
@@ -155,7 +144,7 @@ class ProtocolEngine
     // The transaction's state and generation, when they changed since LinkPolicy last heard them.
     void syncTransaction(uint32_t now);
     // A session that ended without a release (EndSession, own-key revoke, counter limit, 3 failures): arms the idle
-    // release. A factory reset clears LinkPolicy's session first, so it arms nothing (3.4 (a), contract #46).
+    // release. A factory reset clears LinkPolicy's session first, so it arms nothing (3.4 (a) is exhaustive).
     void syncSession(uint32_t now);
     // StartStream / StopStream accepted: the stream's running state for rule 2.
     void streamChanged(uint32_t now);
@@ -180,7 +169,7 @@ class ProtocolEngine
     void expireTransaction(uint32_t now);
     // Plaintext push (request_id 0) EnrollStatus{CANCELLED, reason} of the live transaction, which then ends.
     void cancelTransaction(kynoplan_gnss_v1_CancelReason reason);
-    // 3.4 rule 1: 6.3 re-check, durable write, success haptic, then EnrollResult (ENR-3).
+    // 3.4 rule 1: 6.3 re-check, durable write, success haptic, then EnrollResult.
     void commitHold(uint32_t now);
     // Push (request_id 0) EnrollResult{ok = false, error} of the live transaction, which then ends; plays FAILURE.
     void failHold(kynoplan_gnss_v1_ErrorCode code, uint32_t now);

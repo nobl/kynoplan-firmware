@@ -15,7 +15,7 @@ namespace kynoplan
 
 constexpr size_t INGRESS_MAILBOX_SLOTS = 4;
 
-// Frames handed from the BLE task (MeshModule::handleReceived) to the main loop: a copy only, nothing decoded there.
+// Frames handed from the BLE task (the MeshService::handleToRadio() client-frame tap) to the main loop: a copy only.
 // When full the newest frame is dropped; the client times out and retries (SPEC 3.7).
 class IngressMailbox
 {

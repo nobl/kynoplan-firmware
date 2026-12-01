@@ -51,7 +51,7 @@ uint32_t remainingUntil(uint32_t now, uint32_t deadline)
 }
 
 #if KYNOPLAN_GNSS_DIAG
-// PRIV-1: the diagnostics name states, reasons and stages only; never a hardware id, U, IRK, key, label or address.
+// The diagnostics name states, reasons and stages only; never a hardware id, U, IRK, key, label or address.
 const char *actionName(LinkAction::Kind k)
 {
     switch (k) {
@@ -143,7 +143,7 @@ bool ProtocolEngine::begin()
     loadRetryAtMs_ = clock_.nowMs() + loadRetryDelayMs_; // when poll() retries a READ_ERROR below
     if (!crypto::selfTest())
         return false;
-    LoadStatus st = store_.load(clock_.uptimeS());
+    LoadStatus st = store_.load();
     if ((st != LoadStatus::OK && st != LoadStatus::MISSING) || !store_.available())
         return false;
     uint8_t priv[crypto::P256_SCALAR_LEN];
@@ -251,10 +251,8 @@ void ProtocolEngine::applyLink(const LinkActions &actions)
 #endif
         switch (a.kind) {
         case LinkAction::Kind::CANCEL_TRANSACTION:
-            if (txn_.active()) {
-                signals_.cue(HapticCue::TICK);
+            if (txn_.active())
                 cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON); // push, not counted
-            }
             break;
         case LinkAction::Kind::SESSION_ENDED:
             if (live_)
@@ -356,6 +354,7 @@ void ProtocolEngine::endSessionWith(kynoplan_gnss_v1_SessionEndReason reason)
 void ProtocolEngine::expireTimers(uint32_t now)
 {
     expireTransaction(now);
+    (void)cooldown_.remainingMs(now); // ends an expired cooldown before its elapsed time can wrap (49.7 days)
     if (pending_.active && Throttle::deadlinePassedAt(now, pending_.expiresAtMs)) {
         helloFailures_++; // SPEC 5: an expired handshake counts as a failure
         discardPending();
@@ -412,6 +411,15 @@ static bool holdCancels(const LinkActions &a)
     return false;
 }
 
+// Rule 3; a drop that expire() added before rule 4 has another reason.
+static bool holdReleases(const LinkActions &a)
+{
+    for (uint8_t i = 0; i < a.count; i++)
+        if (a.items[i].kind == LinkAction::Kind::DROP_LINK && a.items[i].why == LinkAction::Why::RELEASED_BY_BUTTON)
+            return true;
+    return false;
+}
+
 bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
 {
     applyFactoryReset();
@@ -422,7 +430,7 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint
     syncTransaction(now);
     const Gesture::Event ev = arbiter_.sample(pressed, now, txn_.established());
     if (ev == Gesture::Event::PRESS) {
-        applyLink(policy_.press(now)); // the transaction rules use this edge (3.4, ENR-2)
+        applyLink(policy_.press(now)); // the transaction rules use this edge (3.4: the HOLD follows establishment)
     } else if (ev == Gesture::Event::TICK) {
         PeerIdentity peer; // the released peer, read from the link's bond at the HOLD
         if (policy_.linkUp() && linkControl_ && !linkControl_->bondedIdentityNow(peer))
@@ -435,7 +443,9 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint
         } else {
             if (holdCancels(a) && txn_.active())
                 arbiter_.claim(); // the cancelling press stays owned to its release
-            applyLink(a);         // rule 2 and rule 4 do nothing and signal nothing (Q8); rule 3 releases
+            if (holdReleases(a))
+                signals_.cue(HapticCue::TICK); // 6.2 step 5: the handler lets go at the tick
+            applyLink(a);                      // rules 2 and 4 do nothing and signal nothing
         }
     }
     syncTransaction(now);
@@ -499,7 +509,7 @@ void ProtocolEngine::commitHold(uint32_t now)
     slot.labelLen = (uint8_t)txn_.labelLen();
     slot.flags = SLOT_FLAG_USED;
     slot.enrolledUnixS = clock_.unixTimeS();
-    const EnrollResult res = store_.addSlot(slot, false); // ENR-3: atomic, flushed and read back before anything else
+    const EnrollResult res = store_.addSlot(slot, false); // atomic, flushed and read back before any signal or Result
     crypto::secureWipe(&slot, sizeof(slot));
     if (res != EnrollResult::OK) {
         failHold(res == EnrollResult::ERROR_KEY_ID_COLLISION ? kynoplan_gnss_v1_ErrorCode_ERROR_KEY_ID_COLLISION
@@ -532,7 +542,7 @@ uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIng
     // A queued frame is judged at its arrival: no timer may fire past it first, LinkPolicy's included.
     const uint32_t horizon = timerHorizon(now, frameQueued, oldestIngressMs);
     expireTimers(horizon);
-    store_.tick(clock_.uptimeS());
+    store_.tick();
     uint32_t next = signals_.update(now);
     next = next < POLL_IDLE_MS ? next : POLL_IDLE_MS;
     next = retryIn < next ? retryIn : next;
@@ -617,8 +627,6 @@ void ProtocolEngine::handlePlain(uint32_t now)
 {
     const uint32_t rid = rx_.request_id;
     const pb_size_t body = rx_.which_body;
-    if (body == kynoplan_gnss_v1_Frame_error_tag)
-        return; // never answered, so two peers cannot ping-pong errors
     if (body != kynoplan_gnss_v1_Frame_get_capabilities_tag &&
         (rx_.protocol_version < PROTOCOL_VERSION_MIN || rx_.protocol_version > PROTOCOL_VERSION_MAX)) {
         stage_ = RejectStage::VERSION;
@@ -706,7 +714,7 @@ void ProtocolEngine::handleBegin(uint32_t now)
     const uint32_t rid = rx_.request_id;
     const kynoplan_gnss_v1_EnrollBegin &b = rx_.body.enroll_begin;
     uint8_t hwid[HARDWARE_ID_BYTES];
-    if (!transport_.hardwareId(hwid)) { // Q6: a device_id shorter than 8 bytes cannot be bound into U
+    if (!transport_.hardwareId(hwid)) { // a device_id shorter than 8 bytes cannot be bound into U (6.4.3)
         stage_ = RejectStage::AVAILABILITY;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
         return;
@@ -735,6 +743,11 @@ void ProtocolEngine::handleBegin(uint32_t now)
     if (refuse != kynoplan_gnss_v1_ErrorCode_ERROR_NONE) {
         stage_ = RejectStage::MODE_PRECONDITION;
         sendError(rid, refuse);
+        return;
+    }
+    if (!transport_.linkUp()) { // the Challenge could not be sent: no draw or sign, a live transaction stays
+        crypto::secureWipe(hwid, sizeof(hwid));
+        stage_ = RejectStage::LINK_DOWN;
         return;
     }
     if (txn_.active()) // replacement, not counted: CANCELLED{REPLACED} for the old one before the new Challenge
@@ -842,27 +855,29 @@ void ProtocolEngine::handleHello(uint32_t now)
 {
     const uint32_t rid = rx_.request_id;
     const kynoplan_gnss_v1_ClientHello &hello = rx_.body.client_hello;
-    // 7.1 exception, before every answer: a Hello naming the released key_id terminates the link, no DeviceChallenge,
-    // no Error, nothing counted or spaced.
-    if (hello.key_id.size == KEY_ID_BYTES) {
-        applyLink(policy_.clientHello(now, hello.key_id.bytes));
-        if (linkDropped_) {
-            stage_ = RejectStage::LINK_DOWN;
-            return;
-        }
-    }
-    if (!acceptsAuthRequests()) {
-        stage_ = RejectStage::AVAILABILITY;
-        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
-        return;
-    }
     if (hello.key_id.size != KEY_ID_BYTES || hello.client_ephemeral_key.size != PUBLIC_KEY_BYTES ||
         hello.client_nonce.size != NONCE_BYTES) {
         stage_ = RejectStage::FIELD_LENGTH;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
     }
-    // The throttles come before the point validation; a refused point is no accepted Hello, so no spacing (7.1, 10.4).
+    // 6.4.2 step 6, before the released-key exception (well-formed Hellos only) and the throttles.
+    if (!crypto::p256PublicKeyValid(hello.client_ephemeral_key.bytes, PUBLIC_KEY_BYTES)) {
+        stage_ = RejectStage::VALIDATE_POINT;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
+        return;
+    }
+    // 7.1 exception for a well-formed Hello: the released key_id terminates the link, nothing answered, counted or spaced.
+    applyLink(policy_.clientHello(now, hello.key_id.bytes));
+    if (linkDropped_) {
+        stage_ = RejectStage::LINK_DOWN;
+        return;
+    }
+    if (!acceptsAuthRequests()) {
+        stage_ = RejectStage::AVAILABILITY;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
+        return;
+    }
     if (helloFailures_ >= HANDSHAKE_FAILURES_MAX) {
         stage_ = RejectStage::RATE_LIMIT;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED); // no retry_after_ms: reconnect required (7.4)
@@ -873,13 +888,8 @@ void ProtocolEngine::handleHello(uint32_t now)
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, HELLO_MIN_INTERVAL_MS - (now - helloAtMs_));
         return;
     }
-    if (!transport_.linkUp()) { // the challenge could not be sent: no point validation, key generation or sign for it
+    if (!transport_.linkUp()) { // the challenge could not be sent: no key generation or sign for it
         stage_ = RejectStage::LINK_DOWN;
-        return;
-    }
-    if (!crypto::p256PublicKeyValid(hello.client_ephemeral_key.bytes, PUBLIC_KEY_BYTES)) {
-        stage_ = RejectStage::VALIDATE_POINT;
-        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
     }
 

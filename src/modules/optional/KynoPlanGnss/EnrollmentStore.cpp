@@ -282,7 +282,7 @@ LoadStatus EnrollmentStore::migrateV1(const uint8_t *raw, size_t n)
     memcpy(&old, raw, sizeof(old));
     const bool intact = crc32Buffer(&old, offsetof(DiskImageV1, crc)) == old.crc;
     if (intact) {
-        // D1: only the identity carries over; the v0 slots and the persistent counter are dropped.
+        // Only the identity carries over; the v0 slots and the persistent counter are dropped.
         st_.hasIdentity = old.hasIdentity ? 1 : 0;
         memcpy(st_.identityPriv, old.identityPriv, sizeof(st_.identityPriv));
         memcpy(st_.identityPub, old.identityPub, sizeof(st_.identityPub));
@@ -300,7 +300,7 @@ LoadStatus EnrollmentStore::migrateV1(const uint8_t *raw, size_t n)
     return LoadStatus::OK;
 }
 
-LoadStatus EnrollmentStore::load(uint32_t)
+LoadStatus EnrollmentStore::load()
 {
     clearState();
     if (resetPendingFlag().isSet()) {
@@ -518,7 +518,7 @@ EnrollResult EnrollmentStore::rotate(const uint8_t callerKeyId[ENROLL_KEY_ID_LEN
     return commit(previous);
 }
 
-void EnrollmentStore::tick(uint32_t)
+void EnrollmentStore::tick()
 {
     applyFactoryReset();
 }

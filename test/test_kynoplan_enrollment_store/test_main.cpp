@@ -285,9 +285,9 @@ void setIdentityOn(EnrollmentStore &st, uint8_t seed = 0x40)
 }
 
 // A store loaded from mem, as the module does at boot.
-void reload(EnrollmentStore &st, uint32_t nowS = 0)
+void reload(EnrollmentStore &st)
 {
-    st.load(nowS);
+    st.load();
 }
 
 void fixCrc(std::vector<uint8_t> &img)
@@ -360,7 +360,7 @@ void tearDown(void)
 void test_missing_file_loads_empty_and_reports_missing(void)
 {
     EnrollmentStore st(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
     TEST_ASSERT_FALSE(st.hasIdentity());
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
     TEST_ASSERT_EQUAL(0, mem.writes); // loading never writes
@@ -369,7 +369,7 @@ void test_missing_file_loads_empty_and_reports_missing(void)
 void test_roundtrip_identity_and_slots(void)
 {
     EnrollmentStore a(mem);
-    a.load(0);
+    a.load();
     setIdentityOn(a);
     TEST_ASSERT_EQUAL(EnrollResult::OK, a.addSlot(makeSlot(1, "alice"), false));
     TEST_ASSERT_EQUAL(EnrollResult::OK, a.addSlot(makeSlot(2, "0123456789abcdef"), false));
@@ -378,7 +378,7 @@ void test_roundtrip_identity_and_slots(void)
     TEST_ASSERT_EQUAL_UINT8(2, mem.data[4]);
 
     EnrollmentStore b(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(500));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load());
     TEST_ASSERT_TRUE(b.hasIdentity());
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_TRUE(b.copyIdentityPrivate(priv));
@@ -401,7 +401,7 @@ void test_roundtrip_identity_and_slots(void)
 void test_identity_set_once_and_private_key_hidden_without_identity(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     uint8_t priv[ENROLL_PRIVKEY_LEN] = {1};
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
     setIdentityOn(st, 0x40);
@@ -417,7 +417,7 @@ void test_identity_set_once_and_private_key_hidden_without_identity(void)
 void test_every_flipped_byte_is_corrupt_and_loads_empty(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     setIdentityOn(st);
     st.addSlot(makeSlot(1), false);
     const std::vector<uint8_t> good = mem.data;
@@ -428,7 +428,7 @@ void test_every_flipped_byte_is_corrupt_and_loads_empty(void)
         EnrollmentStore b(mem);
         // The version byte 2 flips to 3: a newer format, which fails closed as well.
         const LoadStatus want = i == 4 ? LoadStatus::UNSUPPORTED_VERSION : LoadStatus::CORRUPT;
-        TEST_ASSERT_EQUAL_MESSAGE(want, b.load(0), "flipped byte accepted");
+        TEST_ASSERT_EQUAL_MESSAGE(want, b.load(), "flipped byte accepted");
         TEST_ASSERT_FALSE(b.hasIdentity());
         TEST_ASSERT_EQUAL(0, b.slotsUsed());
         TEST_ASSERT_EQUAL(want, b.lastLoadStatus());
@@ -439,26 +439,26 @@ void test_every_flipped_byte_is_corrupt_and_loads_empty(void)
 void test_truncated_and_overlong_files_are_corrupt(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     setIdentityOn(st);
     st.addSlot(makeSlot(1), false);
     const std::vector<uint8_t> good = mem.data;
     for (size_t len = 0; len < good.size(); len++) {
         mem.data.assign(good.begin(), good.begin() + len);
         EnrollmentStore b(mem);
-        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::CORRUPT, b.load(0), "truncated file accepted");
+        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::CORRUPT, b.load(), "truncated file accepted");
         TEST_ASSERT_EQUAL(0, b.slotsUsed());
     }
     mem.data = good;
     mem.data.push_back(0); // trailing byte, even with a matching prefix
     EnrollmentStore b(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, b.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, b.load());
 }
 
 void test_wrong_magic_is_corrupt_and_newer_version_is_unsupported_even_with_valid_crc(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     setIdentityOn(st);
     const std::vector<uint8_t> good = mem.data;
 
@@ -466,13 +466,13 @@ void test_wrong_magic_is_corrupt_and_newer_version_is_unsupported_even_with_vali
     mem.data[0] ^= 0xFF; // magic
     fixCrc(mem.data);
     EnrollmentStore a(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, a.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, a.load());
 
     mem.data = good;
     mem.data[4] = EnrollmentStore::VERSION + 1; // version byte follows the magic
     fixCrc(mem.data);
     EnrollmentStore b(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, b.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, b.load());
     TEST_ASSERT_FALSE(b.hasIdentity());
 
     // A newer format may be longer; the version is judged before the length.
@@ -480,20 +480,20 @@ void test_wrong_magic_is_corrupt_and_newer_version_is_unsupported_even_with_vali
     mem.data[4] = EnrollmentStore::VERSION + 1;
     mem.data.resize(600, 0x5A);
     EnrollmentStore c(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, c.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, c.load());
 
     mem.data = good;
     mem.data[4] = 0; // no version 0 was ever written: damage, not a newer format
     fixCrc(mem.data);
     EnrollmentStore d(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, d.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, d.load());
 
     // VERSION 3, the first one this firmware does not know, at the v2 length and longer.
     mem.data = good;
     mem.data[4] = 3;
     fixCrc(mem.data);
     EnrollmentStore e(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, e.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, e.load());
     TEST_ASSERT_FALSE(e.available());
 
     // A version 1 header on a file of the v2 length (or any length but 493) is damage, never migrated.
@@ -502,7 +502,7 @@ void test_wrong_magic_is_corrupt_and_newer_version_is_unsupported_even_with_vali
     fixCrc(mem.data);
     const int writes = mem.writes;
     EnrollmentStore f(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, f.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, f.load());
     TEST_ASSERT_EQUAL(writes, mem.writes);
 }
 
@@ -523,7 +523,7 @@ static void assertFailedClosed(EnrollmentStore &st, const std::vector<uint8_t> &
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.revokeAllOthers(one.keyId));
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.rotate(one.keyId, pub, one.keyId));
     for (uint32_t t = 0; t <= 172800; t += 300)
-        st.tick(t);
+        st.tick();
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
     TEST_ASSERT_EQUAL(writes, mem.writes);
     TEST_ASSERT_TRUE(fileBefore == mem.data); // the bad file is kept for diagnosis, never overwritten
@@ -534,7 +534,7 @@ void test_corrupt_read_error_and_newer_version_fail_closed(void)
     // A real file with an identity and a slot - what a bad load must not let a write destroy.
     {
         EnrollmentStore st(mem);
-        st.load(0);
+        st.load();
         setIdentityOn(st);
         st.addSlot(makeSlot(1), false);
     }
@@ -544,16 +544,16 @@ void test_corrupt_read_error_and_newer_version_fail_closed(void)
     mem.data[100] ^= 0x01;
     const std::vector<uint8_t> flipped = mem.data;
     EnrollmentStore corrupt(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, corrupt.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, corrupt.load());
     assertFailedClosed(corrupt, flipped);
     // CORRUPT is final: reloading the same bytes does not turn it into a usable store.
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, corrupt.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, corrupt.load());
     TEST_ASSERT_FALSE(corrupt.available());
 
     mem.data = good;
     mem.failRead = true;
     EnrollmentStore readErr(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, readErr.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, readErr.load());
     assertFailedClosed(readErr, good);
     mem.failRead = false;
 
@@ -562,7 +562,7 @@ void test_corrupt_read_error_and_newer_version_fail_closed(void)
     fixCrc(mem.data);
     const std::vector<uint8_t> newer = mem.data;
     EnrollmentStore unsupported(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, unsupported.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::UNSUPPORTED_VERSION, unsupported.load());
     assertFailedClosed(unsupported, newer);
 }
 
@@ -570,16 +570,16 @@ void test_read_error_then_successful_reload_restores_identity_and_slots(void)
 {
     {
         EnrollmentStore st(mem);
-        st.load(0);
+        st.load();
         setIdentityOn(st);
         st.addSlot(makeSlot(1), false);
     }
     mem.failRead = true;
     EnrollmentStore st(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, st.load());
     TEST_ASSERT_FALSE(st.available());
     mem.failRead = false;
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(10)); // the retry
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load()); // the retry
     TEST_ASSERT_TRUE(st.available());
     expectOriginalIdentity(st, "identity after the retry");
     TEST_ASSERT_EQUAL(1, st.slotsUsed());
@@ -591,21 +591,21 @@ void test_wipe_lifts_failed_closed_store(void)
     mem.exists = true;
     mem.data.assign(10, 0xAA);
     EnrollmentStore st(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, st.load());
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.wipe());
     TEST_ASSERT_FALSE(mem.exists);
     TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.lastLoadStatus());
     TEST_ASSERT_TRUE(st.available());
     setIdentityOn(st);
     EnrollmentStore b(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load());
     TEST_ASSERT_TRUE(b.hasIdentity());
 }
 
 void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     setIdentityOn(st);
     st.addSlot(makeSlot(1), false);
     EnrollmentStore::setFactoryResetTarget(&st);
@@ -618,7 +618,7 @@ void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(vo
     TEST_ASSERT_TRUE_MESSAGE(st.hasIdentity(), "RAM wiped on the calling task");
     TEST_ASSERT_EQUAL(1, st.slotsUsed());
     // The main loop's next tick wipes RAM.
-    st.tick(1);
+    st.tick();
     TEST_ASSERT_FALSE(st.hasIdentity());
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
@@ -626,8 +626,8 @@ void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(vo
 
     // The 7 s before the reboot: a tick or a fresh identity must not recreate the file.
     const int writes = mem.writes;
-    st.tick(5);
-    st.tick(605);
+    st.tick();
+    st.tick();
     uint8_t pub[ENROLL_PUBKEY_LEN];
     fillKey(pub, sizeof(pub), 0x70);
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
@@ -636,13 +636,13 @@ void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(vo
     TEST_ASSERT_FALSE(mem.exists);
 
     // Neither a reload (which finds no file) nor wipe() lifts the latch; another instance is latched too.
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(6));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
     TEST_ASSERT_FALSE(st.available());
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.wipe());
     TEST_ASSERT_FALSE(st.available());
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
     EnrollmentStore other(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, other.load(6));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, other.load());
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, other.setIdentity(priv, pub));
     TEST_ASSERT_EQUAL(writes, mem.writes);
     TEST_ASSERT_FALSE(mem.exists);
@@ -651,7 +651,7 @@ void test_factory_reset_latches_then_tick_wipes_and_every_store_stays_latched(vo
 void test_factory_reset_without_target_still_latches(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     EnrollmentStore::onFactoryReset();
     TEST_ASSERT_FALSE(st.available());
     uint8_t priv[ENROLL_PRIVKEY_LEN] = {1}, pub[ENROLL_PUBKEY_LEN];
@@ -665,14 +665,14 @@ void test_factory_reset_without_target_still_latches(void)
 void test_factory_reset_latched_between_available_and_write_reaches_no_storage(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     setIdentityOn(st);
     const int attempts = mem.attempts;
     EnrollmentStore::beforeWriteForTest_ = [] { EnrollmentStore::onFactoryReset(); };
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(1), false));
     TEST_ASSERT_EQUAL_MESSAGE(attempts, mem.attempts, "a write started after the latch");
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
-    st.tick(1);
+    st.tick();
     TEST_ASSERT_FALSE(st.hasIdentity());
     TEST_ASSERT_FALSE(mem.exists);
 }
@@ -686,7 +686,7 @@ static const char *const TMP_FILE = ENROLLMENT_FILE_TMP_PATH;
 static void seedFs(AtomicFileStorage &storage)
 {
     EnrollmentStore st(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
     setIdentityOn(st);
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1), false));
     TEST_ASSERT_TRUE(flash.has(MAIN_FILE));
@@ -699,7 +699,7 @@ static int writeOps(AtomicFileStorage &storage, const std::map<std::string, std:
     flash.files = seeded;
     flash.reboot();
     EnrollmentStore st(storage);
-    st.load(0);
+    st.load();
     flash.ops = 0;
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(2), false));
     TEST_ASSERT_TRUE(flash.ops >= 5);
@@ -718,13 +718,13 @@ void test_atomic_storage_power_loss_at_every_write_operation_old_or_new(void)
         flash.files = seeded;
         flash.reboot();
         EnrollmentStore st(storage);
-        st.load(0);
+        st.load();
         flash.ops = 0;
         flash.powerLossAt = k;
         const EnrollResult r = st.addSlot(makeSlot(2), false);
         flash.reboot();
         EnrollmentStore b(storage);
-        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, b.load(0), "a power loss left no loadable store");
+        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, b.load(), "a power loss left no loadable store");
         TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), "temporary copy left after the boot");
         TEST_ASSERT_TRUE(b.hasIdentity());
         const size_t used = b.slotsUsed();
@@ -746,21 +746,21 @@ void test_atomic_storage_failure_at_every_write_operation_keeps_old_file(void)
         flash.files = seeded;
         flash.reboot();
         EnrollmentStore st(storage);
-        st.load(0);
+        st.load();
         flash.ops = 0;
         flash.failAt = k;
         const EnrollResult r = st.addSlot(makeSlot(2), false);
         TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), "temporary copy left by a failed write");
         flash.reboot();
         EnrollmentStore b(storage);
-        TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0));
+        TEST_ASSERT_EQUAL(LoadStatus::OK, b.load());
         TEST_ASSERT_EQUAL(r == EnrollResult::OK ? 2 : 1, b.slotsUsed());
         TEST_ASSERT_EQUAL(r == EnrollResult::OK ? 2 : 1, st.slotsUsed());
     }
     flash.files = seeded;
     flash.reboot();
     EnrollmentStore st(storage);
-    st.load(0);
+    st.load();
     flash.corruptCreate = true;
     TEST_ASSERT_EQUAL_MESSAGE(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(2), false), "bad readback accepted");
     TEST_ASSERT_TRUE(flash.files == seeded);
@@ -803,7 +803,7 @@ void test_factory_reset_power_loss_at_every_operation_never_restores_old_identit
         flash.reboot();
         EnrollmentStore::clearFactoryResetLatchForTest();
         EnrollmentStore b(storage);
-        TEST_ASSERT_EQUAL(fileGone ? LoadStatus::MISSING : LoadStatus::OK, b.load(0));
+        TEST_ASSERT_EQUAL(fileGone ? LoadStatus::MISSING : LoadStatus::OK, b.load());
         TEST_ASSERT_EQUAL(!fileGone, b.hasIdentity());
         TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), "old key copy survived the boot");
     }
@@ -817,7 +817,7 @@ void test_factory_reset_deletes_file_and_tmp_at_once_main_loop_retries_failed_de
     seedFs(storage);
     const auto seeded = flash.files;
     EnrollmentStore st(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load());
     flash.files[TMP_FILE] = flash.files[MAIN_FILE]; // a write's copy cut by power loss before this boot's recovery
     EnrollmentStore::setFactoryResetTarget(&st);
     flash.unlockedOps = 0;
@@ -825,21 +825,21 @@ void test_factory_reset_deletes_file_and_tmp_at_once_main_loop_retries_failed_de
     TEST_ASSERT_TRUE(flash.files.empty());
     TEST_ASSERT_EQUAL(0, flash.unlockedOps);
     TEST_ASSERT_TRUE_MESSAGE(st.hasIdentity(), "RAM wiped on the calling task");
-    st.tick(1);
+    st.tick();
     TEST_ASSERT_FALSE(st.hasIdentity());
 
     EnrollmentStore::clearFactoryResetLatchForTest();
     flash.files = seeded;
     flash.reboot();
     EnrollmentStore st2(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st2.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st2.load());
     EnrollmentStore::setFactoryResetTarget(&st2);
     flash.ops = 0;
     flash.failAt = 1; // stat(file), remove(file) <- fails
     TEST_ASSERT_FALSE(EnrollmentStore::onFactoryReset());
     TEST_ASSERT_TRUE(flash.has(MAIN_FILE));
     TEST_ASSERT_FALSE(st2.available()); // refused in RAM although the file is still there
-    st2.tick(1);
+    st2.tick();
     TEST_ASSERT_FALSE_MESSAGE(flash.has(MAIN_FILE), "the main loop did not retry the delete");
     TEST_ASSERT_FALSE(st2.hasIdentity());
 }
@@ -853,7 +853,7 @@ static void failedReset(AtomicFileStorage &storage, const std::map<std::string, 
     flash.files = seeded;
     flash.reboot();
     EnrollmentStore st(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load());
     EnrollmentStore::setFactoryResetTarget(&st);
     flash.failRemove = true;
     flash.ops = 0;
@@ -865,7 +865,7 @@ static void failedReset(AtomicFileStorage &storage, const std::map<std::string, 
     TEST_ASSERT_FALSE(EnrollmentStore::onFactoryReset());
     flash.onOp = nullptr;
     TEST_ASSERT_TRUE_MESSAGE(flagAtFirstOp, "reset-pending flag not set before the delete");
-    st.tick(1);
+    st.tick();
     TEST_ASSERT_TRUE(flash.files == seeded);
     EnrollmentStore::setFactoryResetTarget(nullptr);
 }
@@ -888,7 +888,7 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
         EnrollmentStore::softRebootForTest();
         flash.reboot();
         EnrollmentStore b(storage);
-        TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, b.load(0));
+        TEST_ASSERT_EQUAL(LoadStatus::READ_ERROR, b.load());
         TEST_ASSERT_FALSE(b.available());
         TEST_ASSERT_FALSE(b.hasIdentity());
         TEST_ASSERT_EQUAL(0, b.slotsUsed());
@@ -900,7 +900,7 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
     }
     flash.failRemove = false; // the retried load finishes the reset
     EnrollmentStore c(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, c.load(1));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, c.load());
     TEST_ASSERT_TRUE(c.available());
     TEST_ASSERT_FALSE(c.hasIdentity());
     TEST_ASSERT_TRUE(flash.files.empty());
@@ -908,14 +908,14 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
     setIdentityOn(c, 0x55);
     EnrollmentStore::softRebootForTest();
     EnrollmentStore d(storage);
-    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, d.load(0), "the new identity was deleted at the next boot");
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, d.load(), "the new identity was deleted at the next boot");
 
     failedReset(storage, seeded); // the fault clears across the reboot: the first boot finishes the reset
     EnrollmentStore::softRebootForTest();
     flash.reboot();
     flash.failRemove = false;
     EnrollmentStore e(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, e.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, e.load());
     TEST_ASSERT_TRUE(flash.files.empty());
     TEST_ASSERT_FALSE(EnrollmentStore::resetPendingForTest());
 
@@ -944,7 +944,7 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
         EnrollmentStore::softRebootForTest();
         flash.reboot();
         EnrollmentStore b(storage);
-        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::MISSING, b.load(0), "a soft reboot mid-reset restored the old identity");
+        TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::MISSING, b.load(), "a soft reboot mid-reset restored the old identity");
         TEST_ASSERT_TRUE(flash.files.empty());
     }
 
@@ -952,7 +952,7 @@ void test_reset_pending_flag_finishes_an_interrupted_reset_at_boot_or_fails_clos
     EnrollmentStore::clearFactoryResetLatchForTest(); // power cycle: latch and flag gone, the fault persists
     flash.reboot();
     EnrollmentStore f(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, f.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, f.load());
     TEST_ASSERT_TRUE(f.hasIdentity());
 }
 
@@ -981,7 +981,7 @@ void test_factory_reset_racing_a_write_at_every_boundary_leaves_nothing(void)
         flash.files = seeded;
         flash.reboot();
         EnrollmentStore st(storage);
-        st.load(0);
+        st.load();
         EnrollmentStore::setFactoryResetTarget(&st);
         flash.ops = 0;
         flash.unlockedOps = 0;
@@ -1012,7 +1012,7 @@ void test_load_deletes_stale_tmp_first(void)
     seedFs(storage);
     flash.files[TMP_FILE] = flash.files[MAIN_FILE];
     EnrollmentStore st(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load());
     TEST_ASSERT_FALSE(flash.has(TMP_FILE));
     TEST_ASSERT_TRUE(flash.has(MAIN_FILE));
 }
@@ -1024,7 +1024,7 @@ static int migrationOps(AtomicFileStorage &storage, const std::vector<uint8_t> &
     flash.files[MAIN_FILE] = v1;
     flash.reboot();
     EnrollmentStore st(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load());
     TEST_ASSERT_TRUE(flash.ops >= 7);
     return flash.ops;
 }
@@ -1038,7 +1038,7 @@ static void expectIdentityKeptAfterReboot(AtomicFileStorage &storage, const std:
     if (flash.files[MAIN_FILE] != v1)
         TEST_ASSERT_EQUAL_MESSAGE(FILE_SIZE, flash.files[MAIN_FILE].size(), what);
     EnrollmentStore b(storage);
-    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, b.load(0), what);
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::OK, b.load(), what);
     expectOriginalIdentity(b, what);
     TEST_ASSERT_EQUAL_MESSAGE(0, b.slotsUsed(), what);
     TEST_ASSERT_FALSE_MESSAGE(flash.has(TMP_FILE), what);
@@ -1065,7 +1065,7 @@ void test_v1_migration_fault_at_every_file_operation_never_loses_identity(void)
             else
                 flash.failAt = k;
             EnrollmentStore st(storage);
-            const LoadStatus s = st.load(0);
+            const LoadStatus s = st.load();
             TEST_ASSERT_NOT_EQUAL_MESSAGE(LoadStatus::MISSING, s, what);
             if (s == LoadStatus::OK) {
                 expectOriginalIdentity(st, what);
@@ -1083,7 +1083,7 @@ void test_v1_migration_fault_at_every_file_operation_never_loses_identity(void)
     flash.reboot();
     flash.corruptCreate = true;
     EnrollmentStore st(storage);
-    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::READ_ERROR, st.load(0), "bad readback accepted");
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::READ_ERROR, st.load(), "bad readback accepted");
     TEST_ASSERT_TRUE(flash.files[MAIN_FILE] == v1);
     TEST_ASSERT_FALSE(flash.has(TMP_FILE));
     expectIdentityKeptAfterReboot(storage, v1, "bad readback");
@@ -1092,7 +1092,7 @@ void test_v1_migration_fault_at_every_file_operation_never_loses_identity(void)
 void test_four_slots_then_full(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     for (uint8_t i = 1; i <= 4; i++)
         TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(i), false));
     const int writes = mem.writes;
@@ -1106,7 +1106,7 @@ void test_four_slots_then_full(void)
 void test_key_id_collision_rejected_without_change(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     st.addSlot(makeSlot(1, "first"), false);
     EnrollmentSlot dup = makeSlot(2, "second");
     memcpy(dup.keyId, makeSlot(1).keyId, ENROLL_KEY_ID_LEN);
@@ -1122,7 +1122,7 @@ void test_key_id_collision_rejected_without_change(void)
 void test_invalid_slot_arguments_rejected(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     EnrollmentSlot s = makeSlot(1);
     s.clientPublicKey[0] = 0x03;
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_INVALID, st.addSlot(s, false));
@@ -1135,14 +1135,14 @@ void test_invalid_slot_arguments_rejected(void)
 void test_replace_all_revokes_others_in_one_write(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     for (uint8_t i = 1; i <= 4; i++)
         st.addSlot(makeSlot(i), false);
     const int writes = mem.writes;
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(9, "new phone"), true));
     TEST_ASSERT_EQUAL(writes + 1, mem.writes);
     EnrollmentStore b(mem);
-    b.load(0);
+    b.load();
     TEST_ASSERT_EQUAL(1, b.slotsUsed());
     EnrollmentSlot nine = idSlot(9), one = idSlot(1);
     TEST_ASSERT_NOT_NULL(b.find(nine.keyId));
@@ -1152,7 +1152,7 @@ void test_replace_all_revokes_others_in_one_write(void)
 void test_replace_all_write_failure_keeps_every_old_slot(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     for (uint8_t i = 1; i <= 4; i++)
         st.addSlot(makeSlot(i), false);
     const std::vector<uint8_t> before = mem.data;
@@ -1171,7 +1171,7 @@ void test_replace_all_write_failure_keeps_every_old_slot(void)
 void test_revoke_one_and_unknown(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     st.addSlot(makeSlot(1), false);
     st.addSlot(makeSlot(2), false);
     EnrollmentSlot one = idSlot(1), two = idSlot(2), three = idSlot(3);
@@ -1180,7 +1180,7 @@ void test_revoke_one_and_unknown(void)
     TEST_ASSERT_EQUAL(writes, mem.writes);
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.revoke(one.keyId));
     EnrollmentStore b(mem);
-    b.load(0);
+    b.load();
     TEST_ASSERT_NULL(b.find(one.keyId));
     TEST_ASSERT_NOT_NULL(b.find(two.keyId));
     // The freed slot is reusable, and the survivor keeps its place.
@@ -1191,7 +1191,7 @@ void test_revoke_one_and_unknown(void)
 void test_revoke_all_others_keeps_only_caller(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     for (uint8_t i = 1; i <= 3; i++)
         st.addSlot(makeSlot(i), false);
     EnrollmentSlot two = idSlot(2), nine = idSlot(9);
@@ -1199,7 +1199,7 @@ void test_revoke_all_others_keeps_only_caller(void)
     TEST_ASSERT_EQUAL(3, st.slotsUsed()); // an unknown caller revokes nothing
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.revokeAllOthers(two.keyId));
     EnrollmentStore b(mem);
-    b.load(0);
+    b.load();
     TEST_ASSERT_EQUAL(1, b.slotsUsed());
     TEST_ASSERT_NOT_NULL(b.find(two.keyId));
 }
@@ -1207,14 +1207,14 @@ void test_revoke_all_others_keeps_only_caller(void)
 void test_rotate_keeps_slot_and_label_and_removes_old_key(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     st.addSlot(makeSlot(1, "a"), false);
     st.addSlot(makeSlot(2, "bob"), false);
     EnrollmentSlot two = idSlot(2);
     EnrollmentSlot repl = makeSlot(7);
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.rotate(two.keyId, repl.clientPublicKey, repl.keyId));
     EnrollmentStore b(mem);
-    b.load(0);
+    b.load();
     TEST_ASSERT_NULL(b.find(two.keyId));
     const EnrollmentSlot *g = b.find(repl.keyId);
     TEST_ASSERT_NOT_NULL(g);
@@ -1231,7 +1231,7 @@ void test_rotate_keeps_slot_and_label_and_removes_old_key(void)
 void test_rotate_collision_unknown_caller_and_bad_key(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     st.addSlot(makeSlot(1), false);
     st.addSlot(makeSlot(2), false);
     EnrollmentSlot one = idSlot(1), two = idSlot(2), nine = makeSlot(9);
@@ -1248,7 +1248,7 @@ void test_rotate_collision_unknown_caller_and_bad_key(void)
 void test_write_failure_rolls_back_every_mutation(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     setIdentityOn(st);
     st.addSlot(makeSlot(1, "keep"), false);
     st.addSlot(makeSlot(2, "other"), false);
@@ -1275,7 +1275,7 @@ void test_write_failure_rolls_back_every_mutation(void)
 void test_identity_write_failure_leaves_no_identity(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     mem.failWrite = true;
     uint8_t priv[ENROLL_PRIVKEY_LEN] = {5}, pub[ENROLL_PUBKEY_LEN];
     fillKey(pub, sizeof(pub), 1);
@@ -1295,7 +1295,7 @@ void test_v1_file_migrates_keeping_identity_dropping_slots_and_counter(void)
     mem.data = v1ImageBytes();
     mem.exists = true;
     EnrollmentStore st(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load());
     TEST_ASSERT_TRUE(st.available());
     expectOriginalIdentity(st, "migrated identity");
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
@@ -1307,7 +1307,7 @@ void test_v1_file_migrates_keeping_identity_dropping_slots_and_counter(void)
     TEST_ASSERT_EQUAL_UINT8(EnrollmentStore::VERSION, mem.data[4]);
 
     EnrollmentStore b(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load());
     expectOriginalIdentity(b, "identity after the migrated reload");
     TEST_ASSERT_EQUAL(0, b.slotsUsed());
     TEST_ASSERT_EQUAL(1, mem.writes);
@@ -1321,7 +1321,7 @@ void test_v1_file_without_identity_migrates_empty(void)
     mem.data = v1ImageBytes(false);
     mem.exists = true;
     EnrollmentStore st(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load());
     TEST_ASSERT_FALSE(st.hasIdentity());
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
     TEST_ASSERT_EQUAL(1, mem.writes);
@@ -1343,7 +1343,7 @@ void test_damaged_v1_file_is_corrupt_and_not_migrated(void)
         mem.data = img;
         mem.exists = true;
         EnrollmentStore st(mem);
-        TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, st.load(0));
+        TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, st.load());
         TEST_ASSERT_FALSE(st.available());
         TEST_ASSERT_FALSE(st.hasIdentity());
         TEST_ASSERT_EQUAL(0, mem.writes);
@@ -1361,7 +1361,7 @@ void test_v1_migration_write_failure_is_read_error_and_retry_keeps_identity(void
     mem.exists = true;
     mem.failWrite = true;
     EnrollmentStore st(mem);
-    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::READ_ERROR, st.load(0), "a failed migration must not read as MISSING");
+    TEST_ASSERT_EQUAL_MESSAGE(LoadStatus::READ_ERROR, st.load(), "a failed migration must not read as MISSING");
     TEST_ASSERT_FALSE(st.available());
     TEST_ASSERT_FALSE(st.hasIdentity());
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
@@ -1371,7 +1371,7 @@ void test_v1_migration_write_failure_is_read_error_and_retry_keeps_identity(void
     TEST_ASSERT_TRUE(mem.data == v1);
 
     mem.failWrite = false;
-    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load(10)); // the retry
+    TEST_ASSERT_EQUAL(LoadStatus::OK, st.load()); // the retry
     TEST_ASSERT_TRUE(st.available());
     expectOriginalIdentity(st, "identity after the retried migration");
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
@@ -1382,7 +1382,7 @@ void test_v1_migration_write_failure_is_read_error_and_retry_keeps_identity(void
     mem.exists = true;
     EnrollmentStore::latchFactoryResetForTest();
     EnrollmentStore latched(mem);
-    TEST_ASSERT_NOT_EQUAL(LoadStatus::OK, latched.load(0));
+    TEST_ASSERT_NOT_EQUAL(LoadStatus::OK, latched.load());
     TEST_ASSERT_NOT_EQUAL(LoadStatus::MISSING, latched.lastLoadStatus());
     TEST_ASSERT_FALSE(latched.hasIdentity());
     TEST_ASSERT_EQUAL(0, mem.attempts);
@@ -1441,7 +1441,7 @@ void test_read_enrollment_file_needs_positive_evidence_for_missing(void)
 void test_wipe_removes_everything_and_failed_wipe_keeps_state(void)
 {
     EnrollmentStore st(mem);
-    st.load(0);
+    st.load();
     setIdentityOn(st);
     st.addSlot(makeSlot(1), false);
     mem.failRemove = true;
@@ -1456,7 +1456,7 @@ void test_wipe_removes_everything_and_failed_wipe_keeps_state(void)
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
     EnrollmentStore b(mem);
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, b.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, b.load());
     setIdentityOn(st, 0x77); // a new identity may now be set
 }
 
@@ -1564,7 +1564,7 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     nodeDB = new NodeDB();
     factoryResetFixtureUp = true;
     EnrollmentStore st; // default storage: the real file on the portduino FS
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
     setIdentityOn(st);
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1), false));
     TEST_ASSERT_TRUE(FSCom.exists(ENROLLMENT_FILE_PATH));
@@ -1573,7 +1573,7 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     TEST_ASSERT_TRUE(nodeDB->factoryReset());
 
     TEST_ASSERT_FALSE_MESSAGE(st.available(), "factory reset must latch the store read-only");
-    st.tick(1); // the main loop's next pass wipes RAM
+    st.tick(); // the main loop's next pass wipes RAM
     TEST_ASSERT_FALSE(st.hasIdentity());
     uint8_t priv[ENROLL_PRIVKEY_LEN];
     TEST_ASSERT_FALSE(st.copyIdentityPrivate(priv));
@@ -1581,7 +1581,7 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
     // What the module may still do before the reboot: none of it may write the file back.
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(2), false));
-    st.tick(605);
+    st.tick();
     uint8_t pub[ENROLL_PUBKEY_LEN];
     fillKey(pub, sizeof(pub), 0x72);
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.setIdentity(priv, pub));
@@ -1593,7 +1593,7 @@ void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
 {
     rmDir("/prefs");
     EnrollmentStore st; // default storage
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
     setIdentityOn(st);
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1, "real"), false));
     TEST_ASSERT_TRUE(FSCom.exists(ENROLLMENT_FILE_PATH));
@@ -1604,7 +1604,7 @@ void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
     TEST_ASSERT_FALSE(FSCom.exists("/prefs/kynoplan_gnss.bin.tmp")); // the atomic rename left no tmp
 
     EnrollmentStore b;
-    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load());
     TEST_ASSERT_TRUE(b.hasIdentity());
     EnrollmentSlot one = idSlot(1);
     TEST_ASSERT_NOT_NULL(b.find(one.keyId));
@@ -1614,7 +1614,7 @@ void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
     rmDir("/prefs");
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
     EnrollmentStore c;
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, c.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, c.load());
     TEST_ASSERT_FALSE(c.hasIdentity());
     TEST_ASSERT_EQUAL(0, c.slotsUsed());
 }
@@ -1646,18 +1646,18 @@ void test_real_fs_factory_reset_during_write_leaves_no_file(void)
     rmDir("/prefs");
     ResetInsideWrite storage;
     EnrollmentStore st(storage);
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
     setIdentityOn(st);
     TEST_ASSERT_TRUE(FSCom.exists(ENROLLMENT_FILE_PATH));
     storage.armed = true;
     TEST_ASSERT_EQUAL(EnrollResult::ERROR_STORAGE, st.addSlot(makeSlot(1), false));
     TEST_ASSERT_FALSE_MESSAGE(FSCom.exists(ENROLLMENT_FILE_PATH), "the write restored the file after the reset");
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_TMP_PATH));
-    st.tick(1);
+    st.tick();
     TEST_ASSERT_FALSE(st.hasIdentity());
     TEST_ASSERT_EQUAL(0, st.slotsUsed());
     EnrollmentStore fresh;
-    TEST_ASSERT_EQUAL(LoadStatus::MISSING, fresh.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, fresh.load());
     rmDir("/prefs");
 }
 
@@ -1672,10 +1672,10 @@ void test_real_fs_stale_tmp_and_truncated_file(void)
         t.close();
     }
     EnrollmentStore st;
-    st.load(0);
+    st.load();
     TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1), false));
     EnrollmentStore b;
-    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load(0)); // junk in the old tmp did not leak into the saved file
+    TEST_ASSERT_EQUAL(LoadStatus::OK, b.load()); // junk in the old tmp did not leak into the saved file
 
     // A file cut short on flash (power loss in a non-atomic filesystem) loads empty, flagged corrupt.
     {
@@ -1685,7 +1685,7 @@ void test_real_fs_stale_tmp_and_truncated_file(void)
         t.close();
     }
     EnrollmentStore c;
-    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, c.load(0));
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, c.load());
     TEST_ASSERT_EQUAL(0, c.slotsUsed());
     rmDir("/prefs");
 }

@@ -25,6 +25,14 @@ static_assert(kynoplan_gnss_v1_SecureMessage_size <= MAX_SECURE_MESSAGE_BYTES, "
 static_assert(ENROLL_PUBKEY_LEN == PUBLIC_KEY_BYTES && ENROLL_KEY_ID_LEN == KEY_ID_BYTES && ENROLL_LABEL_MAX == LABEL_MAX_BYTES &&
                   ENROLL_SLOT_COUNT == ENROLLMENT_SLOTS,
               "EnrollmentStore and SPEC 3.6 disagree");
+static_assert(ENROLLMENT_TRANSPORTS == kynoplan_gnss_v1_TransportFlag_TRANSPORT_FLAG_BLE, "4.2: BLE only");
+static_assert(AVAILABLE_FIELDS ==
+                  (kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_FIX_UTC | kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_LAT_LON |
+                   kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_ALT_MSL | kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_GEOID_SEP |
+                   kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_SPEED | kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_COURSE |
+                   kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_HDOP | kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_SATS_USED |
+                   kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_GGA_QUALITY),
+              "4.3: the nine fields the X1 fills");
 
 namespace
 {
