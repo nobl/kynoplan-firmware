@@ -10,6 +10,9 @@ namespace kynoplan
 
 static_assert(AUTH_CLIENT_MESSAGE_BYTES >= AUTH_DEVICE_MESSAGE_BYTES && AUTH_CLIENT_MESSAGE_BYTES >= ROTATE_MESSAGE_BYTES,
               "signed-message scratch");
+static_assert(AUTH_CLIENT_MESSAGE_BYTES >= ENROLL_CLIENT_MESSAGE_MAX_BYTES &&
+                  AUTH_CLIENT_MESSAGE_BYTES >= ENROLL_DEVICE_MESSAGE_MAX_BYTES,
+              "6.4.3: U and its signed messages fit the signed-message scratch");
 static_assert(RECEIVER_NATIVE_PERIOD_MS == SUPPORTED_PERIODS_MS[0], "X1 native period");
 static_assert(PUBLIC_KEY_BYTES == crypto::P256_PUBKEY_LEN && PUBLIC_KEY_PREFIX == crypto::P256_UNCOMPRESSED_PREFIX &&
                   SIGNATURE_BYTES == crypto::P256_SIG_LEN && CCM_NONCE_BYTES == crypto::CCM_NONCE_LEN &&
@@ -154,6 +157,7 @@ void ProtocolEngine::newConnection(uint32_t connGen)
 {
     teardownSession();
     discardPending();
+    txn_.end(); // 3.4: the transaction ends with its link, nothing can be sent
     resetHelloThrottles();
     connGen_ = connGen;
     haveConnGen_ = true;
@@ -163,6 +167,7 @@ void ProtocolEngine::onLinkEvent(LinkEvent ev)
 {
     teardownSession();
     discardPending();
+    txn_.end(); // 6.2 Cancellation: not counted; CANCELLED{CONFIG_RESTART} is a MAY and not sent
     if (ev == LinkEvent::CONFIG_RESTART)
         helloFailures_ = 0; // v1.0.2: the 2 s Hello spacing is kept, measured from the last accepted Hello (3.4, 7.1)
     if (ev == LinkEvent::NEW_CONNECTION) {
@@ -191,19 +196,24 @@ void ProtocolEngine::teardownSession()
     crypto::secureWipe(&out_, sizeof(out_));
 }
 
+void ProtocolEngine::endSessionWith(kynoplan_gnss_v1_SessionEndReason reason)
+{
+    out_ = kynoplan_gnss_v1_SecureMessage_init_zero; // request_id 0: a push, the session's last envelope
+    out_.which_body = kynoplan_gnss_v1_SecureMessage_session_ended_tag;
+    out_.body.session_ended.reason = reason;
+    sendSecure();
+    teardownSession();
+}
+
 void ProtocolEngine::expireTimers(uint32_t now)
 {
+    expireTransaction(now);
     if (pending_.active && Throttle::deadlinePassedAt(now, pending_.expiresAtMs)) {
         helloFailures_++; // SPEC 5: an expired handshake counts as a failure
         discardPending();
     }
-    if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_)) {
-        out_ = kynoplan_gnss_v1_SecureMessage_init_zero; // request_id 0: a push, the session's last envelope
-        out_.which_body = kynoplan_gnss_v1_SecureMessage_session_ended_tag;
-        out_.body.session_ended.reason = kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE;
-        sendSecure();
-        teardownSession();
-    }
+    if (live_ && Throttle::deadlinePassedAt(now, sessionExpiresAtMs_))
+        endSessionWith(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_IDLE);
     if (helloSpaced_ && now - helloAtMs_ >= HELLO_MIN_INTERVAL_MS)
         helloSpaced_ = false; // elapsed form: no idle time reads as a spacing still running (7.4)
 }
@@ -213,6 +223,8 @@ void ProtocolEngine::applyFactoryReset()
     if (factoryResetSeen_ || !EnrollmentStore::factoryResetLatched())
         return;
     factoryResetSeen_ = true; // the latch holds until reboot
+    if (txn_.active())
+        cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_FACTORY_RESET); // 6.5, while the link is up
     store_.applyFactoryReset();
     cooldown_.clear(); // 6.5
     teardownSession();
@@ -220,10 +232,110 @@ void ProtocolEngine::applyFactoryReset()
     signals_.stop();
 }
 
-bool ProtocolEngine::onButton(bool, uint32_t)
+bool ProtocolEngine::onButton(bool pressed, uint32_t now)
 {
     applyFactoryReset();
-    return false;
+    // A press is judged after the transaction deadline due at its instant (10.4). Only that timer: the handshake and
+    // session deadlines keep the poll horizon of a queued frame.
+    if (pressed || arbiter_.pressed())
+        expireTransaction(now);
+    const ButtonArbiter::View view{txn_.generation(), txn_.active(), txn_.established(), live_ && stream_.running(),
+                                   txn_.active() || transport_.linkUp()};
+    const ButtonArbiter::Result r = arbiter_.sample(pressed, now, view);
+    switch (r.decision) {
+    case ButtonArbiter::Decision::COMMIT:
+        commitHold(now);
+        break;
+    case ButtonArbiter::Decision::CANCEL:
+        releaseHold();
+        break;
+    default: // rule 2 ignores the HOLD without a signal (Q8); the plain release (rule 3 without a transaction) is S5b
+        break;
+    }
+    return r.owned;
+}
+
+void ProtocolEngine::expireTransaction(uint32_t now)
+{
+    if (txn_.expiredAt(now))
+        cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_TIMEOUT);
+}
+
+void ProtocolEngine::cancelTransaction(kynoplan_gnss_v1_CancelReason reason)
+{
+    startPlain(0, kynoplan_gnss_v1_Frame_enroll_status_tag);
+    tx_.body.enroll_status.transaction_id = txn_.id();
+    tx_.body.enroll_status.state = kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED;
+    tx_.body.enroll_status.reason = reason;
+    sendPlain();
+    txn_.end();
+}
+
+void ProtocolEngine::failHold(kynoplan_gnss_v1_ErrorCode code, uint32_t now)
+{
+    startPlain(0, kynoplan_gnss_v1_Frame_enroll_result_tag);
+    tx_.body.enroll_result.transaction_id = txn_.id();
+    tx_.body.enroll_result.error = code;
+    txn_.end();
+    signals_.play(Signal::FAILURE, now);
+    sendPlain();
+}
+
+void ProtocolEngine::commitHold(uint32_t now)
+{
+    // 6.3 re-check at the HOLD (not counted): the candidate key enrolled meanwhile, or every slot used.
+    uint8_t keyId[KEY_ID_BYTES];
+    shortKeyId(txn_.clientPublicKey(), keyId);
+    if (store_.find(keyId)) {
+        failHold(kynoplan_gnss_v1_ErrorCode_ERROR_KEY_ID_COLLISION, now);
+        return;
+    }
+    if (store_.slotsUsed() >= ENROLLMENT_SLOTS) {
+        failHold(kynoplan_gnss_v1_ErrorCode_ERROR_SLOTS_FULL, now);
+        return;
+    }
+    if (txn_.mode() == kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL && store_.slotsUsed() != 0) {
+        failHold(kynoplan_gnss_v1_ErrorCode_ERROR_ALREADY_ENROLLED, now);
+        return;
+    }
+    EnrollmentSlot slot = {};
+    memcpy(slot.clientPublicKey, txn_.clientPublicKey(), PUBLIC_KEY_BYTES);
+    memcpy(slot.keyId, keyId, KEY_ID_BYTES);
+    memcpy(slot.label, txn_.label(), txn_.labelLen());
+    slot.labelLen = (uint8_t)txn_.labelLen();
+    slot.flags = SLOT_FLAG_USED;
+    slot.enrolledUnixS = clock_.unixTimeS();
+    const EnrollResult res = store_.addSlot(slot, false); // ENR-3: atomic, flushed and read back before anything else
+    crypto::secureWipe(&slot, sizeof(slot));
+    if (res != EnrollResult::OK) {
+        failHold(res == EnrollResult::ERROR_KEY_ID_COLLISION ? kynoplan_gnss_v1_ErrorCode_ERROR_KEY_ID_COLLISION
+                 : res == EnrollResult::ERROR_SLOTS_FULL     ? kynoplan_gnss_v1_ErrorCode_ERROR_SLOTS_FULL
+                                                             : kynoplan_gnss_v1_ErrorCode_ERROR_STORAGE,
+                 now);
+        return;
+    }
+    cooldown_.clear(); // 7.4: a successful enrollment resets the counter and the cooldown
+    signals_.play(Signal::SUCCESS, now);
+    startPlain(0, kynoplan_gnss_v1_Frame_enroll_result_tag);
+    kynoplan_gnss_v1_EnrollResult &r = tx_.body.enroll_result;
+    r.transaction_id = txn_.id();
+    r.ok = true;
+    r.key_id.size = KEY_ID_BYTES;
+    memcpy(r.key_id.bytes, keyId, KEY_ID_BYTES);
+    r.slots_used = (uint32_t)store_.slotsUsed();
+    r.slots_total = ENROLLMENT_SLOTS;
+    txn_.end();
+    sendPlain();
+}
+
+void ProtocolEngine::releaseHold()
+{
+    signals_.cue(HapticCue::TICK);
+    cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON);
+    if (live_)
+        endSessionWith(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_RELEASED_BY_BUTTON);
+    if (linkDrop_)
+        linkDrop_->requestDrop();
 }
 
 uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
@@ -238,6 +350,10 @@ uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIng
     next = retryIn < next ? retryIn : next;
     if (pending_.active) {
         uint32_t r = remainingUntil(now, pending_.expiresAtMs);
+        next = r < next ? r : next;
+    }
+    if (txn_.active()) {
+        uint32_t r = txn_.msUntilDeadline(now);
         next = r < next ? r : next;
     }
     if (live_) {
@@ -335,7 +451,7 @@ void ProtocolEngine::handlePlain(uint32_t now)
         handleAuth(now);
         return;
     default: // EnrollBegin, EnrollProof
-        handleEnrollment();
+        handleEnrollment(now);
         return;
     }
 }
@@ -357,9 +473,9 @@ RejectStage ProtocolEngine::enrollmentFieldsStage()
     return RejectStage::NONE;
 }
 
-// 6.4.2 steps 6 and 7 for EnrollBegin and EnrollProof. No transaction exists yet: a well-formed body is refused with
-// ERROR_UNAVAILABLE, no state change.
-void ProtocolEngine::handleEnrollment()
+// 6.4.2 steps 6 and 7 for EnrollBegin and EnrollProof. An unhealthy engine or REBROADCAST_MODE refuses both with
+// ERROR_UNAVAILABLE before the body's rules.
+void ProtocolEngine::handleEnrollment(uint32_t now)
 {
     const uint32_t rid = rx_.request_id;
     const RejectStage fields = enrollmentFieldsStage();
@@ -368,8 +484,136 @@ void ProtocolEngine::handleEnrollment()
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
     }
-    stage_ = RejectStage::AVAILABILITY;
-    sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
+    if (!acceptsAuthRequests()) {
+        stage_ = RejectStage::AVAILABILITY;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
+        return;
+    }
+    if (rx_.which_body == kynoplan_gnss_v1_Frame_enroll_begin_tag)
+        handleBegin(now);
+    else
+        handleProof(now);
+}
+
+void ProtocolEngine::handleBegin(uint32_t now)
+{
+    const uint32_t rid = rx_.request_id;
+    const kynoplan_gnss_v1_EnrollBegin &b = rx_.body.enroll_begin;
+    uint8_t hwid[HARDWARE_ID_BYTES];
+    if (!transport_.hardwareId(hwid)) { // Q6: a device_id shorter than 8 bytes cannot be bound into U
+        stage_ = RejectStage::AVAILABILITY;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
+        return;
+    }
+    // 6.2 step 1 order: the cooldown, then the mode precondition, then the replacement (a refused Begin keeps a live one).
+    const uint32_t wait = cooldown_.remainingMs(now);
+    if (wait) {
+        stage_ = RejectStage::LOCKOUT;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, wait);
+        return;
+    }
+    uint8_t keyId[KEY_ID_BYTES];
+    shortKeyId(b.client_public_key.bytes, keyId);
+    const size_t used = store_.slotsUsed();
+    kynoplan_gnss_v1_ErrorCode refuse = kynoplan_gnss_v1_ErrorCode_ERROR_NONE;
+    if (b.mode == kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL) {
+        if (used != 0)
+            refuse = kynoplan_gnss_v1_ErrorCode_ERROR_ALREADY_ENROLLED;
+    } else if (used == 0) {
+        refuse = kynoplan_gnss_v1_ErrorCode_ERROR_NOT_ENROLLED;
+    } else if (store_.find(keyId)) { // before SLOTS_FULL: a lost commit that filled the last slot reads as enrolled
+        refuse = kynoplan_gnss_v1_ErrorCode_ERROR_KEY_ID_COLLISION;
+    } else if (used >= ENROLLMENT_SLOTS) {
+        refuse = kynoplan_gnss_v1_ErrorCode_ERROR_SLOTS_FULL;
+    }
+    if (refuse != kynoplan_gnss_v1_ErrorCode_ERROR_NONE) {
+        stage_ = RejectStage::MODE_PRECONDITION;
+        sendError(rid, refuse);
+        return;
+    }
+    if (txn_.active()) // replacement, not counted: CANCELLED{REPLACED} for the old one before the new Challenge
+        cancelTransaction(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_REPLACED);
+
+    uint32_t id = 0;
+    for (int i = 0; i < SESSION_ID_DRAWS && id == 0; i++) {
+        uint8_t d[4];
+        if (!entropy_.random(d, sizeof(d)))
+            break;
+        id = (uint32_t)d[0] << 24 | (uint32_t)d[1] << 16 | (uint32_t)d[2] << 8 | d[3];
+    }
+    uint8_t deviceNonce[NONCE_BYTES];
+    bool ok = id != 0 && entropy_.random(deviceNonce, sizeof(deviceNonce));
+    if (ok) {
+        const EnrollTransaction::Begin params{id,
+                                              (uint8_t)b.mode,
+                                              transport_.nodeNum(),
+                                              hwid,
+                                              b.client_public_key.bytes,
+                                              b.client_nonce.bytes,
+                                              deviceNonce,
+                                              reinterpret_cast<const uint8_t *>(b.label),
+                                              strnlen(b.label, LABEL_MAX_BYTES + 1),
+                                              now};
+        uint8_t priv[crypto::P256_SCALAR_LEN];
+        ok = store_.copyIdentityPrivate(priv) && txn_.start(params, priv, store_.identityPublic(), signed_);
+        crypto::secureWipe(priv, sizeof(priv));
+    }
+    crypto::secureWipe(hwid, sizeof(hwid));
+    if (!ok) {
+        stage_ = RejectStage::NONE;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_INTERNAL);
+        return;
+    }
+    startPlain(rid, kynoplan_gnss_v1_Frame_enroll_challenge_tag);
+    kynoplan_gnss_v1_EnrollChallenge &c = tx_.body.enroll_challenge;
+    c.transaction_id = id;
+    c.device_identity_key.size = PUBLIC_KEY_BYTES;
+    memcpy(c.device_identity_key.bytes, store_.identityPublic(), PUBLIC_KEY_BYTES);
+    c.device_nonce.size = NONCE_BYTES;
+    memcpy(c.device_nonce.bytes, deviceNonce, NONCE_BYTES);
+    c.node_num = transport_.nodeNum();
+    c.slots_used = (uint32_t)used;
+    c.slots_total = ENROLLMENT_SLOTS;
+    c.device_signature.size = SIGNATURE_BYTES;
+    memcpy(c.device_signature.bytes, txn_.deviceSignature(), SIGNATURE_BYTES);
+    sendPlain();
+}
+
+// 6.4.1: a Proof naming no live transaction is EXPIRED, one for an established transaction BUSY (neither counted, no
+// state change); a client signature that does not verify ends the transaction and is the only counted failure (7.4).
+void ProtocolEngine::handleProof(uint32_t now)
+{
+    const uint32_t rid = rx_.request_id;
+    const kynoplan_gnss_v1_EnrollProof &p = rx_.body.enroll_proof;
+    if (!txn_.active() || p.transaction_id != txn_.id()) {
+        stage_ = RejectStage::TRANSACTION;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_ENROLLMENT_EXPIRED);
+        return;
+    }
+    if (txn_.established()) {
+        stage_ = RejectStage::TRANSACTION;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_ENROLLMENT_BUSY);
+        return;
+    }
+#if defined(PIO_UNIT_TESTING)
+    clientVerifies_++;
+    memcpy(lastVerifyKey_, txn_.clientPublicKey(), PUBLIC_KEY_BYTES);
+#endif
+    if (!txn_.proofVerifies(p.client_signature.bytes, signed_)) {
+        stage_ = RejectStage::VERIFY_SIGNATURE;
+        startPlain(rid, kynoplan_gnss_v1_Frame_enroll_result_tag);
+        tx_.body.enroll_result.transaction_id = txn_.id();
+        tx_.body.enroll_result.error = kynoplan_gnss_v1_ErrorCode_ERROR_AUTH_FAILED;
+        txn_.end();
+        cooldown_.recordFailure(now); // at the frame's instant (10.4)
+        sendPlain();
+        return;
+    }
+    txn_.establish();
+    startPlain(rid, kynoplan_gnss_v1_Frame_enroll_status_tag);
+    tx_.body.enroll_status.transaction_id = txn_.id();
+    tx_.body.enroll_status.state = kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD;
+    sendPlain();
 }
 
 void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatus &s, uint32_t now)

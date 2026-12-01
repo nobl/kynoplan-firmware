@@ -1,23 +1,52 @@
-// Conformance of the KynoPlan GNSS v1 enrollment surface, part 1: everything of fixtures/v1/ble_enrollment.json
-// (kynoplan-protocol tag contract-v1.0, exported as test/support/KpProtocolVectorsV1.h) that needs no enrollment
-// transaction, plus the physical-input building blocks the transaction will use.
+// Conformance of the KynoPlan GNSS v1 enrollment surface against fixtures/v1/ble_enrollment.json, lockout_timing.json and
+// enrollment_recovery.json (kynoplan-protocol tag contract-v1.0, exported as test/support/KpProtocolVectorsV1.h).
 //
-// Under test: ProtocolEngine::onFrame() / handlePlain() / handleEnrollment() / enrollmentFieldsStage() and
-// fillCapabilities() (src/modules/optional/KynoPlanGnss/ProtocolEngine.cpp), decodeFrame() and
-// frameFieldLengthsValid() (FrameCodec.cpp), the handshake transcripts and key schedule (Transcripts.cpp,
-// Handshake.cpp), SecureChannel::open() (SecureChannel.cpp), Gesture::sample() (Gesture.cpp) and SignalPlayer
-// (Signals.cpp), with the real crypto, a real EnrollmentStore on in-memory storage (slots seeded with addSlot()) and
-// fakes for the clock, entropy, transport and haptics.
+// Under test: ProtocolEngine::onFrame() / handlePlain() / handleEnrollment() / handleBegin() / handleProof() /
+// onButton() / commitHold() / releaseHold() / expireTransaction() / applyFactoryReset() and fillCapabilities()
+// (src/modules/optional/KynoPlanGnss/ProtocolEngine.cpp), EnrollTransaction (EnrollTransaction.cpp), ButtonArbiter
+// (ButtonArbiter.cpp), enrollTranscript() / enrollDeviceMessage() / enrollClientMessage() (Transcripts.cpp),
+// decodeFrame() and frameFieldLengthsValid() (FrameCodec.cpp), the handshake transcripts and key schedule
+// (Transcripts.cpp, Handshake.cpp), SecureChannel::open() (SecureChannel.cpp), Gesture::sample() (Gesture.cpp) and
+// SignalPlayer (Signals.cpp), with the real crypto, a real EnrollmentStore on in-memory storage (slots seeded with
+// addSlot(), reboots rebuild engine and store over the same bytes) and fakes for the clock, entropy (an ordered draw
+// queue: a swapped draw order fails), transport, haptics and the link drop hook, all writing one ordered effect log.
 //
-// Contract pinned here:
+// Part 2 (the transaction, stage S4) pins:
+//  - every ble_enrollment flow (25), lockout_timing flow (7) and enrollment_recovery flow (14): each output byte for
+//    byte and in order, every `after` field (the 7.4 counter and cooldown, the enrolled key ids in slot order, the
+//    transaction id and establishment, the signing identity), the device draws consumed exactly when a Challenge is
+//    sent (a refused Begin draws nothing), nothing at a HOLD's release, and a drop only at a rule 3 HOLD. Untimed
+//    fixtures run on synthetic instants (2 000 ms apart, a PRESS 1 000 ms before its HOLD tick); lockout_timing runs on
+//    its uptime instants, a HOLD at t being a press at max(previous step, t - 1 000) and its tick 1 000 ms later;
+//  - the transcripts table (U, both ble-enroll labels, RFC 6979 device signature, H256(U), key_id) and the device side
+//    of the client checks (a device signature binds the device's own U only, not the USB-era label);
+//  - ENR-3 order: durable write, success haptic, EnrollResult; a failed write is FAILURE then Result{STORAGE} with
+//    nothing stored, and a reboot keeps exactly what was durably written;
+//  - ownership: owned on every sample at WAITING_FOR_HOLD and through a committing 4 s hold to its release; not owned
+//    at NONE or CHALLENGED before the tick; a plain HOLD without a transaction is never owned and does nothing (Q2);
+//  - the HOLD precedence: rule 1 needs the same transaction established at the press edge and the tick (a replacement
+//    established during the press is cancelled, not committed); rule 2 at the tick (a stream started during the press
+//    holds the HOLD back silently, one stopped during the press does not); rule 3 sends CANCELLED{RELEASED_BY_BUTTON}
+//    (push), SessionEnded{RELEASED_BY_BUTTON} if a session is live, then asks for the drop;
+//  - Q6 (device_id under 8 bytes: Begin ERROR_UNAVAILABLE, no draw), the zero transaction_id redraw, the 120 s deadline
+//    at the button and in poll()'s due time, CANCELLED{FACTORY_RESET} only while the link is up, and the 6.3 re-check
+//    at the HOLD (SLOTS_FULL before any write; INITIAL with a slot present -> ALREADY_ENROLLED).
+//
+// Regressions guarded by part 2: a snapshot taken at the tick instead of the press edge, a dropped same-transaction
+// check, a commit at the release, a haptic or Result before the write, a removed re-check, a failed Proof not counted or
+// a timeout / replacement / KEY_ID_COLLISION counted, U with fields swapped or the label length missing, the draw order
+// swapped, a CANCELLED echoing the request id, ownership dropped at the commit, a stale S1 ERROR_UNAVAILABLE.
+//
+// Part 1 pins:
 //  - SPEC 6.4.2 pre-session check order on the BLE link, every V1_PRE_SESSION row: size and decode, then the version
 //    (only GetCapabilities answers any version; every answer carries 0x00010000 and the range [0x00010000,
 //    0x00010000]), then the body (reserved v0 numbers and device -> client bodies: ERROR_UNSUPPORTED_MESSAGE), then
 //    the 3.6 exact lengths, presence, mode and point validation (ERROR_MALFORMED). Each refusal is byte-exact, at the
 //    fixture's stage, echoes the request id and changes no state. The rows on USB and LoRa are dropped at ingress
 //    before the engine; they are replayed through the real PhoneAPI in test_kynoplan_local_only;
-//  - the "accept" rows begin_on_ble and proof_on_ble pass steps 1-6. The transaction itself does not exist yet, so
-//    step 7 answers ERROR_UNAVAILABLE (request id echoed, stage availability) and nothing is stored or started;
+//  - the "accept" rows begin_on_ble and proof_on_ble pass steps 1-6 and get step 7's answer on a device with
+//    client_static enrolled: the Begin ALREADY_ENROLLED / KEY_ID_COLLISION at mode_precondition with no draw, the Proof
+//    ERROR_ENROLLMENT_EXPIRED at transaction; nothing is stored, started or counted;
 //  - two orderings no fixture row discriminates: a v0 frame whose field lengths are also wrong is refused at the
 //    version, never at field_length; GetAuthorizationStatus at version 1 gets ERROR_VERSION_UNSUPPORTED (it is no
 //    longer exempt; only GetCapabilities is);
@@ -67,9 +96,12 @@ extern "C" void kpProbeSignalUpdate() __asm__("_ZN8kynoplan12SignalPlayer6update
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
 #include "support/KpProtocolVectorsV1.h"
 #include <ErriezCRC32.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <memory>
 #include <stdint.h>
 #include <string>
@@ -98,12 +130,18 @@ template <typename T, size_t N> constexpr size_t countOf(const T (&)[N])
     return N;
 }
 
+// One ordered log of the device's observable effects (ENR-3 order): "write", "haptic:<cue>", "send:<body>", "drop".
+typedef std::vector<std::string> EffectLog;
+
 class MemStorage : public EnrollmentStorage
 {
   public:
     uint8_t data[1024];
     size_t len = 0;
     bool exists = false;
+    EffectLog *log = nullptr;
+    bool failWrites = false; // a write that does not hold: the previous content stays (EnrollmentStorage contract)
+    int writes = 0;
     ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
     {
         n = 0;
@@ -115,7 +153,10 @@ class MemStorage : public EnrollmentStorage
     }
     bool write(const uint8_t *buf, size_t n) override
     {
-        if (n > sizeof(data))
+        writes++;
+        if (log)
+            log->push_back("write");
+        if (n > sizeof(data) || failWrites)
             return false;
         memcpy(data, buf, n);
         len = n;
@@ -147,15 +188,29 @@ const KpV1TestKey &key(const char *name)
     return V1_KEYS[0];
 }
 
-// Plays back handshake_v1_0's device-side randomness in the engine's draw order: session_id, nonce, ephemeral key.
+Bytes u32be(uint32_t v)
+{
+    return Bytes{(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
+}
+
+// Plays back device-side randomness. With `queue` / `keys` filled (the fixture flows), every draw takes the next entry
+// and must have its size, so a swapped draw order fails; otherwise handshake_v1_0's values by size (part 1).
 struct ScriptedEntropy : Entropy {
     uint32_t sessionId = 0;
     const uint8_t *deviceNonce = nullptr;
     const KpV1TestKey *ephemeral = nullptr;
     int draws = 0;
+    std::deque<Bytes> queue;
+    std::deque<const KpV1TestKey *> keys;
     bool random(uint8_t *out, size_t n) override
     {
         draws++;
+        if (!queue.empty()) {
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(queue.front().size(), n, "draw order: next scripted draw has another size");
+            memcpy(out, queue.front().data(), n);
+            queue.pop_front();
+            return true;
+        }
         if (n == 4) {
             out[0] = sessionId >> 24;
             out[1] = sessionId >> 16;
@@ -171,6 +226,12 @@ struct ScriptedEntropy : Entropy {
     bool ephemeralKeyPair(uint8_t priv[32], uint8_t pub[65]) override
     {
         draws++;
+        if (!keys.empty()) {
+            memcpy(priv, keys.front()->privateScalar.data, 32);
+            memcpy(pub, keys.front()->publicKey.data, 65);
+            keys.pop_front();
+            return true;
+        }
         TEST_ASSERT_NOT_NULL(ephemeral);
         memcpy(priv, ephemeral->privateScalar.data, 32);
         memcpy(pub, ephemeral->publicKey.data, 65);
@@ -178,16 +239,60 @@ struct ScriptedEntropy : Entropy {
     }
 };
 
+// The body name of a plaintext frame, or "secure" (the ENR-3 log entry of a send).
+std::string bodyName(const uint8_t *data, size_t len)
+{
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
+    RejectStage why = RejectStage::NONE;
+    if (!decodeFrame(data, len, f, why))
+        return "undecodable";
+    switch (f.which_body) {
+    case kynoplan_gnss_v1_Frame_enroll_challenge_tag:
+        return "challenge";
+    case kynoplan_gnss_v1_Frame_enroll_status_tag:
+        return f.body.enroll_status.state == kynoplan_gnss_v1_EnrollState_ENROLL_STATE_CANCELLED ? "cancelled" : "status";
+    case kynoplan_gnss_v1_Frame_enroll_result_tag:
+        return f.body.enroll_result.ok ? "result_ok" : "result_fail";
+    case kynoplan_gnss_v1_Frame_secure_tag:
+        return "secure";
+    case kynoplan_gnss_v1_Frame_error_tag:
+        return "error";
+    default:
+        return "other";
+    }
+}
+
 struct RecordingTransport : PhoneTransport {
     std::vector<Bytes> sent;
-    bool linkUp() override { return true; }
+    EffectLog *log = nullptr;
+    bool up = true;
+    bool hwidOk = true;
+    bool linkUp() override { return up; }
     bool queueEmpty() override { return true; }
     bool sendFrame(const uint8_t *frame, size_t len) override
     {
         sent.emplace_back(frame, frame + len);
+        if (log)
+            log->push_back("send:" + bodyName(frame, len));
         return true;
     }
     uint32_t nodeNum() override { return V1_DEVICE.nodeNum; }
+    bool hardwareId(uint8_t out[8]) override
+    {
+        memcpy(out, V1_DEVICE.hardwareId.data, 8);
+        return hwidOk;
+    }
+};
+
+struct RecordingDrop : LinkDropHook {
+    int drops = 0;
+    EffectLog *log = nullptr;
+    void requestDrop() override
+    {
+        drops++;
+        if (log)
+            log->push_back("drop");
+    }
 };
 
 struct AvailableStatus : DeviceStatus {
@@ -202,7 +307,13 @@ struct Cue {
 struct RecordingHaptics : SignalOutput {
     const uint32_t *clock = nullptr;
     std::vector<Cue> cues;
-    void haptic(HapticCue c) override { cues.push_back(Cue{clock ? *clock : 0, c}); }
+    EffectLog *log = nullptr;
+    void haptic(HapticCue c) override
+    {
+        cues.push_back(Cue{clock ? *clock : 0, c});
+        if (log)
+            log->push_back(c == HapticCue::TICK ? "haptic:tick" : c == HapticCue::SHORT ? "haptic:short" : "haptic:long");
+    }
 };
 
 // The store file v0 firmware wrote (EnrollmentStore VERSION_V1): identity, slots and the persistent failure counter.
@@ -315,10 +426,12 @@ Frame frameOf(pb_size_t tag, uint32_t requestId, uint32_t version = PROTOCOL_VER
     return f;
 }
 
-// No state may change before a transaction exists: one slot, no session, no pending handshake, no stream.
+// A refused frame changes nothing: one slot, no transaction, no session, no pending handshake, no stream.
 void expectNoStateChange(Device &d, const char *what)
 {
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, d.store.slotsUsed(), what);
+    TEST_ASSERT_FALSE_MESSAGE(d.engine.transactionForTest().active(), what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, d.engine.cooldownForTest().failures(), what);
     TEST_ASSERT_FALSE_MESSAGE(d.engine.sessionLive(), what);
     TEST_ASSERT_FALSE_MESSAGE(d.engine.handshakePending(), what);
     TEST_ASSERT_FALSE_MESSAGE(d.engine.wantsReceiverAwake(), what);
@@ -374,11 +487,24 @@ static void test_preSession_rows_byteExact_at_fixture_stage(void)
             TEST_ASSERT_EQUAL_UINT32_MESSAGE(PROTOCOL_VERSION, f.protocol_version, row.name);
             TEST_ASSERT_EQUAL_UINT32_MESSAGE(in.request_id, f.request_id, row.name);
             if (isEnrollmentBody(in.which_body)) {
-                // Steps 1-6 passed; step 7 has no transaction to run yet.
+                // Steps 1-6 passed, so step 7 (the body's rules) answers. With client_static enrolled and no transaction:
+                // an INITIAL Begin is ALREADY_ENROLLED, an ADD_PHONE Begin of client_static KEY_ID_COLLISION, a Proof EXPIRED.
+                kynoplan_gnss_v1_ErrorCode want = kynoplan_gnss_v1_ErrorCode_ERROR_ENROLLMENT_EXPIRED;
+                const char *wantStage = "transaction";
+                if (in.which_body == kynoplan_gnss_v1_Frame_enroll_begin_tag) {
+                    wantStage = "mode_precondition";
+                    const bool initial = in.body.enroll_begin.mode == kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL;
+                    TEST_ASSERT_TRUE_MESSAGE(initial || memcmp(in.body.enroll_begin.client_public_key.bytes,
+                                                               key("client_static").publicKey.data, PUBLIC_KEY_BYTES) == 0,
+                                             "test premise: the row's Begin is refused at step 7");
+                    want = initial ? kynoplan_gnss_v1_ErrorCode_ERROR_ALREADY_ENROLLED
+                                   : kynoplan_gnss_v1_ErrorCode_ERROR_KEY_ID_COLLISION;
+                }
                 TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_error_tag, f.which_body, row.name);
-                TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, f.body.error.code, row.name);
+                TEST_ASSERT_EQUAL_MESSAGE(want, f.body.error.code, row.name);
                 TEST_ASSERT_TRUE_MESSAGE(errorFieldsValid(f.body.error), row.name);
-                TEST_ASSERT_EQUAL_STRING_MESSAGE("availability", d.stage(), row.name);
+                TEST_ASSERT_EQUAL_STRING_MESSAGE(wantStage, d.stage(), row.name);
+                TEST_ASSERT_EQUAL_INT_MESSAGE(0, d.entropy.draws, row.name); // a refused Begin draws nothing
             } else {
                 TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_get_capabilities_tag, in.which_body, row.name);
                 TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_capabilities_tag, f.which_body, row.name);
@@ -850,6 +976,1121 @@ static void test_v1_store_migrated_by_begin_keeps_identity_and_no_v0_slot_authen
     TEST_ASSERT_EQUAL_UINT32(0, statusLockoutMs(d));
 }
 
+// ---- Part 2: the BLE enrollment transaction and the HOLD (stage S4)
+
+namespace
+{
+constexpr size_t FLOW_ROWS = 25;
+constexpr size_t TRANSCRIPT_ROWS = 4;
+constexpr size_t CLIENT_CHECK_ROWS = 10;
+constexpr size_t LOCKOUT_FLOW_ROWS = 7;
+constexpr size_t RECOVERY_FLOW_ROWS = 14;
+
+template <size_t N> const KpV1TestKey &keyIn(const KpV1TestKey (&table)[N], const char *name)
+{
+    for (const auto &k : table)
+        if (strcmp(k.name, name) == 0)
+            return k;
+    TEST_FAIL_MESSAGE(name);
+    return table[0];
+}
+
+EnrollmentSlot slotOf(const KpV1TestKey &k)
+{
+    EnrollmentSlot slot = {};
+    memcpy(slot.clientPublicKey, k.publicKey.data, PUBLIC_KEY_BYTES);
+    shortKeyId(slot.clientPublicKey, slot.keyId);
+    slot.flags = SLOT_FLAG_USED;
+    return slot;
+}
+
+// A device that can reboot: engine and store are rebuilt over the same storage, everything RAM-only is lost.
+struct Rig {
+    EffectLog log;
+    MemStorage storage;
+    FakeClock clock;
+    ScriptedEntropy entropy;
+    RecordingTransport transport;
+    AvailableStatus status;
+    RecordingHaptics haptics;
+    RecordingDrop drop;
+    std::unique_ptr<EnrollmentStore> store;
+    std::unique_ptr<ProtocolEngine> engine;
+    uint32_t conn = 1;
+    bool linkDown = false;
+
+    Rig(const KpV1TestKey &identity, const std::vector<const KpV1TestKey *> &enrolled)
+    {
+        storage.log = &log;
+        transport.log = &log;
+        haptics.log = &log;
+        haptics.clock = &clock.ms;
+        drop.log = &log;
+        {
+            EnrollmentStore seed(storage);
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load(1));
+            TEST_ASSERT_EQUAL(EnrollResult::OK, seed.setIdentity(identity.privateScalar.data, identity.publicKey.data));
+            for (const KpV1TestKey *k : enrolled)
+                TEST_ASSERT_EQUAL(EnrollResult::OK, seed.addSlot(slotOf(*k), false));
+        }
+        boot();
+        log.clear();
+    }
+    ~Rig()
+    {
+        engine.reset();
+        store.reset();
+    }
+    void boot()
+    {
+        engine.reset();
+        store.reset(new EnrollmentStore(storage));
+        engine.reset(new ProtocolEngine(*store, clock, entropy, transport, status, haptics));
+        engine->setLinkDrop(&drop);
+        TEST_ASSERT_TRUE(engine->begin());
+    }
+    // Power cycle: the link, the transaction and the 7.4 cooldown are gone; a factory reset completes.
+    void reboot(const KpV1TestKey *newIdentity)
+    {
+        EnrollmentStore::clearFactoryResetLatchForTest();
+        if (newIdentity)
+            entropy.keys.push_back(newIdentity);
+        transport.up = false;
+        linkDown = true;
+        boot();
+        TEST_ASSERT_TRUE_MESSAGE(entropy.keys.empty(), "the new identity was generated at boot");
+    }
+    void ensureLink()
+    {
+        if (!linkDown)
+            return;
+        conn++;
+        transport.up = true;
+        linkDown = false;
+        engine->onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION);
+    }
+    void frame(const uint8_t *data, size_t len, uint32_t t)
+    {
+        ensureLink();
+        clock.ms = t;
+        engine->onFrame(data, len, conn, t);
+    }
+    void frame(KpV1Bytes b, uint32_t t) { frame(b.data, b.size, t); }
+    void frame(const Bytes &b, uint32_t t) { frame(b.data(), b.size(), t); }
+    bool button(bool pressed, uint32_t t)
+    {
+        clock.ms = t;
+        return engine->onButton(pressed, t);
+    }
+    // Press at pressAt, the tick at pressAt + 1000 and the release in the same instant; true if every sample was owned.
+    bool hold(uint32_t pressAt)
+    {
+        bool owned = button(true, pressAt);
+        owned = button(true, pressAt + HOLD_TICK_MS) && owned;
+        return button(false, pressAt + HOLD_TICK_MS) && owned;
+    }
+    void disconnect()
+    {
+        transport.up = false;
+        linkDown = true;
+        engine->onLinkEvent(ProtocolEngine::LinkEvent::CLOSED);
+    }
+    void configRestart()
+    {
+        ensureLink();
+        engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART);
+    }
+    void factoryReset(uint32_t t)
+    {
+        EnrollmentStore::latchFactoryResetForTest();
+        clock.ms = t;
+        engine->poll(t, false, 0);
+    }
+    std::vector<Bytes> takeSent()
+    {
+        std::vector<Bytes> s;
+        s.swap(transport.sent);
+        return s;
+    }
+    // A live session of handshake_v1_0 (client_static), its SessionEstablished taken.
+    void establishFixtureSession()
+    {
+        const KpV1Handshake &v = V1_HANDSHAKE;
+        entropy.queue.push_back(u32be(v.sessionId));
+        entropy.queue.push_back(Bytes(v.deviceNonce.data, v.deviceNonce.data + v.deviceNonce.size));
+        entropy.keys.push_back(&keyIn(V1_KEYS, v.deviceEphemeralKey));
+        engine->setDeviceVersionMaxForTest(v.deviceVersionMax);
+        frame(V1_HANDSHAKE_FRAMES[0].frame, clock.ms);
+        frame(V1_HANDSHAKE_FRAMES[2].frame, clock.ms);
+        TEST_ASSERT_TRUE(engine->sessionLive());
+        const std::vector<Bytes> s = takeSent();
+        TEST_ASSERT_EQUAL_UINT32(2, s.size());
+        expectBytes(s[1], V1_SESSION_ESTABLISHED.frame, "SessionEstablished");
+        log.clear();
+    }
+};
+
+// One fixture step in the form all three fixture files share.
+struct Step {
+    enum Kind : uint8_t {
+        FRAME,
+        PRESS,
+        HOLD,
+        TIMEOUT,
+        TIMER,
+        DISCONNECT,
+        CONFIG_RESTART,
+        REBOOT,
+        FACTORY_RESET,
+        EXPIRED_HS,
+        NO_LINK
+    };
+    Kind kind;
+    const char *note;
+    KpV1Transport transport;
+    KpV1Bytes input;
+    bool timed;
+    uint32_t t;
+    bool txDraw;
+    uint32_t txId;
+    bool sessionDraw;
+    uint32_t sessionId;
+    const char *ephemeral;
+    KpV1Bytes nonce;
+    const KpV1Output *outputs;
+    uint32_t outputCount;
+    uint32_t afterFailures;
+    bool hasAfterLockout;
+    uint32_t afterLockout;
+    const KpV1Bytes *afterKeys;
+    size_t afterKeyCount;
+    uint32_t afterTxId;
+    bool afterEstablished;
+    const char *afterIdentity; // lockout only
+    const char *newIdentity;   // REBOOT after a factory reset
+    bool hasBeforeReboot;
+    uint32_t beforeRebootFailures;
+    uint32_t beforeRebootLockout;
+    uint32_t scenarioT; // lockout_timing t_ms (uptime restarts at a reboot, scenario time does not); 0 otherwise
+};
+
+Step::Kind kindOf(KpV1StepKind k)
+{
+    switch (k) {
+    case KP_V1_STEP_FRAME:
+    case KP_V1_STEP_SESSION:
+        return Step::FRAME;
+    case KP_V1_STEP_HOLD:
+        return Step::HOLD;
+    case KP_V1_STEP_PRESS:
+        return Step::PRESS;
+    case KP_V1_STEP_TIMEOUT:
+        return Step::TIMEOUT;
+    case KP_V1_STEP_BLE_DISCONNECT:
+        return Step::DISCONNECT;
+    default:
+        return Step::CONFIG_RESTART;
+    }
+}
+
+Step stepOf(const KpV1Step &s)
+{
+    return Step{kindOf(s.kind),
+                s.note,
+                s.transport,
+                s.inputFrame,
+                false,
+                0,
+                s.hasDraws,
+                s.drawTransactionId,
+                false,
+                0,
+                nullptr,
+                s.drawDeviceNonce,
+                V1_OUTPUTS + s.firstOutput,
+                s.outputCount,
+                s.afterFailures,
+                false,
+                0,
+                s.afterEnrolledKeyIds,
+                s.afterEnrolledKeyIdsCount,
+                s.afterTransactionId,
+                s.afterEstablished,
+                nullptr,
+                nullptr,
+                false,
+                0,
+                0,
+                0};
+}
+
+Step stepOf(const KpV1LockoutStep &s)
+{
+    static const Step::Kind kinds[] = {Step::FRAME,          Step::HOLD,   Step::TIMER,        Step::DISCONNECT,
+                                       Step::CONFIG_RESTART, Step::REBOOT, Step::FACTORY_RESET};
+    return Step{kinds[s.kind],
+                s.note,
+                s.transport,
+                s.inputFrame,
+                true,
+                s.uptimeMs,
+                s.hasDraws,
+                s.drawTransactionId,
+                false,
+                0,
+                nullptr,
+                s.drawDeviceNonce,
+                V1_LOCKOUT_OUTPUTS + s.firstOutput,
+                s.outputCount,
+                s.afterFailures,
+                true,
+                s.afterLockoutRemainingMs,
+                s.afterEnrolledKeyIds,
+                s.afterEnrolledKeyIdsCount,
+                s.afterTransactionId,
+                s.afterEstablished,
+                s.afterDeviceIdentityKey,
+                s.newIdentityKey,
+                s.hasBeforeReboot,
+                s.beforeRebootFailures,
+                s.beforeRebootLockoutRemainingMs,
+                s.tMs};
+}
+
+Step stepOf(const KpV1RecoveryStep &s)
+{
+    static const Step::Kind kinds[] = {Step::FRAME,      Step::HOLD,           Step::TIMEOUT,
+                                       Step::DISCONNECT, Step::CONFIG_RESTART, Step::EXPIRED_HS,
+                                       Step::REBOOT,     Step::FACTORY_RESET,  Step::NO_LINK};
+    return Step{kinds[s.kind],
+                s.note,
+                s.transport,
+                s.inputFrame,
+                false,
+                0,
+                s.hasDrawTransactionId,
+                s.drawTransactionId,
+                s.hasDrawSessionId,
+                s.drawSessionId,
+                s.drawDeviceEphemeralKey,
+                s.drawDeviceNonce,
+                V1_RECOVERY_OUTPUTS + s.firstOutput,
+                s.outputCount,
+                s.afterFailures,
+                false,
+                0,
+                s.afterEnrolledKeyIds,
+                s.afterEnrolledKeyIdsCount,
+                s.afterTransactionId,
+                s.afterEstablished,
+                nullptr,
+                s.newIdentityKey,
+                false,
+                0,
+                0,
+                0};
+}
+
+struct Counts {
+    size_t steps = 0, outputs = 0, holds = 0, presses = 0, challenges = 0;
+};
+
+// Replays one flow against a Rig: every output byte-exact and in order, every `after` field, every device draw consumed
+// exactly when a Challenge is sent (a refused Begin draws nothing). Untimed fixtures get synthetic instants 2 000 ms
+// apart; a PRESS is followed by its HOLD tick 1 000 ms later with the steps between them inside that second.
+template <size_t N>
+void replayFlow(Rig &rig, const char *flow, const std::vector<Step> &steps, const KpV1TestKey (&keys)[N], Counts &counts)
+{
+    uint32_t now = rig.clock.ms;
+    uint32_t beginAt = now;
+    bool pressPending = false;
+    uint32_t pressAt = 0;
+    uint32_t prevScenarioT = 0;
+    for (size_t i = 0; i < steps.size(); i++) {
+        const Step &s = steps[i];
+        char msg[200];
+        snprintf(msg, sizeof(msg), "%s step %u (%s)", flow, (unsigned)i, s.note ? s.note : "");
+        const uint32_t prev = now;
+        if (s.timed)
+            now = s.t;
+        else if (pressPending)
+            now = s.kind == Step::HOLD ? pressAt + HOLD_TICK_MS : now + 100;
+        else if (s.kind == Step::TIMEOUT)
+            now = beginAt + ENROLL_TRANSACTION_MS;
+        else if (s.kind == Step::EXPIRED_HS)
+            now += HANDSHAKE_EXPIRES_MS;
+        else
+            now += 2000;
+
+        rig.entropy.queue.clear();
+        rig.entropy.keys.clear();
+        if (s.txDraw) {
+            rig.entropy.queue.push_back(u32be(s.txId));
+            rig.entropy.queue.push_back(Bytes(s.nonce.data, s.nonce.data + s.nonce.size));
+        }
+        if (s.sessionDraw) {
+            rig.entropy.queue.push_back(u32be(s.sessionId));
+            rig.entropy.queue.push_back(Bytes(s.nonce.data, s.nonce.data + s.nonce.size));
+            rig.entropy.keys.push_back(&keyIn(keys, s.ephemeral));
+        }
+        const size_t queued = rig.entropy.queue.size();
+        counts.steps++;
+
+        switch (s.kind) {
+        case Step::FRAME:
+            if (s.transport == KP_V1_TRANSPORT_BLE)
+                rig.frame(s.input, now);
+            else
+                rig.clock.ms = now; // USB / LoRa: dropped at ingress (test_kynoplan_local_only), never reaches the engine
+            break;
+        case Step::PRESS:
+            // Owned exactly when the transaction is established at the press edge (6.2 step 4).
+            TEST_ASSERT_EQUAL_MESSAGE(rig.engine->transactionForTest().established(), rig.button(true, now), msg);
+            pressPending = true;
+            pressAt = now;
+            counts.presses++;
+            break;
+        case Step::HOLD: {
+            counts.holds++;
+            if (!pressPending) {
+                uint32_t press = now - HOLD_TICK_MS;
+                if (!s.timed)
+                    press = prev + 1;
+                else if (press < prev)
+                    press = prev; // the press edge comes after the previous step (wrap-free: fixture instants are small)
+                rig.button(true, press);
+                now = press + HOLD_TICK_MS;
+                if (s.timed && i + 1 < steps.size())
+                    TEST_ASSERT_TRUE_MESSAGE(now <= steps[i + 1].t, "harness: the tick fits before the next step");
+            }
+            rig.button(true, now);
+            const std::vector<Bytes> atTick = rig.transport.sent;
+            const size_t logAtTick = rig.log.size();
+            rig.button(false, now);
+            TEST_ASSERT_TRUE_MESSAGE(atTick == rig.transport.sent, "the HOLD acts at its tick, never at the release");
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(logAtTick, rig.log.size(), msg);
+            pressPending = false;
+            break;
+        }
+        case Step::TIMEOUT:
+            rig.clock.ms = now - 1;
+            rig.engine->poll(now - 1, false, 0);
+            TEST_ASSERT_TRUE_MESSAGE(rig.transport.sent.empty(), "nothing at Begin + 119 999");
+            // fallthrough
+        case Step::TIMER:
+        case Step::EXPIRED_HS:
+            rig.clock.ms = now;
+            rig.engine->poll(now, false, 0);
+            break;
+        case Step::DISCONNECT:
+            rig.clock.ms = now;
+            rig.disconnect();
+            break;
+        case Step::CONFIG_RESTART:
+            rig.clock.ms = now;
+            rig.configRestart();
+            break;
+        case Step::REBOOT:
+            if (s.hasBeforeReboot) { // at the reboot's instant on the old boot's uptime
+                const uint32_t upBefore = prev + (s.scenarioT - prevScenarioT);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.beforeRebootFailures, rig.engine->cooldownForTest().failures(), msg);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.beforeRebootLockout, rig.engine->cooldownForTest().remainingMs(upBefore), msg);
+            }
+            rig.clock.ms = now;
+            rig.reboot(s.newIdentity ? &keyIn(keys, s.newIdentity) : nullptr);
+            break;
+        case Step::FACTORY_RESET:
+            rig.factoryReset(now);
+            break;
+        case Step::NO_LINK:
+            break; // client side: phone B cannot connect, nothing reaches the device
+        }
+
+        // Outputs, byte for byte and in order (lost outputs are sent; the loss is the link's).
+        const std::vector<Bytes> sent = rig.takeSent();
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.outputCount, sent.size(), msg);
+        bool challenged = false;
+        for (uint32_t o = 0; o < s.outputCount; o++) {
+            const KpV1Output &want = s.outputs[o];
+            TEST_ASSERT_EQUAL_MESSAGE(KP_V1_TRANSPORT_BLE, want.transport, msg);
+            expectBytes(sent[o], want.frame, msg);
+            const std::string name = bodyName(sent[o].data(), sent[o].size());
+            challenged = challenged || name == "challenge";
+            if (name == "challenge")
+                beginAt = now;
+            counts.outputs++;
+        }
+        counts.challenges += challenged ? 1 : 0;
+        const bool handshakeChallenge = s.sessionDraw && !sent.empty();
+        if (queued)
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(challenged || handshakeChallenge ? 0 : queued, rig.entropy.queue.size(), msg);
+
+        // after: the 7.4 counter (and cooldown), the enrolled keys in slot order, the transaction, the signing identity.
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.afterFailures, rig.engine->cooldownForTest().failures(), msg);
+        if (s.hasAfterLockout)
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.afterLockout, rig.engine->cooldownForTest().remainingMs(now), msg);
+        EnrollmentSlot slots[ENROLL_SLOT_COUNT];
+        const size_t n = rig.store->list(slots, ENROLL_SLOT_COUNT);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.afterKeyCount, n, msg);
+        for (size_t k = 0; k < n && k < s.afterKeyCount; k++)
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(s.afterKeys[k].data, slots[k].keyId, KEY_ID_BYTES, msg);
+        const EnrollTransaction &txn = rig.engine->transactionForTest();
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(s.afterTxId, txn.active() ? txn.id() : 0, msg);
+        TEST_ASSERT_EQUAL_MESSAGE(s.afterEstablished, txn.established(), msg);
+        if (s.afterIdentity && rig.store->hasIdentity())
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(keyIn(keys, s.afterIdentity).publicKey.data, rig.store->identityPublic(),
+                                             PUBLIC_KEY_BYTES, msg);
+        if (s.afterIdentity && !rig.store->hasIdentity())
+            TEST_ASSERT_EQUAL_MESSAGE(Step::FACTORY_RESET, s.kind, msg); // wiped until the next boot generates one
+        // Nothing on the button is ever counted, and only a rule 3 HOLD drops the link.
+        if (s.kind != Step::HOLD)
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, rig.drop.drops, msg);
+        rig.drop.drops = 0;
+        prevScenarioT = s.scenarioT;
+    }
+}
+} // namespace
+
+// Every row of the part-2 tables is replayed below.
+static void test_v1_enroll_part2_tables_complete(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(FLOW_ROWS, countOf(V1_FLOWS));
+    TEST_ASSERT_EQUAL_UINT32(TRANSCRIPT_ROWS, countOf(V1_TRANSCRIPTS));
+    TEST_ASSERT_EQUAL_UINT32(CLIENT_CHECK_ROWS, countOf(V1_CLIENT_CHECKS));
+    TEST_ASSERT_EQUAL_UINT32(LOCKOUT_FLOW_ROWS, countOf(V1_LOCKOUT_FLOWS));
+    TEST_ASSERT_EQUAL_UINT32(RECOVERY_FLOW_ROWS, countOf(V1_RECOVERY_FLOWS));
+    TEST_ASSERT_EQUAL_UINT32(ENROLL_TRANSACTION_MS, V1_DEVICE.transactionTimeoutMs);
+    TEST_ASSERT_EQUAL_UINT32(ENROLL_TRANSACTION_MS, V1_LOCKOUT_DEVICE.transactionTimeoutMs);
+    TEST_ASSERT_EQUAL_UINT32(ENROLL_TRANSACTION_MS, V1_RECOVERY_DEVICE.transactionTimeoutMs);
+    TEST_ASSERT_EQUAL_MEMORY(V1_DEVICE.hardwareId.data, V1_LOCKOUT_DEVICE.hardwareId.data, HARDWARE_ID_BYTES);
+    TEST_ASSERT_EQUAL_MEMORY(V1_DEVICE.hardwareId.data, V1_RECOVERY_DEVICE.hardwareId.data, HARDWARE_ID_BYTES);
+    TEST_ASSERT_EQUAL_UINT32(V1_DEVICE.nodeNum, V1_LOCKOUT_DEVICE.nodeNum);
+    TEST_ASSERT_EQUAL_UINT32(V1_DEVICE.nodeNum, V1_RECOVERY_DEVICE.nodeNum);
+}
+
+// SPEC 6.4.3: U, both signed messages (labels KPGNSS-v1/ble-enroll-device, -client), the RFC 6979 device signature,
+// H256(U) and key_id from the firmware builders, byte for byte; the client signature verifies over the client message.
+static void test_transcripts_U_labels_and_signatures_byteExact(void)
+{
+    for (const KpV1Transcript &t : V1_TRANSCRIPTS) {
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(PROTOCOL_VERSION, t.protocolVersion, t.name);
+        const KpV1TestKey &device = key(t.deviceKey);
+        uint8_t u[ENROLL_TRANSCRIPT_MAX_BYTES];
+        const size_t uLen = enrollTranscript(t.protocolVersion, t.transactionId, (uint8_t)t.mode, t.nodeNum, t.hardwareId.data,
+                                             t.deviceIdentityKey.data, t.deviceNonce.data, t.clientPublicKey.data,
+                                             t.clientNonce.data, t.labelUtf8.data, t.labelUtf8.size, u);
+        expectBytes(u, uLen, t.U, t.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(ENROLL_TRANSCRIPT_MIN_BYTES + t.labelUtf8.size, uLen, t.name);
+        uint8_t dm[ENROLL_DEVICE_MESSAGE_MAX_BYTES];
+        expectBytes(dm, enrollDeviceMessage(u, uLen, dm), t.deviceSignedMessage, t.name);
+        uint8_t sig[SIGNATURE_BYTES];
+        TEST_ASSERT_TRUE(crypto::ecdsaSign(device.privateScalar.data, device.publicKey.data, t.deviceSignedMessage.data,
+                                           t.deviceSignedMessage.size, sig));
+        expectBytes(sig, sizeof(sig), t.deviceSignature, t.name);
+        uint8_t cm[ENROLL_CLIENT_MESSAGE_MAX_BYTES];
+        expectBytes(cm, enrollClientMessage(u, uLen, t.deviceSignature.data, cm), t.clientSignedMessage, t.name);
+        TEST_ASSERT_TRUE_MESSAGE(crypto::ecdsaVerify(t.clientPublicKey.data, t.clientSignedMessage.data,
+                                                     t.clientSignedMessage.size, t.clientSignature.data),
+                                 t.name);
+        uint8_t h[crypto::SHA256_LEN];
+        crypto::sha256(u, uLen, h);
+        expectBytes(h, sizeof(h), t.transcriptHash, t.name);
+        uint8_t kid[KEY_ID_BYTES];
+        shortKeyId(t.clientPublicKey.data, kid);
+        expectBytes(kid, sizeof(kid), t.keyId, t.name);
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(device.publicKey.data, t.deviceIdentityKey.data, PUBLIC_KEY_BYTES, t.name);
+    }
+}
+
+// The device side of the client checks: a device_signature verifies over the device's own U only, never over the U a
+// client built from a tampered value, and never under the USB-era label; the Challenge carries the device's node_num
+// and a device_id under 8 bytes makes enrollment unavailable (Q6), so no U is ever built from a short id.
+static void test_clientChecks_device_signature_binds_device_U_only(void)
+{
+    size_t withU = 0;
+    for (const KpV1ClientCheck &c : V1_CLIENT_CHECKS) {
+        TEST_ASSERT_FALSE_MESSAGE(c.clientVerifies, c.name);
+        if (c.deviceU.size == 0)
+            continue;
+        withU++;
+        uint8_t m[ENROLL_DEVICE_MESSAGE_MAX_BYTES];
+        size_t n = enrollDeviceMessage(c.deviceU.data, c.deviceU.size, m);
+        const bool usbEra = c.deviceSignedMessage.size != 0;
+        TEST_ASSERT_EQUAL_MESSAGE(!usbEra, crypto::ecdsaVerify(c.deviceIdentityKey.data, m, n, c.deviceSignature.data), c.name);
+        if (usbEra)
+            TEST_ASSERT_TRUE_MESSAGE(crypto::ecdsaVerify(c.deviceIdentityKey.data, c.deviceSignedMessage.data,
+                                                         c.deviceSignedMessage.size, c.deviceSignature.data),
+                                     c.name);
+        n = enrollDeviceMessage(c.clientU.data, c.clientU.size, m);
+        TEST_ASSERT_FALSE_MESSAGE(crypto::ecdsaVerify(c.deviceIdentityKey.data, m, n, c.deviceSignature.data), c.name);
+    }
+    TEST_ASSERT_EQUAL_UINT32(8, withU);
+}
+
+// SPEC 6.2-6.4 and 3.4 rules 1 and 3: all 25 ble_enrollment flows through the engine.
+static void test_bleEnrollment_flows_byteExact_every_after_field(void)
+{
+    Counts counts;
+    for (const KpV1Flow &f : V1_FLOWS) {
+        std::vector<const KpV1TestKey *> enrolled;
+        for (size_t k = 0; k < f.initialEnrolledKeysCount; k++)
+            enrolled.push_back(&key(f.initialEnrolledKeys[k]));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(ENROLLMENT_SLOTS, f.slotsTotal, f.name);
+        Rig rig(key("device_identity"), enrolled);
+        if (f.hasSession)
+            rig.establishFixtureSession();
+        std::vector<Step> steps;
+        for (uint32_t i = 0; i < f.stepCount; i++) {
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(&f - V1_FLOWS, V1_STEPS[f.firstStep + i].flow, f.name);
+            steps.push_back(stepOf(V1_STEPS[f.firstStep + i]));
+        }
+        replayFlow(rig, f.name, steps, V1_KEYS, counts);
+    }
+    TEST_ASSERT_EQUAL_UINT32(countOf(V1_STEPS), counts.steps);
+    TEST_ASSERT_EQUAL_UINT32(countOf(V1_OUTPUTS), counts.outputs);
+    TEST_ASSERT_EQUAL_UINT32(2, counts.presses);
+}
+
+// SPEC 7.4 / 10.4: all lockout_timing flows on the device's uptime clock (reboots restart it at 0).
+static void test_lockoutTiming_flows_byteExact_every_after_field(void)
+{
+    Counts counts;
+    for (const KpV1LockoutFlow &f : V1_LOCKOUT_FLOWS) {
+        std::vector<const KpV1TestKey *> enrolled;
+        for (size_t k = 0; k < f.initialEnrolledKeysCount; k++)
+            enrolled.push_back(&keyIn(V1_LOCKOUT_KEYS, f.initialEnrolledKeys[k]));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, f.initialFailures, f.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, f.initialLockoutRemainingMs, f.name);
+        TEST_ASSERT_FALSE_MESSAGE(f.hasSession, f.name);
+        Rig rig(keyIn(V1_LOCKOUT_KEYS, f.initialDeviceIdentityKey), enrolled);
+        rig.clock.ms = 0;
+        std::vector<Step> steps;
+        for (uint32_t i = 0; i < f.stepCount; i++)
+            steps.push_back(stepOf(V1_LOCKOUT_STEPS[f.firstStep + i]));
+        replayFlow(rig, f.name, steps, V1_LOCKOUT_KEYS, counts);
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+    TEST_ASSERT_EQUAL_UINT32(countOf(V1_LOCKOUT_STEPS), counts.steps);
+    TEST_ASSERT_EQUAL_UINT32(countOf(V1_LOCKOUT_OUTPUTS), counts.outputs);
+}
+
+// SPEC 6.2 Lost result: all enrollment_recovery flows, the BLE verification handshakes included (session_id, nonce and
+// ephemeral key from the fixture's draws; SessionEstablished byte-exact).
+static void test_enrollmentRecovery_flows_byteExact_every_after_field(void)
+{
+    Counts counts;
+    for (const KpV1RecoveryFlow &f : V1_RECOVERY_FLOWS) {
+        std::vector<const KpV1TestKey *> enrolled;
+        for (size_t k = 0; k < f.initialEnrolledKeysCount; k++)
+            enrolled.push_back(&keyIn(V1_RECOVERY_KEYS, f.initialEnrolledKeys[k]));
+        Rig rig(keyIn(V1_RECOVERY_KEYS, "device_identity"), enrolled);
+        std::vector<Step> steps;
+        for (uint32_t i = 0; i < f.stepCount; i++)
+            steps.push_back(stepOf(V1_RECOVERY_STEPS[f.firstStep + i]));
+        replayFlow(rig, f.name, steps, V1_RECOVERY_KEYS, counts);
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+    TEST_ASSERT_EQUAL_UINT32(countOf(V1_RECOVERY_STEPS), counts.steps);
+    TEST_ASSERT_EQUAL_UINT32(countOf(V1_RECOVERY_OUTPUTS), counts.outputs);
+}
+
+namespace
+{
+// An INITIAL transaction of transcripts[0] (initial_ok) on an empty device, established at `at`, outputs taken.
+void establishInitial(Rig &rig, uint32_t at)
+{
+    const KpV1Flow &f = V1_FLOWS[0];
+    const KpV1Step &begin = V1_STEPS[f.firstStep];
+    rig.entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig.entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig.frame(begin.inputFrame, at);
+    rig.frame(V1_STEPS[f.firstStep + 1].inputFrame, at);
+    TEST_ASSERT_TRUE(rig.engine->transactionForTest().established());
+    TEST_ASSERT_EQUAL_UINT32(2, rig.takeSent().size());
+    rig.log.clear();
+}
+
+std::unique_ptr<Rig> emptyRig()
+{
+    return std::unique_ptr<Rig>(new Rig(key("device_identity"), {}));
+}
+
+Frame decodeSent(const Bytes &b)
+{
+    return decodeOk(b.data(), b.size(), "sent frame");
+}
+} // namespace
+
+// ENR-3: the durable write, then the success haptic, then EnrollResult; nothing at the release. Kills a haptic or a
+// Result before the write and a commit at the release.
+static void test_commit_order_write_then_haptic_then_result(void)
+{
+    auto rig = emptyRig();
+    establishInitial(*rig, 10000);
+    TEST_ASSERT_TRUE(rig->button(true, 11000));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig->log.size(), "nothing at the press edge");
+    TEST_ASSERT_TRUE(rig->button(true, 11999));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig->log.size(), "nothing at 999 ms");
+    TEST_ASSERT_TRUE(rig->button(true, 12000));
+    const EffectLog want = {"write", "haptic:short", "send:result_ok"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "ENR-3 order: write, success haptic, Result");
+    TEST_ASSERT_EQUAL_UINT32(1, rig->store->slotsUsed());
+    TEST_ASSERT_TRUE(rig->button(false, 12500));
+    rig->engine->poll(12300, false, 0);
+    const EffectLog after = {"write", "haptic:short", "send:result_ok", "haptic:short"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == after, "the second SHORT 300 ms later; the release adds nothing");
+    TEST_ASSERT_EQUAL_INT(0, rig->drop.drops);
+    // Durable: a reboot right after keeps the slot (initial_reboot_after_durable_write).
+    rig->reboot(nullptr);
+    TEST_ASSERT_EQUAL_UINT32(1, rig->store->slotsUsed());
+}
+
+// ENR-3 failure path: a write that does not hold -> Result{STORAGE} after the FAILURE haptic, nothing stored, not
+// counted; a reboot finds the store as before the write (the reboot-before-durable-write storage fault).
+static void test_commit_failed_write_storage_result_nothing_stored(void)
+{
+    auto rig = emptyRig();
+    establishInitial(*rig, 10000);
+    rig->storage.failWrites = true;
+    rig->hold(11000);
+    const EffectLog want = {"write", "haptic:long", "send:result_fail"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "failed write, FAILURE, Result");
+    const std::vector<Bytes> sent = rig->takeSent();
+    const Frame r = decodeSent(sent[0]);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_STORAGE, r.body.enroll_result.error);
+    TEST_ASSERT_FALSE(r.body.enroll_result.ok);
+    TEST_ASSERT_EQUAL_UINT32(0, r.request_id);
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store->slotsUsed());
+    TEST_ASSERT_FALSE(rig->engine->transactionForTest().active());
+    TEST_ASSERT_EQUAL_UINT32(0, rig->engine->cooldownForTest().failures());
+    rig->storage.failWrites = false;
+    rig->reboot(nullptr);
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store->slotsUsed());
+}
+
+namespace
+{
+// Flash behind the real AtomicFileStorage: operations numbered from 0; from powerLossAt on nothing reaches flash (the
+// power went), and reboot() brings it back with what was durable.
+class CrashFs : public FileOps
+{
+  public:
+    std::map<std::string, Bytes> files;
+    int ops = 0;
+    int powerLossAt = -1;
+    int renameAt = -1; // the operation that made the last write durable
+    void lock() override {}
+    void unlock() override {}
+    FileStat stat(const char *p) override
+    {
+        if (!step())
+            return FileStat::ERROR;
+        return files.count(p) ? FileStat::FOUND : FileStat::NOT_FOUND;
+    }
+    bool mkdir(const char *) override { return step(); }
+    bool remove(const char *p) override { return step() && files.erase(p) > 0; }
+    bool create(const char *p, const uint8_t *buf, size_t len) override
+    {
+        if (!step())
+            return false;
+        files[p].assign(buf, buf + len);
+        return true;
+    }
+    EnrollmentStorage::ReadStatus read(const char *p, uint8_t *buf, size_t cap, size_t &n) override
+    {
+        n = 0;
+        if (!step())
+            return EnrollmentStorage::ReadStatus::ERROR;
+        auto it = files.find(p);
+        if (it == files.end())
+            return EnrollmentStorage::ReadStatus::MISSING;
+        n = it->second.size() < cap ? it->second.size() : cap;
+        memcpy(buf, it->second.data(), n);
+        return EnrollmentStorage::ReadStatus::OK;
+    }
+    bool rename(const char *from, const char *to) override
+    {
+        const int k = ops;
+        if (!step() || !files.count(from))
+            return false;
+        files[to] = files[from];
+        files.erase(from);
+        renameAt = k;
+        return true;
+    }
+    void reboot()
+    {
+        powerLossAt = -1;
+        ops = 0;
+    }
+
+  private:
+    bool step()
+    {
+        const int k = ops++;
+        return powerLossAt < 0 || k < powerLossAt;
+    }
+};
+} // namespace
+
+// ENR-3 with the real atomic write (enrollment_recovery initial_reboot_before / after_durable_write): the power goes
+// at every operation of the HOLD's write in turn, then the device boots over the same flash. Before the rename
+// nothing is stored (the leftover temporary copy is rolled back at boot, the identity is kept) and no Result{ok} was
+// ever sent; from the rename on the slot is there after the boot. Kills a Result or success haptic ahead of the
+// durable write and a commit that survives an interrupted write.
+static void test_power_loss_at_every_write_operation_of_the_commit(void)
+{
+    const KpV1Flow &f = V1_FLOWS[0];
+    const KpV1Step &begin = V1_STEPS[f.firstStep];
+    bool sawBefore = false, sawAfter = false;
+    for (int k = 0; k < 16; k++) {
+        CrashFs fs;
+        AtomicFileStorage storage(fs);
+        {
+            EnrollmentStore seed(storage);
+            TEST_ASSERT_EQUAL(LoadStatus::MISSING, seed.load(1));
+            TEST_ASSERT_EQUAL(EnrollResult::OK,
+                              seed.setIdentity(key("device_identity").privateScalar.data, key("device_identity").publicKey.data));
+        }
+        FakeClock clock;
+        ScriptedEntropy entropy;
+        RecordingTransport transport;
+        AvailableStatus status;
+        RecordingHaptics haptics;
+        EffectLog log;
+        transport.log = &log;
+        haptics.log = &log;
+        bool committedCleanly = false;
+        {
+            EnrollmentStore store(storage);
+            ProtocolEngine engine(store, clock, entropy, transport, status, haptics);
+            TEST_ASSERT_TRUE(engine.begin());
+            entropy.queue.push_back(u32be(begin.drawTransactionId));
+            entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+            engine.onFrame(begin.inputFrame.data, begin.inputFrame.size, 1, 1000);
+            engine.onFrame(V1_STEPS[f.firstStep + 1].inputFrame.data, V1_STEPS[f.firstStep + 1].inputFrame.size, 1, 1000);
+            TEST_ASSERT_TRUE(engine.transactionForTest().established());
+            log.clear();
+            fs.renameAt = -1;
+            fs.powerLossAt = fs.ops + k;
+            engine.onButton(true, 2000);
+            engine.onButton(true, 3000);
+            committedCleanly = fs.renameAt >= 0;
+            const bool sentOk = std::find(log.begin(), log.end(), "send:result_ok") != log.end();
+            const bool hapticOk = std::find(log.begin(), log.end(), "haptic:short") != log.end();
+            TEST_ASSERT_TRUE_MESSAGE(!sentOk || committedCleanly, "Result{ok} without a durable write");
+            TEST_ASSERT_TRUE_MESSAGE(!hapticOk || committedCleanly, "success haptic without a durable write");
+        }
+        fs.reboot();
+        EnrollmentStore rebooted(storage);
+        ProtocolEngine engine(rebooted, clock, entropy, transport, status, haptics);
+        TEST_ASSERT_TRUE(engine.begin());
+        TEST_ASSERT_FALSE_MESSAGE(fs.files.count(ENROLLMENT_FILE_TMP_PATH), "the temporary copy is rolled back at boot");
+        TEST_ASSERT_EQUAL_MEMORY(key("device_identity").publicKey.data, rebooted.identityPublic(), PUBLIC_KEY_BYTES);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(committedCleanly ? 1 : 0, rebooted.slotsUsed(), "stored exactly if durable");
+        sawBefore = sawBefore || !committedCleanly;
+        sawAfter = sawAfter || committedCleanly; // k past the write's last operation: no power loss at all
+    }
+    TEST_ASSERT_TRUE(sawBefore);
+    TEST_ASSERT_TRUE(sawAfter);
+}
+
+// Ownership: a 4 s hold that committed stays owned on every sample up to and including its release (no stock long
+// press or shutdown can start), and the next press, with no transaction left, is not owned. Kills ownership dropped at
+// the commit.
+static void test_ownership_commit_press_owned_until_release_4s(void)
+{
+    auto rig = emptyRig();
+    establishInitial(*rig, 10000);
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(false, 10500), "an idle sample at WAITING_FOR_HOLD is owned");
+    uint32_t t = 11000;
+    for (; t <= 15000; t += 50)
+        TEST_ASSERT_TRUE_MESSAGE(rig->button(true, t), "owned through the 4 s hold");
+    TEST_ASSERT_EQUAL_UINT32(1, rig->store->slotsUsed());
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(false, t), "the release sample is owned");
+    TEST_ASSERT_FALSE(rig->button(false, t + 50));
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(true, t + 100), "the next press: no transaction, not owned");
+    TEST_ASSERT_FALSE(rig->button(true, t + 5000));
+    TEST_ASSERT_FALSE(rig->button(false, t + 5050));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig->store->slotsUsed(), "one press, one commit");
+}
+
+// Ownership at NONE and CHALLENGED: nothing is owned before the tick. A plain HOLD with no transaction (link up) is
+// observed, not owned, and sends and drops nothing in S4 (Q2; the plain release is S5b). A HOLD at CHALLENGED cancels
+// at its tick and is owned from then until its release.
+static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(void)
+{
+    auto rig = emptyRig();
+    for (uint32_t t = 1000; t <= 6000; t += 50)
+        TEST_ASSERT_FALSE_MESSAGE(rig->button(true, t), "a plain HOLD outside a transaction is never owned");
+    TEST_ASSERT_FALSE(rig->button(false, 6050));
+    TEST_ASSERT_EQUAL_UINT32(0, rig->log.size());
+    TEST_ASSERT_EQUAL_INT(0, rig->drop.drops);
+
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[0].firstStep];
+    rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig->frame(begin.inputFrame, 7000);
+    rig->takeSent();
+    rig->log.clear();
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(false, 7100), "an idle sample at CHALLENGED is not owned");
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 8000), "a press at CHALLENGED is not owned");
+    TEST_ASSERT_FALSE(rig->button(true, 8999));
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(true, 9000), "the cancelling tick owns the press");
+    TEST_ASSERT_TRUE(rig->button(true, 13000));
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(false, 13050), "until its release");
+    TEST_ASSERT_FALSE(rig->button(false, 13100));
+    const EffectLog want = {"haptic:tick", "send:cancelled", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "rule 3: tick, CANCELLED, then the drop");
+    const Frame c = decodeSent(rig->takeSent()[0]);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON, c.body.enroll_status.reason);
+    TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, c.body.enroll_status.transaction_id);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, c.request_id, "a push, never the Begin's request id");
+    TEST_ASSERT_EQUAL_UINT32(0, rig->engine->cooldownForTest().failures());
+}
+
+// ENR-2, same transaction: a press at WAITING_FOR_HOLD of transaction A, then a replacement B that is established before
+// the tick. The tick must not commit B (its press edge came before B existed): rule 3 cancels B. Kills a commit
+// condition that checks only "established at the edge and now".
+static void test_press_edge_on_replaced_transaction_never_commits_the_new_one(void)
+{
+    auto rig = emptyRig();
+    establishInitial(*rig, 10000);
+    TEST_ASSERT_TRUE(rig->button(true, 11000));
+    const KpV1Flow &r = V1_FLOWS[8]; // press_edge_after_waiting_for_hold_commits: another transaction of the same key
+    const KpV1Step &begin = V1_STEPS[r.firstStep];
+    rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig->frame(begin.inputFrame, 11100);
+    rig->frame(V1_STEPS[r.firstStep + 1].inputFrame, 11200);
+    TEST_ASSERT_TRUE(rig->engine->transactionForTest().established());
+    TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, rig->engine->transactionForTest().id());
+    rig->takeSent();
+    TEST_ASSERT_TRUE(rig->button(true, 12000));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig->store->slotsUsed(), "a press before B was established committed B");
+    const std::vector<Bytes> sent = rig->takeSent();
+    TEST_ASSERT_EQUAL_UINT32(1, sent.size());
+    const Frame c = decodeSent(sent[0]);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON, c.body.enroll_status.reason);
+    TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, c.body.enroll_status.transaction_id);
+}
+
+// Rule 3 beside a live session (REL-7): CANCELLED, then SessionEnded{RELEASED_BY_BUTTON} sealed in the session, then the
+// drop; the session ends, the stored enrollments do not change.
+static void test_rule3_with_live_session_sessionEnded_before_drop(void)
+{
+    Rig rig(key("device_identity"), {&key("client_static")});
+    rig.establishFixtureSession();
+    const KpV1Flow &f = V1_FLOWS[3]; // add_phone_ok_hold
+    const KpV1Step &begin = V1_STEPS[f.firstStep];
+    rig.entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig.entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig.frame(begin.inputFrame, rig.clock.ms + 100);
+    rig.takeSent();
+    rig.log.clear();
+    rig.hold(rig.clock.ms + 100);
+    const EffectLog want = {"haptic:tick", "send:cancelled", "send:secure", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig.log == want, "CANCELLED, SessionEnded, then the drop");
+    TEST_ASSERT_FALSE(rig.engine->sessionLive());
+    const std::vector<Bytes> sent = rig.takeSent();
+    TEST_ASSERT_EQUAL_UINT32(SECURE_FRAME_BYTES, sent[1].size());
+    SecureChannel client;
+    TEST_ASSERT_TRUE(client.begin(V1_SESSION.sessionId, PROTOCOL_VERSION, V1_SESSION.kC2d.data, V1_SESSION.kD2c.data,
+                                  SecureChannel::Role::CLIENT));
+    SecureMessage m;
+    RejectStage why = RejectStage::NONE;
+    TEST_ASSERT_TRUE(client.open(decodeSent(sent[1]), m, why));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_session_ended_tag, m.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SessionEndReason_SESSION_END_REASON_RELEASED_BY_BUTTON, m.body.session_ended.reason);
+    TEST_ASSERT_EQUAL_UINT32(1, rig.store->slotsUsed());
+}
+
+// RC2, rule 2 at the tick: with a CHALLENGED transaction, a stream that runs at the tick (also one started during the
+// press) holds the HOLD back: nothing sent, no haptic (Q8), not owned, the transaction stays. A stream stopped during the
+// press does not: rule 3 cancels.
+static void test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels(void)
+{
+    Rig rig(key("device_identity"), {&key("client_static")});
+    rig.establishFixtureSession();
+    SecureChannel client;
+    TEST_ASSERT_TRUE(client.begin(V1_SESSION.sessionId, PROTOCOL_VERSION, V1_SESSION.kC2d.data, V1_SESSION.kD2c.data,
+                                  SecureChannel::Role::CLIENT));
+    uint32_t rid = 100;
+    auto sendSecure = [&](pb_size_t tag, uint32_t at) {
+        SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
+        m.request_id = ++rid;
+        m.which_body = tag;
+        if (tag == kynoplan_gnss_v1_SecureMessage_start_stream_tag) {
+            m.body.start_stream.requested_period_ms = 1000;
+            rig.entropy.queue.push_back(u32be(0x0a0b0c0d)); // the stream_id draw
+        }
+        uint8_t f[SECURE_FRAME_BYTES];
+        TEST_ASSERT_TRUE(client.seal(m, f));
+        rig.frame(f, sizeof(f), at);
+        const std::vector<Bytes> s = rig.takeSent();
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, s.size(), "one StreamStatus");
+        SecureMessage resp;
+        RejectStage why = RejectStage::NONE;
+        TEST_ASSERT_TRUE_MESSAGE(client.open(decodeSent(s[0]), resp, why), rejectStageName(why));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_SecureMessage_stream_status_tag, resp.which_body,
+                                         std::to_string((int)resp.body.error.code).c_str());
+    };
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[3].firstStep];
+    rig.entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig.entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    uint32_t t = rig.clock.ms + 100;
+    rig.frame(begin.inputFrame, t);
+    rig.takeSent();
+    // Started during the press: ignored at the tick.
+    TEST_ASSERT_FALSE(rig.button(true, t + 100));
+    sendSecure(kynoplan_gnss_v1_SecureMessage_start_stream_tag, t + 200);
+    TEST_ASSERT_TRUE(rig.engine->wantsReceiverAwake());
+    rig.log.clear();
+    TEST_ASSERT_FALSE_MESSAGE(rig.button(true, t + 1100), "an ignored HOLD is not owned");
+    TEST_ASSERT_FALSE(rig.button(false, t + 1200));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.log.size(), "ignored: nothing sent, no haptic, no drop");
+    TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, rig.engine->transactionForTest().id());
+    // Running at the press and at the tick: ignored.
+    rig.hold(t + 1500);
+    TEST_ASSERT_EQUAL_UINT32(0, rig.log.size());
+    TEST_ASSERT_TRUE(rig.engine->transactionForTest().active());
+    // Stopped during the press: rule 3 cancels.
+    TEST_ASSERT_FALSE(rig.button(true, t + 3000));
+    sendSecure(kynoplan_gnss_v1_SecureMessage_stop_stream_tag, t + 3100);
+    TEST_ASSERT_FALSE(rig.engine->wantsReceiverAwake());
+    rig.log.clear();
+    TEST_ASSERT_TRUE(rig.button(true, t + 4000));
+    TEST_ASSERT_FALSE(rig.engine->transactionForTest().active());
+    TEST_ASSERT_EQUAL_STRING("send:cancelled", rig.log.at(1).c_str());
+}
+
+// Q6: a device_id under 8 bytes makes EnrollBegin ERROR_UNAVAILABLE (request id echoed, stage availability): no draw,
+// no transaction, a live one untouched.
+static void test_short_device_id_begin_unavailable_no_draw(void)
+{
+    auto rig = emptyRig();
+    rig->transport.hwidOk = false;
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[0].firstStep];
+    rig->frame(begin.inputFrame, 1000);
+    const Frame e = decodeSent(rig->takeSent().at(0));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, e.body.error.code);
+    TEST_ASSERT_EQUAL_UINT32(31, e.request_id);
+    TEST_ASSERT_EQUAL_STRING("availability", rejectStageName(rig->engine->lastRejectStage()));
+    TEST_ASSERT_EQUAL_INT(0, rig->entropy.draws);
+    TEST_ASSERT_FALSE(rig->engine->transactionForTest().active());
+}
+
+// Draw order per Begin: random(4) transaction_id big-endian, redrawn while 0, then random(16) device_nonce; the
+// Challenge carries the second id and the transcript is bound to it (the Proof of initial_ok still verifies).
+static void test_begin_redraws_zero_transaction_id(void)
+{
+    auto rig = emptyRig();
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[0].firstStep];
+    rig->entropy.queue.push_back(u32be(0));
+    rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig->frame(begin.inputFrame, 1000);
+    TEST_ASSERT_EQUAL_UINT32(0, rig->entropy.queue.size());
+    expectBytes(rig->takeSent().at(0), V1_OUTPUTS[begin.firstOutput].frame, "Challenge after a zero draw");
+}
+
+// 10.4 at the button: a press at WAITING_FOR_HOLD whose tick falls at or after Begin + 120 000 commits nothing; the
+// timeout is pushed first, and the press stays owned until its release.
+static void test_tick_after_transaction_deadline_commits_nothing(void)
+{
+    auto rig = emptyRig();
+    establishInitial(*rig, 10000);
+    TEST_ASSERT_TRUE(rig->button(true, 10000 + ENROLL_TRANSACTION_MS - 500));
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(true, 10000 + ENROLL_TRANSACTION_MS + 500), "owned until the release");
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store->slotsUsed());
+    const std::vector<Bytes> sent = rig->takeSent();
+    TEST_ASSERT_EQUAL_UINT32(1, sent.size());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_TIMEOUT, decodeSent(sent[0]).body.enroll_status.reason);
+    TEST_ASSERT_TRUE(rig->button(false, 10000 + ENROLL_TRANSACTION_MS + 600));
+    TEST_ASSERT_FALSE(rig->button(false, 10000 + ENROLL_TRANSACTION_MS + 700));
+}
+
+// poll() wakes for the transaction deadline: its due time is the remaining time to Begin + 120 000, not the 10 s idle.
+static void test_poll_due_time_includes_transaction_deadline(void)
+{
+    auto rig = emptyRig();
+    establishInitial(*rig, 10000);
+    TEST_ASSERT_EQUAL_UINT32(1, rig->engine->poll(10000 + ENROLL_TRANSACTION_MS - 1, false, 0));
+    TEST_ASSERT_TRUE(rig->engine->transactionForTest().active());
+    rig->engine->poll(10000 + ENROLL_TRANSACTION_MS, false, 0);
+    TEST_ASSERT_FALSE(rig->engine->transactionForTest().active());
+}
+
+// SPEC 6.5: a factory reset during a CHALLENGED transaction pushes CANCELLED{FACTORY_RESET} while the link is up; with
+// the link down nothing is sent; either way nothing is stored or counted.
+static void test_factory_reset_cancels_transaction_only_while_link_up(void)
+{
+    for (int up = 0; up < 2; up++) {
+        auto rig = emptyRig();
+        const KpV1Step &begin = V1_STEPS[V1_FLOWS[0].firstStep];
+        rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+        rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+        rig->frame(begin.inputFrame, 1000);
+        rig->takeSent();
+        rig->transport.up = up != 0;
+        rig->factoryReset(2000);
+        const std::vector<Bytes> sent = rig->takeSent();
+        TEST_ASSERT_EQUAL_UINT32(up ? 1 : 0, sent.size());
+        if (up) {
+            const Frame c = decodeSent(sent[0]);
+            TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_FACTORY_RESET, c.body.enroll_status.reason);
+            TEST_ASSERT_EQUAL_UINT32(0, c.request_id);
+        }
+        TEST_ASSERT_FALSE(rig->engine->transactionForTest().active());
+        rig.reset();
+        EnrollmentStore::clearFactoryResetLatchForTest();
+    }
+}
+
+// The 6.3 re-check at the HOLD for every slot used: Result{SLOTS_FULL}, not counted, nothing stored; also for INITIAL
+// (a slot appearing during the transaction, which one transaction per device makes unreachable on the wire).
+static void test_hold_recheck_slots_full_and_initial_slot_present(void)
+{
+    {
+        Rig rig(key("device_identity"), {&key("client_static"), &key("phone_c"), &key("phone_d")});
+        const KpV1Step &begin = V1_STEPS[V1_FLOWS[3].firstStep]; // add_phone_ok_hold (client_new)
+        rig.entropy.queue.push_back(u32be(begin.drawTransactionId));
+        rig.entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+        rig.frame(begin.inputFrame, 1000);
+        const std::vector<Bytes> c = rig.takeSent();
+        TEST_ASSERT_EQUAL_STRING("challenge", bodyName(c.at(0).data(), c[0].size()).c_str());
+    }
+    // The fixture Proof binds slots_used of its own Challenge only through U (not at all), so seed after establishment.
+    Rig rig(key("device_identity"), {&key("client_static")});
+    const KpV1Flow &f = V1_FLOWS[3];
+    const KpV1Step &begin = V1_STEPS[f.firstStep];
+    rig.entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig.entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig.frame(begin.inputFrame, 1000);
+    rig.frame(V1_STEPS[f.firstStep + 1].inputFrame, 1000);
+    TEST_ASSERT_TRUE(rig.engine->transactionForTest().established());
+    for (const char *k : {"phone_c", "phone_d", "phone_e"})
+        TEST_ASSERT_EQUAL(EnrollResult::OK, rig.store->addSlot(slotOf(key(k)), false));
+    rig.takeSent();
+    rig.log.clear();
+    const int writes = rig.storage.writes;
+    rig.hold(2000);
+    const std::vector<Bytes> sent = rig.takeSent();
+    const Frame r = decodeSent(sent.at(0));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_SLOTS_FULL, r.body.enroll_result.error);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(writes, rig.storage.writes, "the re-check refuses before any write");
+    TEST_ASSERT_EQUAL_UINT32(0, rig.engine->cooldownForTest().failures());
+    TEST_ASSERT_EQUAL_STRING("haptic:long", rig.log.at(0).c_str());
+
+    auto initial = emptyRig();
+    establishInitial(*initial, 1000);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, initial->store->addSlot(slotOf(key("phone_c")), false));
+    initial->hold(2000);
+    const Frame a = decodeSent(initial->takeSent().at(0));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_ALREADY_ENROLLED, a.body.enroll_result.error);
+    TEST_ASSERT_EQUAL_UINT32(1, initial->store->slotsUsed());
+}
+
 // The flagged half of the unflagged probe: the mangled names it checks are the real symbols.
 static void test_unflagged_probe_symbols_resolve_here(void)
 {
@@ -884,6 +2125,26 @@ void setup()
     RUN_TEST(test_cooldown_clear_resets_cooldown_and_counter);
     RUN_TEST(test_engine_reports_cooldown_in_authorization_status_ram_only);
     RUN_TEST(test_v1_store_migrated_by_begin_keeps_identity_and_no_v0_slot_authenticates);
+    RUN_TEST(test_v1_enroll_part2_tables_complete);
+    RUN_TEST(test_transcripts_U_labels_and_signatures_byteExact);
+    RUN_TEST(test_clientChecks_device_signature_binds_device_U_only);
+    RUN_TEST(test_bleEnrollment_flows_byteExact_every_after_field);
+    RUN_TEST(test_lockoutTiming_flows_byteExact_every_after_field);
+    RUN_TEST(test_enrollmentRecovery_flows_byteExact_every_after_field);
+    RUN_TEST(test_commit_order_write_then_haptic_then_result);
+    RUN_TEST(test_commit_failed_write_storage_result_nothing_stored);
+    RUN_TEST(test_power_loss_at_every_write_operation_of_the_commit);
+    RUN_TEST(test_ownership_commit_press_owned_until_release_4s);
+    RUN_TEST(test_ownership_none_and_challenged_not_owned_plain_hold_not_owned);
+    RUN_TEST(test_press_edge_on_replaced_transaction_never_commits_the_new_one);
+    RUN_TEST(test_rule3_with_live_session_sessionEnded_before_drop);
+    RUN_TEST(test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels);
+    RUN_TEST(test_short_device_id_begin_unavailable_no_draw);
+    RUN_TEST(test_begin_redraws_zero_transaction_id);
+    RUN_TEST(test_tick_after_transaction_deadline_commits_nothing);
+    RUN_TEST(test_poll_due_time_includes_transaction_deadline);
+    RUN_TEST(test_factory_reset_cancels_transaction_only_while_link_up);
+    RUN_TEST(test_hold_recheck_slots_full_and_initial_slot_present);
     RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }

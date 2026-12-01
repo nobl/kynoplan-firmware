@@ -61,6 +61,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool markersOkForTest() const { return markersOk; }
     kynoplan::EnrollmentStore &storeForTest() { return store; }
     kynoplan::ProtocolEngine &engineForTest() { return engine; }
+    uint32_t dropRequestsForTest() const { return dropRequests; }
 #endif
 
   protected:
@@ -74,7 +75,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
                       kynoplan::Entropy,
                       kynoplan::PhoneTransport,
                       kynoplan::DeviceStatus,
-                      kynoplan::SignalOutput {
+                      kynoplan::SignalOutput,
+                      kynoplan::LinkDropHook {
         explicit Adapters(KynoPlanGnssModule &m) : module(m) {}
         uint32_t nowMs() override;
         uint32_t monotonicMs() override;
@@ -86,8 +88,10 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
         bool queueEmpty() override;
         bool sendFrame(const uint8_t *frame, size_t len) override;
         uint32_t nodeNum() override;
+        bool hardwareId(uint8_t out[8]) override;
         kynoplan::Availability availability() override;
         void haptic(kynoplan::HapticCue cue) override;
+        void requestDrop() override;
         KynoPlanGnssModule &module;
     };
 
@@ -130,6 +134,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     std::atomic<uint32_t> fullDrops{0};
     std::atomic<uint32_t> linkDownDrops{0};
     uint32_t staleDrops = 0;
+    uint32_t dropRequests = 0; // HOLD releases the engine asked for (the Bluefruit drop is S6)
 
 #if KYNOPLAN_GNSS_DIAG
     uint32_t loggedDrops = 0;

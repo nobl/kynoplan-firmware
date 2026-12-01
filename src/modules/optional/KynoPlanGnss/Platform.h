@@ -33,6 +33,14 @@ struct PhoneTransport {
     // Phone-only path. True only if the frame is queued for the phone; false otherwise (the sample then stays pending).
     virtual bool sendFrame(const uint8_t *frame, size_t len) = 0;
     virtual uint32_t nodeNum() = 0;
+    // 6.4.3 hardware_id: MyNodeInfo.device_id[0..8]. False if device_id is shorter than 8 bytes (enrollment unavailable).
+    virtual bool hardwareId(uint8_t out[8]) = 0;
+};
+
+// Terminates the current BLE link (3.4 HOLD release). Placeholder for LinkControl::requestDrop() (S5b, S6).
+struct LinkDropHook {
+    virtual ~LinkDropHook() {}
+    virtual void requestDrop() = 0;
 };
 
 struct DeviceStatus {

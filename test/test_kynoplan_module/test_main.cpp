@@ -46,8 +46,11 @@
 //     the module has no call path into PositionModule.)
 //   - SPEC 14.7: every session end leaves kynoplanGnssWantsReceiverAwake() false, so GPS.cpp lets the receiver sleep.
 //   - SPEC 9.2 / design 2.4: StartStream wakes a sleeping GPS thread at once (the kick), not at its next 5 s check.
-//   - SPEC 6.2 (v1: enrollment is over BLE, no button step): the module never owns the user button, so clicks and long
-//     presses keep their normal ButtonThread handling.
+//   - SPEC 6.2 / 3.4 Q2: outside an enrollment transaction the module never owns the user button, so clicks and long
+//     presses keep their normal ButtonThread handling; while one is established at WAITING_FOR_HOLD it owns the button
+//     (a long press reaches no stock handling) and the tick commits through the tap.
+//   - SPEC 6.4.3 / Q6: the module's hardware id is MyNodeInfo.device_id[0..8]; a device_id under 8 bytes makes
+//     EnrollBegin ERROR_UNAVAILABLE. A HOLD release asks the drop hook (counted; the Bluefruit drop is S6).
 //   - Q1: under CORE_PORTNUMS_ONLY Capabilities still answers, with REBROADCAST_MODE, and Hello is UNAVAILABLE.
 //   - SPEC 14.2: the module reads the three guard markers, so a build without a guard fails to link.
 //   - SPEC 9.6: sendFrame() never pretends: into an exactly full phone queue (which MeshService::sendToPhone() would drop
@@ -676,8 +679,13 @@ void test_enr1_non_ble_pre_session_rows_are_dropped_at_ingress(void)
         } else if (strcmp(row.name, "client_hello_on_usb") == 0) {
             TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_device_challenge_tag, r.which_body, row.name);
         } else {
-            TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_error_tag, r.which_body, row.name);
-            TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, r.body.error.code, row.name);
+            // EnrollBegin / EnrollProof passed 6.4.2 steps 1-6: the transaction's own answer (step 7).
+            const bool challenge = r.which_body == kynoplan_gnss_v1_Frame_enroll_challenge_tag;
+            const bool stepSeven = r.which_body == kynoplan_gnss_v1_Frame_error_tag &&
+                                   r.body.error.code != kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED &&
+                                   r.body.error.code != kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE &&
+                                   r.body.error.code != kynoplan_gnss_v1_ErrorCode_ERROR_VERSION_UNSUPPORTED;
+            TEST_ASSERT_TRUE_MESSAGE(challenge || stepSeven, row.name);
         }
     }
     TEST_ASSERT_EQUAL(5, onBle);
@@ -1302,10 +1310,10 @@ static EventCounter longPressUserButton(ButtonThread &bt, uint8_t pin, uint32_t 
     return counter;
 }
 
-// v1 (SPEC 6.2: enrollment is over BLE, no button step): the module never owns the user button. The button tap
-// ButtonThread::runOnce() consults (kynoplanGnssOnButton) returns false on the press, at the HOLD tick and on the
-// release, so ButtonThread's hook never swallows an event: after a HOLD a click is still an input event, and a long
-// press reaches the normal long-press handling. Guards a module that claims the button and silences SEND_PING, the GPS
+// Without an enrollment transaction (SPEC 3.4 Q2: a plain HOLD is observed, not owned) the module never owns the user
+// button. The button tap ButtonThread::runOnce() consults (kynoplanGnssOnButton) returns false on the press, at the HOLD
+// tick and on the release, so ButtonThread's hook never swallows an event: after a HOLD a click is still an input event, and a
+// long press reaches the normal long-press handling. Guards a module that claims the button and silences SEND_PING, the GPS
 // toggle or shutdown. UserButtonThread and the test's ButtonThread are put back in tearDown (review TEST-104).
 void test_user_button_is_never_owned(void)
 {
@@ -1331,6 +1339,130 @@ void test_user_button_is_never_owned(void)
     TEST_ASSERT_EQUAL_MESSAGE(1, lp.events, "a long press reaches ButtonThread's long-press handling");
     TEST_ASSERT_EQUAL_MESSAGE(INPUT_BROKER_ALT_LONG, lp.last, "as the configured long-press event");
     expectNoKynoFrame("nothing is announced on port 300");
+}
+
+static void establishThroughModule();
+
+/// An INITIAL EnrollBegin of `cl`'s key on the module's BLE link; returns the device's answer.
+static kptest::Frame enrollBegin(KpClient &cl, const uint8_t clientNonce[16])
+{
+    kptest::Frame b = frameOf(kynoplan_gnss_v1_Frame_enroll_begin_tag, 31);
+    b.body.enroll_begin.client_public_key.size = 65;
+    memcpy(b.body.enroll_begin.client_public_key.bytes, cl.key.pub, 65);
+    b.body.enroll_begin.client_nonce.size = 16;
+    memcpy(b.body.enroll_begin.client_nonce.bytes, clientNonce, 16);
+    strcpy(b.body.enroll_begin.label, "collar");
+    b.body.enroll_begin.mode = kynoplan_gnss_v1_EnrollmentMode_ENROLLMENT_MODE_INITIAL;
+    return cl.request(b);
+}
+
+// The glue of the enrollment transaction (SPEC 6.4.3, 6.2 steps 1-6, Q6). The module binds MyNodeInfo.device_id[0..8]
+// and the node number into U: the client rebuilds U from its own MyNodeInfo values and the Challenge signature verifies.
+// A device_id under 8 bytes refuses the Begin with ERROR_UNAVAILABLE. While the transaction waits for the HOLD, the real
+// ButtonThread's long press reaches no stock handling (the hook owns the button); the HOLD through the tap commits with
+// the success Result. Kills an adapter that reports a hardware id it does not have, one that reads other bytes, and a
+// module that stops owning the button at WAITING_FOR_HOLD.
+void test_enrollment_glue_hardware_id_and_owned_button(void)
+{
+    constexpr uint8_t PIN = 41;
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    const uint8_t nonce[16] = {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7};
+    client.reset(new KpClient(deviceSend, deviceRecv));
+
+    myNodeInfo.device_id.size = 6;
+    memset(myNodeInfo.device_id.bytes, 0x5a, sizeof(myNodeInfo.device_id.bytes));
+    kptest::Frame r = enrollBegin(*client, nonce);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, r.body.error.code);
+
+    establishThroughModule();
+    testButton = new ButtonThread("UserButton");
+    savedUserButton = UserButtonThread;
+    UserButtonThread = testButton;
+    ButtonConfig cfg(PIN);
+    cfg.activeLow = false;
+    cfg.activePullup = false;
+    cfg.singlePress = INPUT_BROKER_USER_PRESS;
+    cfg.longPress = INPUT_BROKER_ALT_LONG;
+    cfg.longPressTime = 300;
+    testButton->initButton(cfg);
+    digitalWrite(PIN, LOW);
+    const EventCounter lp = longPressUserButton(*testButton, PIN, 300);
+    TEST_ASSERT_EQUAL_MESSAGE(0, lp.events, "the established transaction owns the button: no stock long press");
+    expectNoKynoFrame("ButtonThread's own clock never reached the tick");
+
+    const uint32_t t = Time::getMillis();
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(true, t + 10));
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(true, t + 10 + HOLD_TICK_MS));
+    TEST_ASSERT_TRUE(kynoplanGnssOnButton(false, t + 20 + HOLD_TICK_MS));
+    runModule();
+    r = decode(deviceRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_result_tag, r.which_body);
+    TEST_ASSERT_TRUE(r.body.enroll_result.ok);
+    TEST_ASSERT_EQUAL_MEMORY(client->key.keyId, r.body.enroll_result.key_id.bytes, 8);
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->storeForTest().slotsUsed());
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->dropRequestsForTest());
+    myNodeInfo.device_id = savedId;
+}
+
+// SPEC 6.2 Cancellation, ENR-4: a link event the BLE task raised (close or want_config) ends the transaction before a
+// HOLD sampled by ButtonThread can commit it, even when the module's runOnce() has not run since. Kills a button path
+// that acts on the engine's stale link state (no syncLink() before engine.onButton()).
+void test_link_event_before_runOnce_ends_transaction_before_the_hold(void)
+{
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    for (int restart = 0; restart < 2; restart++) {
+        if (restart) {
+            connectPhone(*ble);
+            kynoFrames.clear();
+        }
+        client.reset(new KpClient(deviceSend, deviceRecv));
+        establishThroughModule();
+        kynoplanGnssOnBleLinkEvent(restart ? KynoplanBleLinkEvent::CONFIG_START : KynoplanBleLinkEvent::CLOSED);
+        const uint32_t t = Time::getMillis();
+        TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t + 10), "no transaction left: not owned");
+        kynoplanGnssOnButton(true, t + 10 + HOLD_TICK_MS);
+        kynoplanGnssOnButton(false, t + 20 + HOLD_TICK_MS);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->storeForTest().slotsUsed(), "a HOLD after the link event committed");
+        TEST_ASSERT_FALSE(kpModule->engineForTest().transactionForTest().active());
+        runModule();
+        pump(*ble);
+        for (const Bytes &b : kynoFrames)
+            TEST_ASSERT_NOT_EQUAL(kynoplan_gnss_v1_Frame_enroll_result_tag, decode(b).which_body);
+        kynoFrames.clear();
+    }
+    myNodeInfo.device_id = savedId;
+}
+
+/// INITIAL Begin and Proof of `client`'s key through the module, with MyNodeInfo.device_id set to 16 bytes; asserts
+/// the Challenge binds device_id[0..8] and the node number into U and the transaction is at WAITING_FOR_HOLD.
+static void establishThroughModule()
+{
+    const uint8_t nonce[16] = {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7};
+    myNodeInfo.device_id.size = 16;
+    for (uint8_t i = 0; i < 16; i++)
+        myNodeInfo.device_id.bytes[i] = (uint8_t)(0xa0 + i);
+    kptest::Frame r = enrollBegin(*client, nonce);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_challenge_tag, r.which_body);
+    const kynoplan_gnss_v1_EnrollChallenge &c = r.body.enroll_challenge;
+    TEST_ASSERT_EQUAL_UINT32(nodeDB->getNodeNum(), c.node_num);
+    uint8_t u[ENROLL_TRANSCRIPT_MAX_BYTES];
+    const size_t uLen = enrollTranscript(PROTOCOL_VERSION, c.transaction_id, 1, nodeDB->getNodeNum(), myNodeInfo.device_id.bytes,
+                                         c.device_identity_key.bytes, c.device_nonce.bytes, client->key.pub, nonce,
+                                         (const uint8_t *)"collar", 6, u);
+    uint8_t m[ENROLL_CLIENT_MESSAGE_MAX_BYTES];
+    size_t n = enrollDeviceMessage(u, uLen, m);
+    TEST_ASSERT_TRUE_MESSAGE(crypto::ecdsaVerify(c.device_identity_key.bytes, m, n, c.device_signature.bytes),
+                             "U is bound to MyNodeInfo.device_id[0..8] and the node number");
+
+    kptest::Frame p = frameOf(kynoplan_gnss_v1_Frame_enroll_proof_tag, 32);
+    p.body.enroll_proof.transaction_id = c.transaction_id;
+    p.body.enroll_proof.client_signature.size = 64;
+    n = enrollClientMessage(u, uLen, c.device_signature.bytes, m);
+    TEST_ASSERT_TRUE(crypto::ecdsaSign(client->key.priv, client->key.pub, m, n, p.body.enroll_proof.client_signature.bytes));
+    r = client->request(p);
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, r.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_EnrollState_ENROLL_STATE_WAITING_FOR_HOLD, r.body.enroll_status.state);
 }
 
 // Q1: under CORE_PORTNUMS_ONLY the BLE client's request still reaches the module, which reports REBROADCAST_MODE and
@@ -1677,6 +1809,8 @@ void setup()
     RUN_TEST(test_every_teardown_leaves_the_receiver_free);
     RUN_TEST(test_stream_start_kicks_the_sleeping_gps_thread);
     RUN_TEST(test_user_button_is_never_owned);
+    RUN_TEST(test_enrollment_glue_hardware_id_and_owned_button);
+    RUN_TEST(test_link_event_before_runOnce_ends_transaction_before_the_hold);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);

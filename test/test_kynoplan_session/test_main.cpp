@@ -19,10 +19,11 @@
 //    timeout's only frame is SessionEnded{IDLE}, sealed in that session before its teardown, SPEC 8.8). Unhealthy
 //    (begin() failed or never ran) or REBROADCAST_MODE refuse Hello, Auth, EnrollBegin and EnrollProof with
 //    ERROR_UNAVAILABLE; NO_GNSS still allows a session;
-//  - SPEC 6.4.2 EnrollBegin / EnrollProof without an enrollment transaction (none exists in this stage): a missing
-//    field is MALFORMED at presence, mode UNSPECIFIED at mode, an off-curve key at validate_point, a wrong length at
-//    field_length, a field over its nanopb buffer at decode (request_id 0); a well-formed one is ERROR_UNAVAILABLE at
-//    availability. None of them stores, counts a failure, or touches a live session or a pending handshake;
+//  - SPEC 6.4.2 EnrollBegin / EnrollProof beside a session (the transaction itself is test_kynoplan_v1_enroll): a
+//    missing field is MALFORMED at presence, mode UNSPECIFIED at mode, an off-curve key at validate_point, a wrong
+//    length at field_length, a field over its nanopb buffer at decode (request_id 0); a well-formed INITIAL Begin on an
+//    enrolled device is ALREADY_ENROLLED, a Proof for no transaction ERROR_ENROLLMENT_EXPIRED. None of them stores,
+//    counts a failure, or touches a live session or a pending handshake;
 //  - SPEC 8.4 / negative ciphertext_177: a secure frame too large for the Frame decode is, with a session live,
 //    dropped silently and counted towards the 3-failure limit (the third ends the session); without one it is an
 //    undecodable frame (MALFORMED, request_id 0);
@@ -211,6 +212,11 @@ struct FakeTransport : PhoneTransport {
         return true;
     }
     uint32_t nodeNum() override { return 0x12345678; }
+    bool hardwareId(uint8_t out[8]) override
+    {
+        memset(out, 0x1e, 8);
+        return true;
+    }
 };
 
 struct FakeStatus : DeviceStatus {
@@ -666,7 +672,7 @@ Frame enrollBeginFrame(uint32_t rid, uint32_t version = PROTOCOL_VERSION)
     return f;
 }
 
-// A well-formed EnrollProof (no transaction checks before step 7).
+// A well-formed EnrollProof for a transaction id no transaction has.
 Frame enrollProofFrame(uint32_t rid, uint32_t version = PROTOCOL_VERSION)
 {
     Frame f = frameOf(kynoplan_gnss_v1_Frame_enroll_proof_tag, rid, version);
@@ -949,7 +955,7 @@ static void test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gn
 
 // 6.4.2 steps 5-7 for EnrollBegin / EnrollProof beside a live session and a pending handshake: a missing field is
 // MALFORMED at presence, mode UNSPECIFIED at mode, an off-curve key at validate_point, a wrong length at field_length;
-// a well-formed one is ERROR_UNAVAILABLE at availability (no enrollment transaction exists in this stage). Every answer
+// a well-formed INITIAL Begin is ALREADY_ENROLLED at mode_precondition and a Proof for no transaction EXPIRED. Every answer
 // echoes the request_id and nothing changes: no slot, no failure counted, no write, the session and the pending
 // handshake untouched. The fixture rows of the same rules are replayed in test_kynoplan_v1_enroll.
 static void test_enroll_begin_and_proof_refused_without_state_change(void)
@@ -963,11 +969,11 @@ static void test_enroll_begin_and_proof_refused_without_state_change(void)
     const EngineState before = engineState();
 
     feed(encode(enrollBeginFrame(11)));
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 11);
-    TEST_ASSERT_EQUAL_STRING("availability", stage());
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_ALREADY_ENROLLED, 11);
+    TEST_ASSERT_EQUAL_STRING("mode_precondition", stage());
     feed(encode(enrollProofFrame(12)));
-    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 12);
-    TEST_ASSERT_EQUAL_STRING("availability", stage());
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_ENROLLMENT_EXPIRED, 12);
+    TEST_ASSERT_EQUAL_STRING("transaction", stage());
 
     struct Case {
         Frame f;

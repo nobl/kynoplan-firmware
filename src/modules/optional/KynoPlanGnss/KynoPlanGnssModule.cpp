@@ -72,6 +72,7 @@ KynoPlanGnssModule::KynoPlanGnssModule(kynoplan::EnrollmentStorage &storage)
     : SinglePortModule("KynoPlanGnss", (meshtastic_PortNum)KYNOPLAN_GNSS_PORTNUM), concurrency::OSThread("KynoPlanGnss"),
       store(storage), adapters(*this), engine(store, adapters, adapters, adapters, adapters, adapters)
 {
+    engine.setLinkDrop(&adapters);
 }
 
 KynoPlanGnssModule::~KynoPlanGnssModule()
@@ -297,6 +298,7 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
     if (logGesture.sample(pressed, nowMs) == kynoplan::Gesture::Event::TICK)
         LOG_DEBUG("KynoPlan GNSS: gesture HOLD");
 #endif
+    syncLink(); // a link event the BLE task raised since runOnce() ends the transaction before this sample can commit it
     const bool owned = engine.onButton(pressed, nowMs);
     if (owned || pressed != lastPressed)
         wake(); // poll() schedules any haptic signal from here
@@ -415,6 +417,22 @@ bool KynoPlanGnssModule::Adapters::sendFrame(const uint8_t *frame, size_t len)
 uint32_t KynoPlanGnssModule::Adapters::nodeNum()
 {
     return nodeDB ? nodeDB->getNodeNum() : 0;
+}
+
+// SPEC 6.4.3: the first 8 bytes of MyNodeInfo.device_id, which the client reads in this connection's config handshake.
+// Never logged.
+bool KynoPlanGnssModule::Adapters::hardwareId(uint8_t out[8])
+{
+    if (myNodeInfo.device_id.size < kynoplan::HARDWARE_ID_BYTES)
+        return false;
+    memcpy(out, myNodeInfo.device_id.bytes, kynoplan::HARDWARE_ID_BYTES);
+    return true;
+}
+
+// SPEC 3.4 HOLD release. Placeholder until the Bluefruit LinkControl (S6): counted only, the link stays up.
+void KynoPlanGnssModule::Adapters::requestDrop()
+{
+    module.dropRequests++;
 }
 
 // SPEC 4.2: unhealthy (the engine adds self-test, store, identity), then rebroadcast mode, then the receiver.

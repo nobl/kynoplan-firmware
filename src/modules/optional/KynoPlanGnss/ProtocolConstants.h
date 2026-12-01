@@ -49,6 +49,7 @@ constexpr size_t SIGNATURE_BYTES = 64;
 constexpr size_t NONCE_BYTES = 16;
 constexpr size_t KEY_ID_BYTES = 8;
 constexpr size_t DEVICE_ID_BYTES = 8;
+constexpr size_t HARDWARE_ID_BYTES = 8; // 6.4.3: bound into U, carried by no message
 constexpr size_t LABEL_MAX_BYTES = 16;
 constexpr size_t DEVICE_MODEL_MAX_BYTES = 32;
 constexpr size_t FIRMWARE_VERSION_MAX_BYTES = 40;
@@ -67,6 +68,7 @@ constexpr uint32_t REQUEST_RETRIES = 3;
 
 // Enrollment hold and haptic signals (6.2): no LED
 constexpr uint32_t HOLD_TICK_MS = 1000;            // the HOLD is recognised at this tick, while still pressed
+constexpr uint32_t ENROLL_TRANSACTION_MS = 120000; // 6.2, 10.4: deadline timer from the Begin
 constexpr uint32_t SUCCESS_SECOND_PULSE_MS = 300;  // default: offset of the second short haptic pulse
 constexpr uint32_t FAILURE_SECOND_PULSE_MS = 1000; // default: offset of the second long haptic pulse
 

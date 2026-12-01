@@ -22,17 +22,20 @@ enum class RejectStage : uint8_t {
     DECRYPT,
     PADDING,
     DIRECTION,
-    VALIDATE_POINT,   // 7.5
-    UNKNOWN_KEY,      // 7.1
-    STREAM_STATE,     // 9.1
-    VERIFY_SIGNATURE, // 7.2, 6.5
-    RATE_LIMIT,       // 7.4
-    AVAILABILITY,     // 4.2: unhealthy, REBROADCAST_MODE, or not AVAILABLE for a stream
-    HANDSHAKE_STATE,  // 7.1: no pending handshake, other session_id or expired
-    BODY,             // 6.4.2 step 4, 12: unknown, reserved or device -> client body
-    PRESENCE,         // 3.6: a field the body needs is absent
-    MODE,             // 3.6: EnrollBegin.mode UNSPECIFIED or unknown
-    LINK_DOWN,        // device-local: a ClientHello no answer could reach (no crypto, no throttle state)
+    VALIDATE_POINT,    // 7.5
+    UNKNOWN_KEY,       // 7.1
+    STREAM_STATE,      // 9.1
+    VERIFY_SIGNATURE,  // 7.2, 6.5
+    RATE_LIMIT,        // 7.4
+    AVAILABILITY,      // 4.2: unhealthy, REBROADCAST_MODE, or not AVAILABLE for a stream
+    HANDSHAKE_STATE,   // 7.1: no pending handshake, other session_id or expired
+    BODY,              // 6.4.2 step 4, 12: unknown, reserved or device -> client body
+    PRESENCE,          // 3.6: a field the body needs is absent
+    MODE,              // 3.6: EnrollBegin.mode UNSPECIFIED or unknown
+    LINK_DOWN,         // device-local: a ClientHello no answer could reach (no crypto, no throttle state)
+    LOCKOUT,           // 7.4: an EnrollBegin during the enrollment cooldown
+    MODE_PRECONDITION, // 6.2 step 1, 6.3 step 1: ALREADY_ENROLLED, NOT_ENROLLED, KEY_ID_COLLISION, SLOTS_FULL
+    TRANSACTION,       // 6.4.1: an EnrollProof for no live transaction (EXPIRED) or an established one (BUSY)
     COUNT,
 };
 

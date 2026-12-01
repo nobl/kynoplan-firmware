@@ -29,10 +29,10 @@ static_assert(ENROLL_PUBKEY_LEN == PUBLIC_KEY_BYTES && ENROLL_KEY_ID_LEN == KEY_
 namespace
 {
 const char *const STAGE_NAMES[] = {
-    "none",          "frame_size",        "decode",     "field_length", "request_id",      "version",        "session_check",
-    "counter_check", "ciphertext_length", "decrypt",    "padding",      "direction",       "validate_point", "unknown_key",
-    "stream_state",  "verify_signature",  "rate_limit", "availability", "handshake_state", "body",           "presence",
-    "mode",          "link_down",
+    "none",          "frame_size",        "decode",     "field_length",      "request_id",      "version",        "session_check",
+    "counter_check", "ciphertext_length", "decrypt",    "padding",           "direction",       "validate_point", "unknown_key",
+    "stream_state",  "verify_signature",  "rate_limit", "availability",      "handshake_state", "body",           "presence",
+    "mode",          "link_down",         "lockout",    "mode_precondition", "transaction",
 };
 static_assert(sizeof(STAGE_NAMES) / sizeof(STAGE_NAMES[0]) == (size_t)RejectStage::COUNT, "one name per stage");
 

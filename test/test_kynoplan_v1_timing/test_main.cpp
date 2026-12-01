@@ -187,6 +187,11 @@ struct TraceTransport : PhoneTransport {
         return true;
     }
     uint32_t nodeNum() override { return 1; }
+    bool hardwareId(uint8_t out[8]) override
+    {
+        memset(out, 0x1e, 8);
+        return true;
+    }
 };
 
 struct AvailableStatus : DeviceStatus {

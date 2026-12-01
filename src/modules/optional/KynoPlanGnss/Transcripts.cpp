@@ -14,6 +14,8 @@ const char L_ROTATE[] = KYNOPLAN_LABEL("rotate");
 const char L_AUTH_DEVICE[] = KYNOPLAN_LABEL("auth-device");
 const char L_AUTH_CLIENT[] = KYNOPLAN_LABEL("auth-client");
 const char L_FRAME[] = KYNOPLAN_LABEL("frame");
+const char L_ENROLL_DEVICE[] = KYNOPLAN_LABEL("ble-enroll-device");
+const char L_ENROLL_CLIENT[] = KYNOPLAN_LABEL("ble-enroll-client");
 
 // Appends to a caller buffer whose size the public constants guarantee.
 class Writer
@@ -72,6 +74,38 @@ class Hasher
     crypto::Sha256 sha_;
 };
 } // namespace
+
+size_t enrollTranscript(uint32_t protocolVersion, uint32_t transactionId, uint8_t mode, uint32_t nodeNum,
+                        const uint8_t hardwareId[HARDWARE_ID_BYTES], const uint8_t deviceKey[PUBLIC_KEY_BYTES],
+                        const uint8_t deviceNonce[NONCE_BYTES], const uint8_t clientPub[PUBLIC_KEY_BYTES],
+                        const uint8_t clientNonce[NONCE_BYTES], const uint8_t *label, size_t labelLen, uint8_t *out)
+{
+    if (labelLen > LABEL_MAX_BYTES)
+        labelLen = LABEL_MAX_BYTES; // the caller validated it (3.6); never write past out
+    return Writer(out)
+        .u32be(protocolVersion)
+        .u32be(transactionId)
+        .u8(mode)
+        .u32be(nodeNum)
+        .bytes(hardwareId, HARDWARE_ID_BYTES)
+        .hashOf(deviceKey, PUBLIC_KEY_BYTES)
+        .bytes(deviceNonce, NONCE_BYTES)
+        .hashOf(clientPub, PUBLIC_KEY_BYTES)
+        .bytes(clientNonce, NONCE_BYTES)
+        .u8((uint8_t)labelLen)
+        .bytes(label, labelLen)
+        .size();
+}
+
+size_t enrollDeviceMessage(const uint8_t *u, size_t uLen, uint8_t *out)
+{
+    return Writer(out).label(L_ENROLL_DEVICE).bytes(u, uLen).size();
+}
+
+size_t enrollClientMessage(const uint8_t *u, size_t uLen, const uint8_t deviceSig[SIGNATURE_BYTES], uint8_t *out)
+{
+    return Writer(out).label(L_ENROLL_CLIENT).bytes(u, uLen).bytes(deviceSig, SIGNATURE_BYTES).size();
+}
 
 void rotateMessage(const uint8_t deviceKey[PUBLIC_KEY_BYTES], const uint8_t oldClientPub[PUBLIC_KEY_BYTES],
                    const uint8_t newClientPub[PUBLIC_KEY_BYTES], const uint8_t th[SHA256_LEN], uint8_t out[ROTATE_MESSAGE_BYTES])

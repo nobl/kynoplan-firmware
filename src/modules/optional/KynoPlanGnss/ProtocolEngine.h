@@ -2,7 +2,9 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "ButtonArbiter.h"
 #include "EnrollCooldown.h"
+#include "EnrollTransaction.h"
 #include "EnrollmentStore.h"
 #include "FrameCodec.h"
 #include "Handshake.h"
@@ -21,9 +23,11 @@ namespace kynoplan
 // 4.3 X1 Capabilities for the given availability.
 void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &out);
 
-// SPEC 3.6-3.8, 4-9, 12: pre-session requests, the throttled handshake, one session and its stream; main loop.
-// Enrollment bodies pass the 6.4.2 checks and are then refused with ERROR_UNAVAILABLE (no transaction yet).
+// SPEC 3.6-3.8, 4-9, 12: pre-session requests, the BLE enrollment transaction with its HOLD (6.2-6.4), the throttled
+// handshake, one session and its stream; main loop.
 // Draws per ClientHello: random(4) session_id (big-endian, redrawn while 0 or live), random(16) nonce, ephemeralKeyPair().
+// Draws per accepted EnrollBegin: random(4) transaction_id (big-endian, redrawn while 0), random(16) device_nonce; a
+// refused Begin draws nothing.
 class ProtocolEngine
 {
   public:
@@ -39,14 +43,18 @@ class ProtocolEngine
     // One received frame of the BLE connection connGen, judged at its ingress instant atMs (10.4); a new connGen is a
     // new connection (throttles reset).
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t atMs);
-    // Every link event ends the session and the pending handshake. A new physical connection resets both per-connection
-    // Hello throttles; a config restart resets only the failure count and keeps the 2 s spacing (3.4, 7.1, 7.4, v1.0.2);
-    // a close without either (a ToRadio disconnect) keeps both.
+    // Every link event ends the session, the pending handshake and the enrollment transaction (nothing sent, not
+    // counted). A new physical connection resets both per-connection Hello throttles; a config restart resets only the
+    // failure count and keeps the 2 s spacing (3.4, 7.1, 7.4, v1.0.2); a close without either (a ToRadio disconnect) keeps
+    // both.
     enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION };
     void onLinkEvent(LinkEvent ev);
-    // One button sample (ButtonThread, main loop); true = the engine owns the button and nothing else may act on it.
-    // Never owned while no enrollment transaction exists.
+    // One user button sample (ButtonThread, main loop) at its instant: the 3.4 HOLD precedence (ButtonArbiter). True =
+    // the engine owns the button and nothing else may act on it: while a transaction is established, and a committing or
+    // cancelling press until its release. A plain HOLD outside a transaction is never owned (stock shutdown stays).
     bool onButton(bool pressed, uint32_t nowMs);
+    // 3.4 HOLD release: the link is dropped after CANCELLED (and SessionEnded) were queued. nullptr: no drop.
+    void setLinkDrop(LinkDropHook *hook) { linkDrop_ = hook; }
     // One assembled epoch (GPS drain, main loop): produces or replaces the pending sample only; poll() hands it off.
     void onEpoch(const GnssEpoch &e)
     {
@@ -80,8 +88,9 @@ class ProtocolEngine
     // Only the u32be(device_version_max) of transcript C (handshake.json handshake_version_range); the accepted
     // version range stays [PROTOCOL_VERSION_MIN, PROTOCOL_VERSION_MAX].
     void setDeviceVersionMaxForTest(uint32_t v) { deviceVersionMax_ = v; }
-    // The 7.4 cooldown, until the enrollment transaction records failed Proofs itself.
+    // The 7.4 cooldown (failed Proofs record into it).
     EnrollCooldown &cooldownForTest() { return cooldown_; }
+    const EnrollTransaction &transactionForTest() const { return txn_; }
 #endif
 
   private:
@@ -122,9 +131,24 @@ class ProtocolEngine
     void handlePlain(uint32_t now);
     void handleHello(uint32_t now);
     void handleAuth(uint32_t now);
-    void handleEnrollment();
+    void handleEnrollment(uint32_t now);
     // 6.4.2 step 6 beyond the lengths: presence, mode and point validation of EnrollBegin / EnrollProof.
     RejectStage enrollmentFieldsStage();
+    // 6.2 step 1-2 (7.4 cooldown, mode precondition, replacement, draws, Challenge) and 6.2 step 3 / 6.4.1 (Proof).
+    void handleBegin(uint32_t now);
+    void handleProof(uint32_t now);
+    // The 120 s deadline (10.4): CANCELLED{TIMEOUT} while the link is up.
+    void expireTransaction(uint32_t now);
+    // Plaintext push (request_id 0) EnrollStatus{CANCELLED, reason} of the live transaction, which then ends.
+    void cancelTransaction(kynoplan_gnss_v1_CancelReason reason);
+    // 3.4 rule 1: 6.3 re-check, durable write, success haptic, then EnrollResult (ENR-3).
+    void commitHold(uint32_t now);
+    // 3.4 rule 3: CANCELLED{RELEASED_BY_BUTTON}, SessionEnded{RELEASED_BY_BUTTON} if a session is live, then the drop.
+    void releaseHold();
+    // Push (request_id 0) EnrollResult{ok = false, error} of the live transaction, which then ends; plays FAILURE.
+    void failHold(kynoplan_gnss_v1_ErrorCode code, uint32_t now);
+    // Seals SessionEnded{reason} as the session's last envelope, then tears it down (8.8).
+    void endSessionWith(kynoplan_gnss_v1_SessionEndReason reason);
     void handleSecure(uint32_t now);
     void handleSessionRequest();
     kynoplan_gnss_v1_ErrorCode revoke(bool &endsSession);
@@ -154,6 +178,9 @@ class ProtocolEngine
     bool healthy_ = false;
     bool factoryResetSeen_ = false;
     EnrollCooldown cooldown_; // 7.4, RAM only
+    EnrollTransaction txn_;   // 6.2: at most one, RAM only
+    ButtonArbiter arbiter_;
+    LinkDropHook *linkDrop_ = nullptr;
     // A READ_ERROR load is retried from poll(): first 1 s after it, each wait doubling up to 10 min.
     static constexpr uint32_t LOAD_RETRY_MIN_MS = 1000;
     static constexpr uint32_t LOAD_RETRY_MAX_MS = 600000;
