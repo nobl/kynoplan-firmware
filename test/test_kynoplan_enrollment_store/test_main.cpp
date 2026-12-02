@@ -36,7 +36,10 @@
 //    while that delete fails, loads nothing and fails closed (READ_ERROR), keeping the flag; the first delete that holds
 //    clears it. A power cycle clears it too (the residual: with a persistent fault the old identity loads again);
 //  - the file is not reachable by name through XModem or admin delete_file_request (isProtectedPath), including any
-//    spelling with a ".." segment.
+//    spelling with a ".." segment;
+//  - admin delete_file_request (AdminModule.cpp) also refuses Bluefruit's BLE bond store /adafruit/ (isBondStorePath)
+//    under every spelling the host filesystem resolves to a real bond file, while /adafruit_notes.bin and /adafruitx/
+//    still delete.
 //
 // Regressions guarded: a slot that appears in RAM but not on flash after a failed save; replace_all that revokes others
 // before the new key is safe; a rotated key that moves slot or loses its label; a collision check skipped on rotate; a
@@ -51,7 +54,8 @@
 // the top of persist(); a NodeDB::factoryReset() that no longer calls the hook (pinned through the real NodeDB); the
 // old identity loading again after a soft reboot that cut a reset or followed a failed one, or a new identity minted
 // while the old file is still there; the identity silently regenerated while one exists; the file surviving
-// rmDir("/prefs"); the identity file deletable over the admin API.
+// rmDir("/prefs"); the identity file deletable over the admin API; a PIN-paired phone deleting the other phones' bonds
+// over the admin API, directly or through a doubled-slash, "." or ".." spelling.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: EnrollmentStore must not be linked into an unflagged build (probed through a mangled symbol, which the
@@ -344,12 +348,14 @@ void setUp(void)
 
 #ifdef FSCom
 static void factoryResetFixtureDown();
+static void bondFixtureDown();
 #endif
 
 void tearDown(void)
 {
 #ifdef FSCom
     factoryResetFixtureDown(); // also after a failed assertion
+    bondFixtureDown();
 #endif
     // The factory-reset latch is process-wide (it lasts until reboot on a device); later cases need a fresh one.
     EnrollmentStore::setFactoryResetTarget(nullptr);
@@ -1535,6 +1541,80 @@ void test_admin_delete_file_refuses_identity_file(void)
     rmDir("/prefs");
 }
 
+// Bluefruit's bond store (/adafruit/bond_prph, bond_cntr) holds every bonded phone's LTK and IRK. A PIN-paired phone
+// deleting it would force every other phone to pair again, so admin delete refuses it under every spelling.
+static constexpr const char *BOND_FILE = "/adafruit/bond_prph/x";
+static constexpr const char *BOND_LOOKALIKE_FILE = "/adafruit_notes.bin";
+static constexpr const char *BOND_LOOKALIKE_DIR_FILE = "/adafruitx/x";
+static bool bondFixtureUp = false;
+
+static void bondFixtureDown()
+{
+    if (!bondFixtureUp)
+        return;
+    rmDir("/adafruit");
+    rmDir("/adafruitx");
+    rmDir("/prefs");
+    FSCom.remove(BOND_LOOKALIKE_FILE);
+    bondFixtureUp = false;
+}
+
+static bool bondFileIntact()
+{
+    File f = FSCom.open(BOND_FILE, FILE_O_READ);
+    if (!f)
+        return false;
+    uint8_t b[8] = {};
+    const size_t n = f.read(b, sizeof(b));
+    f.close();
+    const uint8_t want[4] = {1, 2, 3, 4};
+    return n == sizeof(want) && memcmp(b, want, sizeof(want)) == 0;
+}
+
+void test_admin_delete_file_refuses_bond_store(void)
+{
+    bondFixtureUp = true;
+    channels.initDefaults();
+    AdminModuleTestShim admin;
+    FSCom.mkdir("/prefs"); // so that "/prefs/../adafruit/..." resolves on the host filesystem
+    FSCom.mkdir("/adafruit");
+    FSCom.mkdir("/adafruit/bond_prph");
+    FSCom.mkdir("/adafruitx");
+    writeFile(BOND_FILE);
+    writeFile(BOND_LOOKALIKE_FILE);
+    writeFile(BOND_LOOKALIKE_DIR_FILE);
+
+    // Spellings the host filesystem resolves to the real file: the exists() checks prove a refusal is the check's doing.
+    const char *const resolvable[] = {
+        BOND_FILE,
+        "//adafruit//bond_prph/x",
+        "/./adafruit/bond_prph/x",
+        "/adafruit/./bond_prph//x",
+        "/prefs/../adafruit/bond_prph/x",
+        "/adafruit/bond_prph/../bond_prph/x",
+    };
+    for (const char *p : resolvable) {
+        TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(p), p);
+        adminDelete(admin, p);
+        TEST_ASSERT_TRUE_MESSAGE(bondFileIntact(), p);
+    }
+    // Case and backslash name the bond store on the device but not on the case-sensitive host, so pin the predicate.
+    const char *const deviceOnly[] = {"/Adafruit/bond_prph/x", "/ADAFRUIT/BOND_PRPH/X", "\\adafruit\\bond_prph\\x",
+                                      "..\\adafruit\\bond_prph\\x"};
+    for (const char *p : deviceOnly) {
+        TEST_ASSERT_TRUE_MESSAGE(EnrollmentStore::isBondStorePath(p), p);
+        adminDelete(admin, p);
+        TEST_ASSERT_TRUE_MESSAGE(bondFileIntact(), p);
+    }
+
+    // Positive control: names that only start with "adafruit" are ordinary files and still delete.
+    adminDelete(admin, BOND_LOOKALIKE_FILE);
+    adminDelete(admin, BOND_LOOKALIKE_DIR_FILE);
+    TEST_ASSERT_FALSE(FSCom.exists(BOND_LOOKALIKE_FILE));
+    TEST_ASSERT_FALSE(FSCom.exists(BOND_LOOKALIKE_DIR_FILE));
+    TEST_ASSERT_TRUE(bondFileIntact());
+}
+
 // The real NodeDB::factoryReset() (src/mesh/NodeDB.cpp) must reach EnrollmentStore::onFactoryReset(). Its own
 // rmDir("/prefs") deletes the file either way, so the writes tried after the reset are what prove the hook: without the
 // latch the store still holds the identity and writes the file straight back in the seconds before the reboot.
@@ -1745,6 +1825,7 @@ void setup()
 #ifdef FSCom
     RUN_TEST(test_xmodem_refuses_identity_file);
     RUN_TEST(test_admin_delete_file_refuses_identity_file);
+    RUN_TEST(test_admin_delete_file_refuses_bond_store);
     RUN_TEST(test_nodedb_factory_reset_wipes_and_latches_enrollment_store);
     RUN_TEST(test_real_fs_roundtrip_size_and_factory_reset_removal);
     RUN_TEST(test_real_fs_factory_reset_during_write_leaves_no_file);

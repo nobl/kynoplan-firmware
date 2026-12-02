@@ -655,8 +655,9 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     case meshtastic_AdminMessage_delete_file_request_tag: {
         LOG_DEBUG("Client requests delete file: %s", r->delete_file_request);
 #if defined(KYNOPLAN_GNSS_STREAM)
-        // The enhanced-GNSS identity key file is removed only by factory reset.
-        if (kynoplan::EnrollmentStore::isProtectedPath(r->delete_file_request)) {
+        // Neither the enhanced-GNSS identity key file (factory reset only) nor the BLE bond store may be deleted here.
+        if (kynoplan::EnrollmentStore::isProtectedPath(r->delete_file_request) ||
+            kynoplan::EnrollmentStore::isBondStorePath(r->delete_file_request)) {
             LOG_WARN("Refused delete of protected file");
             break;
         }
