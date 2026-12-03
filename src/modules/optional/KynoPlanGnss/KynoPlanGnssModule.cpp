@@ -218,7 +218,8 @@ bool KynoPlanGnssModule::start()
     return healthy;
 }
 
-// The client-frame tap already took the frame at ingress; this copy only must not reach another module or a NAK.
+// No port-300 packet is routed here (MeshService ends a client's at the tap, the Router drops the mesh's); a stray one
+// reaches no other module and no NAK.
 ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
 {
     ignoreRequest = true;
@@ -226,7 +227,7 @@ ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
 }
 
 // BLE task (or the main loop on portduino): a copy only, no decode or crypto, no logging. Stamped at ingress, so a frame
-// the Router delivers late (deferred local delivery) is still recognised as stale after a link event.
+// the main loop takes after a link event is recognised as stale.
 void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 {
     const uint32_t link = linkGen.load(); // link before bleUp and conn: see onBleLinkEvent()

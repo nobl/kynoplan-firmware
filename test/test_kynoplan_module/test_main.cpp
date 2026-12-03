@@ -1,9 +1,9 @@
-// KynoPlan GNSS module glue, end to end through the real BLE PhoneAPI -> MeshService -> Router -> module path.
+// KynoPlan GNSS module glue, end to end through the real BLE PhoneAPI -> MeshService client-frame tap -> module path.
 //
 // Under test:
 //   - KynoPlanGnssModule (src/modules/optional/KynoPlanGnss/KynoPlanGnssModule.cpp): onClientFrame() as the BLE task
-//     runs it from MeshService::handleToRadio() (copy into IngressMailbox only, stamped at ingress), handleReceived()
-//     (consumes the routed copy), runOnce() (link generations, one frame per run, ProtocolEngine::poll(), the cross-task
+//     runs it from MeshService::handleToRadio() (copy into IngressMailbox only, stamped at ingress; the packet goes no
+//     further), runOnce() (link generations, one frame per run, ProtocolEngine::poll(), the cross-task
 //     wake kept through OSThread::run()), the platform adapters (linkUp/queueEmpty/sendFrame over the module's
 //     PhoneSideQueue, availability, clock), takeForPhone() (the side queue as packetPool packets), the LinkControl
 //     adapter's drain-then-drop (requestDrop(), serviceDrop(), the physical drop counted natively), the
@@ -3170,7 +3170,7 @@ static void runEndToEnd(Needles *needles)
 }
 
 // S7 end to end (plan section 2 row S7; SPEC 3.4, 6.2, 6.3, 7, 8.8, 9; ENR-1..4, REL-1..7, TR-2, LOCAL-1), through
-// the real BLE PhoneAPI -> MeshService -> Router -> module path with a serial PhoneAPI connected alongside, the real
+// the real BLE PhoneAPI -> MeshService tap -> module path with a serial PhoneAPI connected alongside, the real
 // crypto on both ends and the Bluefruit-like stack of E2eStack (fresh RPAs, IRK resolution, bonds): runEndToEnd(). Why:
 // every stage suite pins one rule in isolation; this is the one place where they must compose - the device key a phone
 // pins at INITIAL signs its later handshakes, rule 2 holds the HOLD back only while the stream runs, the release opens
