@@ -317,9 +317,14 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
         (void)sendQueueStatusToPhone(router->getQueueStatus(), meshtastic_Routing_Error_NOT_AUTHORIZED, p.id);
         return;
     }
-    // The module takes its copy here, stamped with this moment's BLE link; the packet then goes on as before
-    if (kynoplanGnssPortPacket(p))
+    // The module takes its copy here, stamped with this moment's BLE link; the packet goes no further (SPEC 14 #1)
+    if (kynoplanGnssPortPacket(p)) {
         kynoplanGnssOnClientFrame(p.decoded.payload.bytes, p.decoded.payload.size);
+        if (p.id == 0)
+            p.id = generatePacketId();
+        (void)sendQueueStatusToPhone(router->getQueueStatus(), ERRNO_OK, p.id); // SPEC 3.10: one per client packet
+        return;
+    }
 #endif
     // Transparent mode: encrypted frames go to the radio as built. Decoded packets are only for this node (admin).
     if (config.lora.transparent_mode) {

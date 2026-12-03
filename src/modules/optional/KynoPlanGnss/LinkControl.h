@@ -30,6 +30,22 @@ struct PeerIdentity {
     bool sameAs(const PeerIdentity &other) const { return len != 0 && len == other.len && memcmp(bytes, other.bytes, len) == 0; }
 };
 
+// sd_ble_gap_disconnect() results (nrf_error.h, ble_err.h; checked against them in the nRF52 build).
+constexpr uint32_t DISCONNECT_SUCCESS = 0;                  // NRF_SUCCESS
+constexpr uint32_t DISCONNECT_INVALID_PARAM = 7;            // NRF_ERROR_INVALID_PARAM: never transient
+constexpr uint32_t DISCONNECT_INVALID_STATE = 8;            // NRF_ERROR_INVALID_STATE: disconnecting or not connected
+constexpr uint32_t DISCONNECT_INVALID_CONN_HANDLE = 0x3002; // BLE_ERROR_INVALID_CONN_HANDLE: the link is gone
+constexpr unsigned DISCONNECT_ATTEMPTS = 3;                 // the first call and two retries on a transient error
+
+constexpr bool disconnectLinkGone(uint32_t err)
+{
+    return err == DISCONNECT_INVALID_STATE || err == DISCONNECT_INVALID_CONN_HANDLE;
+}
+constexpr bool disconnectRetryable(uint32_t err)
+{
+    return err != DISCONNECT_SUCCESS && err != DISCONNECT_INVALID_PARAM && !disconnectLinkGone(err);
+}
+
 struct LinkControl {
     virtual ~LinkControl() {}
     // At CONNECTED, before the link's first frame: its identity in the form bondedIdentityNow() returns, resolving an RPA

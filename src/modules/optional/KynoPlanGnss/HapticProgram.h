@@ -49,6 +49,7 @@ struct HapticDriver {
     virtual ~HapticDriver() {}
     virtual void stop() = 0;
     virtual void setWaveform(uint8_t slot, uint8_t w) = 0;
+    virtual uint8_t waveform(uint8_t slot) = 0; // what the slot's register holds now
     virtual void go() = 0;
 };
 
@@ -56,30 +57,27 @@ struct HapticDriver {
 // ExternalNotificationModule shares the driver and leaves its own slots behind.
 void playHapticProgram(HapticDriver &driver, const HapticProgram &program);
 
-// ExternalNotificationModule::triggerVibraOutput()'s slots (effect 16 in 0, 2, 4, 6): its nag cycle's bare go()
-// replays whatever the slots hold, so every KynoPlan program is followed by these slots again.
-constexpr uint8_t UPSTREAM_VIBRA_EFFECT = 16;
-HapticProgram upstreamVibraProgram();
 // Nominal playing time of a program (effects at their nominal duration, waits exact).
 uint32_t hapticProgramMs(const HapticProgram &program);
 constexpr uint32_t HAPTIC_RESTORE_MARGIN_MS = 250; // past the nominal end; effect durations are nominal
 
-// The KynoPlan side of the shared DRV2605: plays a program, then rewrites the upstream slots (no stop, no go) once it
-// has ended, or at once when stopped. Main loop.
+// Main loop, on the shared DRV2605: plays a program over the slots it found, then writes those back (no stop, no go)
+// once it has ended, or at once when stopped; ExternalNotificationModule's nag cycle replays them with a bare go().
 class HapticSequencer
 {
   public:
     explicit HapticSequencer(HapticDriver &driver) : driver_(driver) {}
     void play(const HapticProgram &program, uint32_t nowMs);
-    // Stops the chip and restores the upstream slots now (factory reset).
+    // While a program is pending: stops the chip and restores the slots it found now (factory reset).
     void stop();
-    // Restores the upstream slots once due; ms until then, UINT32_MAX when nothing is pending.
+    // Restores the slots it found once due; ms until then, UINT32_MAX when nothing is pending.
     uint32_t poll(uint32_t nowMs);
     bool restorePending() const { return pending_; }
 
   private:
     void restore();
     HapticDriver &driver_;
+    uint8_t saved_[HAPTIC_SLOTS] = {}; // the slots found before the first program since the last restore
     bool pending_ = false;
     uint32_t dueMs_ = 0;
 };

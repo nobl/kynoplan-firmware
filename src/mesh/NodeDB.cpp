@@ -3715,6 +3715,10 @@ bool NodeDB::saveToDisk(int saveWhat)
         spiLock->lock();
         const bool formatted = fsFormat();
         spiLock->unlock();
+#if defined(KYNOPLAN_GNSS_STREAM)
+        if (formatted)
+            kynoplan::EnrollmentStore::onFilesystemFormatted(); // its main-loop tick writes the store's RAM back
+#endif
 #ifdef ARCH_RP2040
         // The five-segment resave below needs a budget of its own.
         watchdog_update();

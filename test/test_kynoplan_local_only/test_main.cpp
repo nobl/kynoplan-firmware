@@ -6,7 +6,8 @@
 //   - The KYNOPLAN_GNSS_STREAM guards (they need the flag in the src build, so they run only under
 //     [env:coverage-kynoplan] in variants/native/portduino/platformio.ini):
 //       * MeshService::handleToRadio() (src/mesh/MeshService.cpp): refuses a client packet on port 300 unless it
-//         came from the BLE PhoneAPI and is addressed to this node. PhoneAPI::handleToRadioPacket()
+//         came from the BLE PhoneAPI and is addressed to this node; an accepted one is handed to the module's
+//         client-frame tap, answered with one QueueStatus and goes no further. PhoneAPI::handleToRadioPacket()
 //         (src/mesh/PhoneAPI.cpp) passes the transport, BLE only for api_type == TYPE_BLE.
 //       * passesRoutingAuthGate() (src/mesh/Router.cpp): rejects decoded port-300 mesh ingress (LoRa, MQTT, UDP)
 //         before PacketHistory, relay, ACK, modules, NodeDB or MQTT uplink see it. On the already-decoded branch
@@ -51,8 +52,9 @@
 //   - reprocessPacket refusal deleted: a repeated port-300 duplicate is relayed, or ACKed when it is to us.
 //   - Router::send guard deleted: a device-originated port-300 packet reaches the radio and MQTT.
 //   - A marker definition deleted (any of the three): this suite fails to link under coverage-kynoplan.
-//   - Over-blocking: an allowed BLE packet to this node must still reach the module with RX_SRC_USER, and the
-//     same traffic on an adjacent port must still be relayed, uplinked and ACKed (control cases).
+//   - Over-blocking: an allowed BLE packet to this node must still reach the module's client-frame tap (and, since
+//     review #4 IMP-406, go no further than it), and the same traffic on an adjacent port must still be relayed,
+//     uplinked and ACKed (control cases).
 
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
@@ -171,6 +173,16 @@ void test_predicate_client_packet_requires_ble_transport(void)
 #if defined(KYNOPLAN_GNSS_STREAM)
 #define KYNOPLAN_PIPELINE_TESTS 1
 #include "PhoneAPI.h"
+#include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
+
+/// Stands in for the KynoPlan module's client-frame tap in MeshService::handleToRadio().
+static uint32_t tapCalls = 0;
+static size_t tapLen = 0;
+static void countClientFrame(const uint8_t *, size_t len)
+{
+    tapCalls++;
+    tapLen = len;
+}
 #endif
 
 static constexpr NodeNum CLIENT_CLAIMED_FROM = 0x00001234;
@@ -207,10 +219,18 @@ void setUp(void)
     probe->calls = 0;
     probe->lastSrc = RX_SRC_LOCAL;
     probe->lastFrom = 0xFFFFFFFF;
+#if defined(KYNOPLAN_PIPELINE_TESTS)
+    tapCalls = 0;
+    tapLen = 0;
+    kynoplanGnssSetClientFrameTap(countClientFrame);
+#endif
 }
 
 void tearDown(void)
 {
+#if defined(KYNOPLAN_PIPELINE_TESTS)
+    kynoplanGnssSetClientFrameTap(nullptr);
+#endif
     pipelineHarnessTearDown();
 }
 
@@ -261,6 +281,7 @@ static void assertRefusedUntouched(const meshtastic_MeshPacket &p, NodeNum to)
     TEST_ASSERT_NULL_MESSAGE(pipelineService->getQueueStatusForPhone(), "exactly one QueueStatus");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "must never reach LoRa");
     TEST_ASSERT_EQUAL_MESSAGE(0, pipelineMqtt->queueSize(), "must never reach MQTT");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tapCalls, "a refused packet never reaches the module's tap");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, probe->calls, "a refused packet is not looped back to modules either");
     TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRouter->pendingCount(), "no retransmission state");
     TEST_ASSERT_EQUAL(0, drainPhoneQueue());
@@ -298,8 +319,9 @@ void test_handleToRadio_port300_dropped_in_transparent_mode(void)
     assertRefusedUntouched(p, REMOTE_NODE);
 }
 
-// The allowed shape is delivered locally only: the module sees it as client traffic (RX_SRC_USER, from 0),
-// and nothing is transmitted or uplinked, whatever hop_limit/want_ack say.
+// The allowed shape is delivered locally only: the KynoPlan module's client-frame tap takes the payload, the packet
+// goes no further (no module dispatch, no Router; review #4 IMP-406), the client gets exactly one QueueStatus OK, and
+// nothing is transmitted or uplinked, whatever hop_limit/want_ack say.
 void test_handleToRadio_port300_to_us_is_delivered_locally_only(void)
 {
     meshtastic_MeshPacket p = makeClientPacket(KYNOPLAN_GNSS_PORTNUM, LOCAL_NODE);
@@ -307,12 +329,14 @@ void test_handleToRadio_port300_to_us_is_delivered_locally_only(void)
     p.hop_limit = HOP_MAX;
     pipelineService->handleToRadio(p, KynoplanToRadioTransport::BLE);
 
-    TEST_ASSERT_EQUAL_UINT32(1, probe->calls);
-    TEST_ASSERT_EQUAL(RX_SRC_USER, probe->lastSrc);
-    TEST_ASSERT_EQUAL_HEX32(0, probe->lastFrom);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, tapCalls, "the module's tap takes the frame");
+    TEST_ASSERT_EQUAL_size_t(SMALL_PAYLOAD, tapLen);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, probe->calls, "the packet goes no further than the tap");
     TEST_ASSERT_EQUAL_INT32(ERRNO_OK, takeQueueStatusResult());
+    TEST_ASSERT_NULL_MESSAGE(pipelineService->getQueueStatusForPhone(), "exactly one QueueStatus");
     TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
     TEST_ASSERT_EQUAL(0, pipelineMqtt->queueSize());
+    TEST_ASSERT_EQUAL_MESSAGE(0, pipelineRouter->pendingCount(), "no retransmission state");
 }
 
 // SPEC 3.4: a correctly addressed packet from any transport but BLE is refused before any rewrite. UNKNOWN is
@@ -349,7 +373,7 @@ static bool writeToRadio(PhoneAPI &api, const meshtastic_MeshPacket &p)
     return api.handleToRadio(buf, len);
 }
 
-// The transport is plumbed from the real PhoneAPI entry point: a BLE PhoneAPI's packet reaches the module, the
+// The transport is plumbed from the real PhoneAPI entry point: a BLE PhoneAPI's packet reaches the module's tap, the
 // same bytes written over a serial PhoneAPI are refused with NOT_AUTHORIZED.
 void test_phoneapi_passes_transport_ble_accepted_serial_refused(void)
 {
@@ -357,13 +381,13 @@ void test_phoneapi_passes_transport_ble_accepted_serial_refused(void)
 
     KynoPlanPhoneApiShim serial(false);
     writeToRadio(serial, p);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, probe->calls, "a serial PhoneAPI must not reach the module");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tapCalls, "a serial PhoneAPI must not reach the module");
     TEST_ASSERT_EQUAL_INT32(meshtastic_Routing_Error_NOT_AUTHORIZED, takeQueueStatusResult());
 
     KynoPlanPhoneApiShim ble(true);
     writeToRadio(ble, p);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, probe->calls, "the BLE PhoneAPI is the one accepted transport");
-    TEST_ASSERT_EQUAL(RX_SRC_USER, probe->lastSrc);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, tapCalls, "the BLE PhoneAPI is the one accepted transport");
+    TEST_ASSERT_EQUAL_UINT32(0, probe->calls);
     TEST_ASSERT_EQUAL_INT32(ERRNO_OK, takeQueueStatusResult());
     TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->sendCalls);
     TEST_ASSERT_EQUAL(0, pipelineMqtt->queueSize());

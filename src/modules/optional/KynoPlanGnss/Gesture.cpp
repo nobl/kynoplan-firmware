@@ -8,13 +8,17 @@ namespace kynoplan
 
 Gesture::Event Gesture::sample(bool pressed, uint32_t nowMs)
 {
+    if (pressed && pressed_ && releasing_ && nowMs - releasedAtMs_ >= RELEASE_DEBOUNCE_MS)
+        pressed_ = false; // the release lasted, unsampled: this is a new press
     if (pressed && !pressed_) {
         pressed_ = true;
+        releasing_ = false;
         ticked_ = false;
         pressedAtMs_ = nowMs;
         return Event::PRESS;
     }
     if (pressed) {
+        releasing_ = false;                                     // a bounce: the press goes on from its first edge
         if (!ticked_ && nowMs - pressedAtMs_ >= HOLD_TICK_MS) { // unsigned: wrap-safe
             ticked_ = true;
             return Event::TICK;
@@ -23,7 +27,14 @@ Gesture::Event Gesture::sample(bool pressed, uint32_t nowMs)
     }
     if (!pressed_)
         return Event::NONE;
+    if (!releasing_) {
+        releasing_ = true;
+        releasedAtMs_ = nowMs;
+    }
+    if (nowMs - releasedAtMs_ < RELEASE_DEBOUNCE_MS)
+        return Event::NONE;
     pressed_ = false;
+    releasing_ = false;
     return Event::RELEASE;
 }
 

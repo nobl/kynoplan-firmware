@@ -38,6 +38,7 @@ void (*KynoPlanGnssModule::runPointForTest_)(RunPoint point) = nullptr;
 void (*KynoPlanGnssModule::beforeEnqueueForTest_)() = nullptr;
 uint32_t KynoPlanGnssModule::physicalDropsForTest_ = 0;
 void (*KynoPlanGnssModule::physicalDropForTest_)() = nullptr;
+uint32_t (*KynoPlanGnssModule::disconnectResultForTest_)() = nullptr;
 kynoplan::BleBondAccess *KynoPlanGnssModule::bondAccessForTest_ = nullptr;
 bool KynoPlanGnssModule::phonePoolDryForTest_ = false;
 #endif
@@ -65,10 +66,11 @@ void *currentTask()
 struct Drv2605Driver : kynoplan::HapticDriver {
     void stop() override { drv.stop(); }
     void setWaveform(uint8_t slot, uint8_t w) override { drv.setWaveform(slot, w); }
+    uint8_t waveform(uint8_t slot) override { return drv.readRegister8(DRV2605_REG_WAVESEQ1 + slot); }
     void go() override { drv.go(); }
 };
 Drv2605Driver hapticDriver;
-// Every KynoPlan program goes through it, so the upstream slots are back once it ends (ExternalNotificationModule's
+// Every KynoPlan program goes through it, so the slots it found are back once it ends (ExternalNotificationModule's
 // bare drv.go() would replay it otherwise).
 kynoplan::HapticSequencer haptics(hapticDriver);
 #endif
@@ -81,6 +83,12 @@ static_assert(kynoplan::BLE_ADDRESS_PUBLIC == BLE_GAP_ADDR_TYPE_PUBLIC &&
               "BleAddress types are the SoftDevice's");
 static_assert(sizeof(ble_gap_irk_t::irk) == kynoplan::BLE_IRK_BYTES && BLE_GAP_ADDR_LEN == kynoplan::BLE_ADDRESS_BYTES,
               "IRK and address sizes");
+static_assert(kynoplan::bondStoreDirOf(BOND_DIR_PRPH) && kynoplan::bondStoreDirOf(BOND_DIR_CNTR),
+              "EnrollmentStore::isBondStorePath() guards Bluefruit's bond directories");
+static_assert(kynoplan::DISCONNECT_SUCCESS == NRF_SUCCESS && kynoplan::DISCONNECT_INVALID_PARAM == NRF_ERROR_INVALID_PARAM &&
+                  kynoplan::DISCONNECT_INVALID_STATE == NRF_ERROR_INVALID_STATE &&
+                  kynoplan::DISCONNECT_INVALID_CONN_HANDLE == BLE_ERROR_INVALID_CONN_HANDLE,
+              "sd_ble_gap_disconnect() results are the SoftDevice's");
 
 ble_gap_addr_t toGap(const kynoplan::BleAddress &a)
 {
@@ -245,6 +253,11 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanB
     e.atMs = Time::getMillis();
     {
         concurrency::LockGuard g(&linkLock);
+        if (ev == KynoplanBleLinkEvent::CLOSED && closesOwed) {
+            closesOwed--;
+            if (physUp.load())
+                return; // the late close of an earlier connection: a newer one is up and keeps its session
+        }
         // bleUp, physUp and conn before link, so a reader that sees the new link generation also sees them
         bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
         if (ev == KynoplanBleLinkEvent::CONNECTED) {
@@ -257,6 +270,7 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanB
             }
         } else if (ev == KynoplanBleLinkEvent::DISCONNECTED) {
             physUp = false;
+            closesOwed++; // onDisconnect's close(), queued to the lower-priority callback task, is still to come
         }
         e.conn = connGen.load();
         queueLinkEvent(e);
@@ -474,11 +488,27 @@ uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
     return UINT32_MAX;
 }
 
+static uint32_t disconnectLink(uint16_t handle)
+{
+#if defined(PIO_UNIT_TESTING)
+    if (KynoPlanGnssModule::disconnectResultForTest_)
+        return KynoPlanGnssModule::disconnectResultForTest_();
+#endif
+#ifdef ARCH_NRF52
+    return sd_ble_gap_disconnect(handle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
+#else
+    (void)handle;
+    return kynoplan::DISCONNECT_SUCCESS;
+#endif
+}
+
 // Main loop, non-blocking. The check and the disconnect hold linkLock, so the BLE task's CONNECTED of a newer link
 // cannot slip between them; the handle is the one CONNECTED reported (no BLEConnection is read).
 void KynoPlanGnssModule::dropBleLink()
 {
     bool live;
+    uint32_t err = kynoplan::DISCONNECT_SUCCESS;
+    unsigned attempts = 0;
     {
         concurrency::LockGuard g(&linkLock);
         live = physUp.load() && connGen.load() == droppedConnGen.load();
@@ -488,17 +518,25 @@ void KynoPlanGnssModule::dropBleLink()
             if (physicalDropForTest_)
                 physicalDropForTest_();
 #endif
-#ifdef ARCH_NRF52
-            sd_ble_gap_disconnect(liveHandle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
-#endif
+            do {
+                attempts++;
+                err = disconnectLink(liveHandle);
+            } while (kynoplan::disconnectRetryable(err) && attempts < kynoplan::DISCONNECT_ATTEMPTS);
         }
     }
 #if KYNOPLAN_GNSS_DIAG
     // After the lock: with the log radio on, a log line waits for the BLE task, which may be waiting for linkLock.
-    if (live)
-        LOG_DEBUG("KynoPlan GNSS: BLE link dropped");
-    else
+    if (!live)
         LOG_DEBUG("KynoPlan GNSS: link drop cancelled, the link is already gone");
+    else if (err == kynoplan::DISCONNECT_SUCCESS)
+        LOG_DEBUG("KynoPlan GNSS: BLE link dropped");
+    else if (kynoplan::disconnectLinkGone(err))
+        LOG_DEBUG("KynoPlan GNSS: link drop found the link gone (error 0x%x)", (unsigned)err);
+    else
+        LOG_DEBUG("KynoPlan GNSS: BLE link drop failed (error 0x%x, %u attempts)", (unsigned)err, attempts);
+#else
+    (void)err;
+    (void)attempts;
 #endif
 }
 
@@ -765,6 +803,10 @@ bool KynoPlanGnssModule::Adapters::hardwareId(uint8_t out[8])
 
 // SPEC 4.2: unhealthy (the engine adds self-test, store, identity), then rebroadcast mode, then the receiver.
 // CORE_PORTNUMS_ONLY and event mode drop private ports on the mesh side, so they report REBROADCAST_MODE.
+static_assert(_meshtastic_Config_DeviceConfig_RebroadcastMode_MIN == 0 &&
+                  _meshtastic_Config_DeviceConfig_RebroadcastMode_MAX ==
+                      meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY,
+              "a new rebroadcast mode: match availability() to Router::dispatchReceived()'s shouldIgnoreNonstandardPorts");
 kynoplan::Availability KynoPlanGnssModule::Adapters::availability()
 {
     if (!module.markersOk)

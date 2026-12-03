@@ -47,13 +47,6 @@ void playHapticProgram(HapticDriver &driver, const HapticProgram &program)
     driver.go();
 }
 
-HapticProgram upstreamVibraProgram()
-{
-    const uint8_t s[HAPTIC_SLOTS] = {UPSTREAM_VIBRA_EFFECT, 0, UPSTREAM_VIBRA_EFFECT, 0,
-                                     UPSTREAM_VIBRA_EFFECT, 0, UPSTREAM_VIBRA_EFFECT, 0};
-    return programOf(s, HAPTIC_SLOTS);
-}
-
 uint32_t hapticProgramMs(const HapticProgram &program)
 {
     uint32_t ms = 0;
@@ -71,6 +64,9 @@ uint32_t hapticProgramMs(const HapticProgram &program)
 
 void HapticSequencer::play(const HapticProgram &program, uint32_t nowMs)
 {
+    if (!pending_) // a program still pending found its predecessor's slots, not the upstream ones
+        for (uint8_t i = 0; i < HAPTIC_SLOTS; i++)
+            saved_[i] = driver_.waveform(i);
     playHapticProgram(driver_, program);
     pending_ = true;
     dueMs_ = nowMs + hapticProgramMs(program) + HAPTIC_RESTORE_MARGIN_MS;
@@ -78,6 +74,8 @@ void HapticSequencer::play(const HapticProgram &program, uint32_t nowMs)
 
 void HapticSequencer::stop()
 {
+    if (!pending_)
+        return; // nothing of ours plays or is loaded
     driver_.stop();
     restore();
 }
@@ -95,9 +93,8 @@ uint32_t HapticSequencer::poll(uint32_t nowMs)
 // Slots only: a stop or go here would cut or start an upstream buzz.
 void HapticSequencer::restore()
 {
-    const HapticProgram up = upstreamVibraProgram();
     for (uint8_t i = 0; i < HAPTIC_SLOTS; i++)
-        driver_.setWaveform(i, up.slots[i]);
+        driver_.setWaveform(i, saved_[i]);
     pending_ = false;
 }
 

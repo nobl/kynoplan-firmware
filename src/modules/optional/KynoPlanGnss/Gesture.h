@@ -9,6 +9,9 @@
 namespace kynoplan
 {
 
+// A release shorter than this is contact bounce: it neither ends the press nor starts a new one.
+constexpr uint32_t RELEASE_DEBOUNCE_MS = 40;
+
 class Gesture
 {
   public:
@@ -16,7 +19,7 @@ class Gesture
         NONE,
         PRESS,   // press edge
         TICK,    // held for 1000 ms: the HOLD (and its haptic tick)
-        RELEASE, // release edge, whether or not the press reached the tick
+        RELEASE, // the release has lasted RELEASE_DEBOUNCE_MS, whether or not the press reached the tick
     };
 
     // At most one event per sample.
@@ -26,7 +29,9 @@ class Gesture
   private:
     bool pressed_ = false;
     bool ticked_ = false;
+    bool releasing_ = false; // released since releasedAtMs_, not yet for RELEASE_DEBOUNCE_MS
     uint32_t pressedAtMs_ = 0;
+    uint32_t releasedAtMs_ = 0;
 };
 
 } // namespace kynoplan

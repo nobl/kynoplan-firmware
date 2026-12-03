@@ -563,6 +563,7 @@ struct RecordingDriver : HapticDriver {
         snprintf(b, sizeof(b), "%u=%u", (unsigned)slot, (unsigned)w);
         log.push_back(b);
     }
+    uint8_t waveform(uint8_t) override { return 0; }
     void go() override { log.push_back("go"); }
 };
 
@@ -670,16 +671,23 @@ static void test_signal_player_cue_fallback_unchanged(void)
     TEST_ASSERT_TRUE(out.cues[0] == HapticCue::SHORT && out.cues[1] == HapticCue::SHORT);
 }
 
-// The DRV2605 as registers: the 8 waveform slots, and the stop() / go() calls.
+// The DRV2605 as registers: the 8 waveform slots (readable, as the chip's registers are), and the stop() / go() calls.
 struct ChipDriver : HapticDriver {
-    uint8_t slots[HAPTIC_SLOTS] = {1, 0, 0, 0, 0, 0, 0, 0}; // Adafruit_DRV2605::init(): strong click, end
+    uint8_t slots[HAPTIC_SLOTS] = {16, 0, 16, 0, 16, 0, 16, 0}; // ExternalNotificationModule::triggerVibraOutput()
     int stops = 0;
     int gos = 0;
+    int writes = 0;
     void stop() override { stops++; }
     void setWaveform(uint8_t slot, uint8_t w) override
     {
         TEST_ASSERT_LESS_THAN_UINT8(HAPTIC_SLOTS, slot);
         slots[slot] = w;
+        writes++;
+    }
+    uint8_t waveform(uint8_t slot) override
+    {
+        TEST_ASSERT_LESS_THAN_UINT8(HAPTIC_SLOTS, slot);
+        return slots[slot];
     }
     void go() override { gos++; }
 };
@@ -692,14 +700,15 @@ static void assertUpstreamSlots(const ChipDriver &d, const char *what)
 
 // S6b open item (b): ExternalNotificationModule shares the DRV2605 and, inside its nag cycle, calls a bare drv.go()
 // (ExternalNotificationModule.cpp runOnce and setExternalState(1, true)) that replays whatever the waveform slots hold;
-// its only slot writer is triggerVibraOutput() ({16, 0, 16, 0, 16, 0, 16, 0}). Under test: kynoplan::HapticSequencer
-// (HapticProgram.cpp), which every KynoPlan cue and pattern goes through on the X1. After each program it rewrites those
-// eight slots - without stop() or go(), so an upstream buzz is neither cut nor started - once the program's nominal
-// time plus HAPTIC_RESTORE_MARGIN_MS has passed ([s, s + T), so not one ms early, while the chip may still play), and
-// at once after a stop (factory reset). poll() reports the due time, so the module wakes for it. Kills: no restore
-// (an upstream nag would replay SUCCESS / FAILURE / TICK), a restore before the program ends (it would rewrite the
-// sequence while it plays), a restore that calls stop() or go(), a stop that leaves KynoPlan's slots loaded, a wrong
-// restore target, and a due time poll() does not report.
+// its slot writer is triggerVibraOutput() ({16, 0, 16, 0, 16, 0, 16, 0}). Under test: kynoplan::HapticSequencer
+// (HapticProgram.cpp), which every KynoPlan cue and pattern goes through on the X1. After each program it writes back
+// the eight slots it read before the program - without stop() or go(), so an upstream buzz is neither cut nor
+// started - once the program's nominal time plus HAPTIC_RESTORE_MARGIN_MS has passed ([s, s + T), so not one ms early,
+// while the chip may still play), and at once after a stop (factory reset). poll() reports the due time, so the module
+// wakes for it. Kills: no restore (an upstream nag would replay SUCCESS / FAILURE / TICK), a restore before the program
+// ends (it would rewrite the sequence while it plays), a restore that calls stop() or go(), a stop that leaves
+// KynoPlan's slots loaded, and a due time poll() does not report. The restore target itself:
+// test_haptic_sequencer_restores_whatever_slots_it_found.
 static void test_haptic_sequencer_restores_the_upstream_slots(void)
 {
     ChipDriver d;
@@ -738,6 +747,38 @@ static void test_haptic_sequencer_restores_the_upstream_slots(void)
     TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, seq.poll(9000));
 }
 
+// V-23 (review #4 IMP-408): the restore wrote a hard-coded copy of triggerVibraOutput()'s slots, so any other slot
+// contents (an upstream change, another writer, the init() default) were replaced by them after each KynoPlan program.
+// Under test: HapticSequencer::play() reads the chip's eight slots before its first program and restore() writes those
+// values back; a second program while a restore is pending keeps the first snapshot (it would otherwise save KynoPlan's
+// own slots), and stop() with nothing pending touches nothing. Kills: a fixed restore target, a snapshot retaken over a
+// pending program, and a stop() that writes or stops when idle.
+static void test_haptic_sequencer_restores_whatever_slots_it_found(void)
+{
+    const uint8_t found[HAPTIC_SLOTS] = {58, 0x85, 3, 121, 0, 77, 0x90, 9};
+    ChipDriver d;
+    memcpy(d.slots, found, sizeof(found));
+    HapticSequencer seq(d);
+
+    seq.stop();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, d.writes, "an idle stop() writes a slot");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, d.stops, "an idle stop() stops the chip");
+
+    seq.play(hapticProgram(HapticPattern::SUCCESS), 1000);
+    TEST_ASSERT_EQUAL_UINT8(HAPTIC_SHORT_EFFECT, d.slots[0]);
+    seq.poll(1650);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(found, d.slots, HAPTIC_SLOTS, "after play and its restore");
+
+    seq.play(hapticProgram(HapticPattern::FAILURE), 2000);
+    seq.play(hapticProgram(HapticCue::TICK), 2100); // replaces FAILURE before its restore
+    seq.poll(2100 + 100 + HAPTIC_RESTORE_MARGIN_MS);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(found, d.slots, HAPTIC_SLOTS, "after a replaced program and its restore");
+
+    seq.play(hapticProgram(HapticCue::TICK), 3000);
+    seq.stop();
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(found, d.slots, HAPTIC_SLOTS, "after a stopped program");
+}
+
 // The flagged half of the unflagged probe: the mangled name it checks is the real symbol.
 static void test_unflagged_probe_symbol_resolves_here(void)
 {
@@ -763,6 +804,7 @@ void setup()
     RUN_TEST(test_signal_player_hands_patterns_to_the_sequencer);
     RUN_TEST(test_signal_player_cue_fallback_unchanged);
     RUN_TEST(test_haptic_sequencer_restores_the_upstream_slots);
+    RUN_TEST(test_haptic_sequencer_restores_whatever_slots_it_found);
     RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     exit(UNITY_END());
 }

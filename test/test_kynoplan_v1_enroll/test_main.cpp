@@ -68,9 +68,9 @@
 //    session is refused at the version stage; V1_SIZE_BUDGET: every row encodes to its fixture bytes within 233/159,
 //    and the v1 secure frame is secureFrameBytes(0x00010000) = 201 bytes;
 //  - SPEC 6.2 HOLD as a gesture: recognised at the tick after exactly 1000 ms held (999 nothing), once per press,
-//    wrap-safe; RELEASE on every release edge. Haptic sequences: SUCCESS = SHORT at 0 and 300 ms, FAILURE = LONG at 0
-//    and 1000 ms (299 / 999 nothing yet); no LED. Without a transaction the engine never owns the button and plays
-//    nothing, however long it is held;
+//    wrap-safe; RELEASE once a release has lasted RELEASE_DEBOUNCE_MS (a shorter one is bounce). Haptic sequences: SUCCESS =
+//    SHORT at 0 and 300 ms, FAILURE = LONG at 0 and 1000 ms (299 / 999 nothing yet); no LED. Without a transaction the engine
+//    never owns the button and plays nothing, however long it is held;
 //  - SPEC 7.4/10.4 enrollment cooldown (EnrollCooldown.cpp; the transaction that records failed Proofs comes later):
 //    the policy of lockout_timing.json (3, 60 000 ms, not persistent); no cooldown after 1 or 2 failures; the 3rd
 //    starts [s, s + 60 000) and resets the counter; the remaining time is 1 at s + 59 999 and 0 at s + 60 000, across
@@ -756,8 +756,9 @@ static void test_gesture_hold_tick_999_nothing_1000_tick_once(void)
     TEST_ASSERT_EQUAL(Gesture::Event::TICK, g.sample(true, T0 + 1000));
     TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(true, T0 + 1001));
     TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(true, T0 + 60000));
-    TEST_ASSERT_EQUAL(Gesture::Event::RELEASE, g.sample(false, T0 + 60001));
-    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 60002));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 60001));
+    TEST_ASSERT_EQUAL(Gesture::Event::RELEASE, g.sample(false, T0 + 60001 + RELEASE_DEBOUNCE_MS));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 60002 + RELEASE_DEBOUNCE_MS));
     TEST_ASSERT_FALSE(g.pressed());
 }
 
@@ -766,7 +767,8 @@ static void test_gesture_short_press_no_tick_next_press_restarts(void)
 {
     Gesture g;
     TEST_ASSERT_EQUAL(Gesture::Event::PRESS, g.sample(true, T0));
-    TEST_ASSERT_EQUAL(Gesture::Event::RELEASE, g.sample(false, T0 + 999));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 999));
+    TEST_ASSERT_EQUAL(Gesture::Event::RELEASE, g.sample(false, T0 + 999 + RELEASE_DEBOUNCE_MS));
     TEST_ASSERT_EQUAL(Gesture::Event::PRESS, g.sample(true, T0 + 1500));
     TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(true, T0 + 2499));
     TEST_ASSERT_EQUAL(Gesture::Event::TICK, g.sample(true, T0 + 2500));
@@ -780,6 +782,41 @@ static void test_gesture_late_sample_still_one_tick(void)
     g.sample(true, T0);
     TEST_ASSERT_EQUAL(Gesture::Event::TICK, g.sample(true, T0 + 5000));
     TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(true, T0 + 5001));
+}
+
+// V-06 (review #4 RISK-401): the X1 button is sampled every 10 ms without debounce, and Gesture took the first released
+// sample as the release, so contact bounce ended a press and its next pressed sample was a fresh PRESS edge. Under test:
+// Gesture::sample() reports RELEASE only once the released state has lasted RELEASE_DEBOUNCE_MS (30..50 ms); a shorter
+// release neither ends the press nor makes a new edge, and the tick still counts from the first edge. A release that
+// lasted but went unsampled (sparse samples) is still a release: the next pressed sample is a PRESS. Kills a RELEASE
+// on the first released sample, a bounce that restarts the 1000 ms, and a debounce that swallows real releases.
+static void test_gesture_release_shorter_than_debounce_is_a_bounce(void)
+{
+    TEST_ASSERT_TRUE(RELEASE_DEBOUNCE_MS >= 30 && RELEASE_DEBOUNCE_MS <= 50);
+    Gesture g;
+    TEST_ASSERT_EQUAL(Gesture::Event::PRESS, g.sample(true, T0));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 400));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 400 + RELEASE_DEBOUNCE_MS - 1));
+    TEST_ASSERT_TRUE_MESSAGE(g.pressed(), "a bounce ended the press");
+    TEST_ASSERT_EQUAL_MESSAGE(Gesture::Event::NONE, g.sample(true, T0 + 400 + RELEASE_DEBOUNCE_MS - 1),
+                              "a bounce made a new press edge");
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(true, T0 + 999));
+    TEST_ASSERT_EQUAL_MESSAGE(Gesture::Event::TICK, g.sample(true, T0 + 1000), "the tick counts from the first edge");
+
+    // A second bounce restarts the debounce from its own first released sample.
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 2000));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(true, T0 + 2010));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 2020));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 2020 + RELEASE_DEBOUNCE_MS - 1));
+    TEST_ASSERT_EQUAL(Gesture::Event::RELEASE, g.sample(false, T0 + 2020 + RELEASE_DEBOUNCE_MS));
+
+    // Control: a release that lasted, seen only by its first sample, then a press: a new edge with its own 1000 ms.
+    TEST_ASSERT_EQUAL(Gesture::Event::PRESS, g.sample(true, T0 + 3000));
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(false, T0 + 3100));
+    TEST_ASSERT_EQUAL_MESSAGE(Gesture::Event::PRESS, g.sample(true, T0 + 3100 + RELEASE_DEBOUNCE_MS),
+                              "a lasting release was taken for a bounce");
+    TEST_ASSERT_EQUAL(Gesture::Event::NONE, g.sample(true, T0 + 4099 + RELEASE_DEBOUNCE_MS));
+    TEST_ASSERT_EQUAL(Gesture::Event::TICK, g.sample(true, T0 + 4100 + RELEASE_DEBOUNCE_MS));
 }
 
 namespace
@@ -1847,6 +1884,7 @@ static void test_ownership_commit_press_owned_until_release_4s(void)
         TEST_ASSERT_TRUE_MESSAGE(rig->button(true, t), "owned through the 4 s hold");
     TEST_ASSERT_EQUAL_UINT32(1, rig->store->slotsUsed());
     TEST_ASSERT_TRUE_MESSAGE(rig->button(false, t), "the release sample is owned");
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(false, t + RELEASE_DEBOUNCE_MS), "the sample that confirms the release is owned");
     TEST_ASSERT_FALSE(rig->button(false, t + 50));
     TEST_ASSERT_FALSE_MESSAGE(rig->button(true, t + 100), "the next press: no transaction, not owned");
     TEST_ASSERT_FALSE(rig->button(true, t + 5000));
@@ -1879,6 +1917,7 @@ static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(vo
     TEST_ASSERT_TRUE_MESSAGE(rig->button(true, 9000), "the cancelling tick owns the press");
     TEST_ASSERT_TRUE(rig->button(true, 13000));
     TEST_ASSERT_TRUE_MESSAGE(rig->button(false, 13050), "until its release");
+    TEST_ASSERT_TRUE(rig->button(false, 13050 + RELEASE_DEBOUNCE_MS));
     TEST_ASSERT_FALSE(rig->button(false, 13100));
     const EffectLog want = {"haptic:tick", "send:cancelled", "drop"};
     TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "rule 3: tick, CANCELLED, then the drop");
@@ -1973,6 +2012,51 @@ static void test_press_edge_on_replaced_transaction_never_commits_the_new_one(vo
     const Frame c = decodeSent(sent[0]);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON, c.body.enroll_status.reason);
     TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, c.body.enroll_status.transaction_id);
+}
+
+// V-06 (review #4 RISK-401) through the engine: a press made while the transaction is CHALLENGED, held past its
+// establishment, may not commit it (3.4: the HOLD follows establishment). Before the debounce, one released 10 ms
+// sample after establishment ended that press and the next pressed sample was a new edge, so the bounce turned it into
+// a press made at WAITING_FOR_HOLD whose tick committed. Under test: ProtocolEngine::onButton() through ButtonArbiter
+// and Gesture: the bounce at +400/+410 keeps the first edge, so the tick at +1000 cancels (rule 3: tick, CANCELLED,
+// drop) and nothing commits up to +1500. Control: a release of 50 ms is real, the next press is a new edge after
+// establishment, and its tick commits. Kills a release taken from a single released sample.
+static void test_release_bounce_after_establishment_never_commits(void)
+{
+    for (int bounce = 1; bounce >= 0; bounce--) {
+        auto rig = emptyRig();
+        const KpV1Flow &f = V1_FLOWS[0];
+        const KpV1Step &begin = V1_STEPS[f.firstStep];
+        rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+        rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+        const uint32_t b = 20000;
+        rig->frame(begin.inputFrame, b - 100);
+        rig->takeSent();
+        rig->button(true, b);
+        rig->frame(V1_STEPS[f.firstStep + 1].inputFrame, b + 300);
+        TEST_ASSERT_TRUE(rig->engine->transactionForTest().established());
+        rig->takeSent();
+        rig->log.clear();
+        rig->button(true, b + 390);
+        const uint32_t releasedUntil = bounce ? b + 400 : b + 450; // released samples at +400 .. this
+        for (uint32_t t = b + 400; t <= releasedUntil; t += 10)
+            rig->button(false, t);
+        const uint32_t pressedAgain = releasedUntil + 10;
+        for (uint32_t t = pressedAgain; t <= b + 1500; t += 10)
+            rig->button(true, t);
+        if (bounce) {
+            const EffectLog want = {"haptic:tick", "send:cancelled", "drop"};
+            TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "the bounce: rule 3 at the first edge's tick, no commit");
+            TEST_ASSERT_EQUAL_UINT32(1, rig->haptics.cues.size());
+            TEST_ASSERT_EQUAL_UINT32(b + HOLD_TICK_MS, rig->haptics.cues[0].atMs);
+            TEST_ASSERT_EQUAL_UINT32(0, rig->store->slotsUsed());
+            const Frame c = decodeSent(rig->takeSent().at(0));
+            TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON, c.body.enroll_status.reason);
+        } else {
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig->store->slotsUsed(), "control: a 50 ms release, then a HOLD commits");
+            TEST_ASSERT_EQUAL_INT(0, rig->drop.drops);
+        }
+    }
 }
 
 // Rule 3 beside a live session (REL-7): CANCELLED, then SessionEnded{RELEASED_BY_BUTTON} sealed in the session, then the
@@ -2155,6 +2239,7 @@ static void test_tick_after_transaction_deadline_commits_nothing(void)
     TEST_ASSERT_EQUAL_UINT32(1, sent.size());
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_TIMEOUT, decodeSent(sent[0]).body.enroll_status.reason);
     TEST_ASSERT_TRUE(rig->button(false, 10000 + ENROLL_TRANSACTION_MS + 600));
+    TEST_ASSERT_TRUE(rig->button(false, 10000 + ENROLL_TRANSACTION_MS + 600 + RELEASE_DEBOUNCE_MS));
     TEST_ASSERT_FALSE(rig->button(false, 10000 + ENROLL_TRANSACTION_MS + 700));
 }
 
@@ -2367,6 +2452,7 @@ void setup()
     RUN_TEST(test_gesture_hold_tick_999_nothing_1000_tick_once);
     RUN_TEST(test_gesture_short_press_no_tick_next_press_restarts);
     RUN_TEST(test_gesture_late_sample_still_one_tick);
+    RUN_TEST(test_gesture_release_shorter_than_debounce_is_a_bounce);
     RUN_TEST(test_haptic_success_short_at_0_and_300);
     RUN_TEST(test_haptic_failure_long_at_0_and_1000);
     RUN_TEST(test_haptic_replace_stop_and_tick);
@@ -2390,6 +2476,7 @@ void setup()
     RUN_TEST(test_plain_hold_releases_the_link_unowned);
     RUN_TEST(test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent);
     RUN_TEST(test_press_edge_on_replaced_transaction_never_commits_the_new_one);
+    RUN_TEST(test_release_bounce_after_establishment_never_commits);
     RUN_TEST(test_rule3_with_live_session_sessionEnded_before_drop);
     RUN_TEST(test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels);
     RUN_TEST(test_short_device_id_begin_unavailable_no_draw);

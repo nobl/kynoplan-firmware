@@ -35,8 +35,11 @@
 //    (GPREGRET2 on the device) before its first filesystem operation; a load() that finds it deletes the file first and,
 //    while that delete fails, loads nothing and fails closed (READ_ERROR), keeping the flag; the first delete that holds
 //    clears it. A power cycle clears it too (the residual: with a persistent fault the old identity loads again);
+//  - after NodeDB::saveToDisk() formats the filesystem (onFilesystemFormatted()), the next tick() writes the RAM
+//    identity and slots back, a bounded number of times, never over a latched factory reset;
 //  - the file is not reachable by name through XModem or admin delete_file_request (isProtectedPath), including any
-//    spelling with a ".." segment;
+//    spelling with a ".." segment, while every other client path up to delete_file_request's 200 characters is judged
+//    by its name; the PhoneAPI file manifest does not list the bond store;
 //  - admin delete_file_request (AdminModule.cpp) also refuses Bluefruit's BLE bond store /adafruit/ (isBondStorePath)
 //    under every spelling the host filesystem resolves to a real bond file, while /adafruit_notes.bin and /adafruitx/
 //    still delete.
@@ -70,6 +73,7 @@
 extern "C" void kpProbeDefaultEnrollmentStorage() __asm__("_ZN8kynoplan24defaultEnrollmentStorageEv") __attribute__((weak));
 
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "SPILock.h"
 #include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
 #include "modules/AdminModule.h"
@@ -1486,6 +1490,112 @@ void test_protected_path_covers_file_and_tmp(void)
     TEST_ASSERT_FALSE(EnrollmentStore::isProtectedPath(nullptr));
 }
 
+static std::string longPath(const char *prefix, size_t normalisedLen)
+{
+    std::string p = prefix;
+    const size_t prefixNorm = p.size() - 1; // the leading '/' is dropped by normalising
+    p.append(normalisedLen - prefixNorm, 'a');
+    return p;
+}
+
+// V-24 (review #4 IMP-409): the normalisation buffer held 96 bytes (one more was lost to an off-by-one on the first
+// segment), so a harmless client path of 95..200 characters (admin delete_file_request takes 200, an XModem name 127)
+// was refused as protected. Under test: isProtectedPath() / isBondStorePath() normalise into a buffer of
+// sizeof(delete_file_request), so every client path is judged by its name; only longer ones are refused. The
+// protected file is still refused however it is padded. Kills the old size, the first-segment off-by-one, and a
+// longer buffer that stops matching the protected prefix.
+void test_protected_path_boundaries(void)
+{
+    const size_t max = sizeof(meshtastic_AdminMessage::delete_file_request) - 1;
+    TEST_ASSERT_EQUAL_UINT(200, max);
+    for (size_t len : {(size_t)94, (size_t)95, (size_t)96, max}) {
+        const std::string one = longPath("/", len);            // one segment: the first-segment check
+        const std::string two = longPath("/prefs/", len);      // the separator check
+        const std::string bond = longPath("/adafruitx/", len); // a lookalike, not the bond store
+        TEST_ASSERT_FALSE_MESSAGE(EnrollmentStore::isProtectedPath(one.c_str()), one.c_str());
+        TEST_ASSERT_FALSE_MESSAGE(EnrollmentStore::isProtectedPath(two.c_str()), two.c_str());
+        TEST_ASSERT_FALSE_MESSAGE(EnrollmentStore::isBondStorePath(bond.c_str()), bond.c_str());
+    }
+    // Longer than any client sends: refused.
+    TEST_ASSERT_TRUE(EnrollmentStore::isProtectedPath(longPath("/", max + 1).c_str()));
+    TEST_ASSERT_TRUE(EnrollmentStore::isProtectedPath(longPath("/prefs/", max + 1).c_str()));
+
+    // The protected file and the bond store, padded past the old buffer, still refused.
+    std::string padded = "/";
+    for (int i = 0; i < 60; i++)
+        padded += "./";
+    padded += "/PREFS//kynoplan_gnss.bin.tmp";
+    TEST_ASSERT_TRUE(padded.size() > 96);
+    TEST_ASSERT_TRUE_MESSAGE(EnrollmentStore::isProtectedPath(padded.c_str()), "padded identity file");
+    const std::string tail = longPath("/prefs/kynoplan_gnss.bin", 150);
+    TEST_ASSERT_TRUE_MESSAGE(EnrollmentStore::isProtectedPath(tail.c_str()), "a long name with the protected prefix");
+    const std::string bondTail = longPath("/adafruit/bond_prph/", 150);
+    TEST_ASSERT_TRUE_MESSAGE(EnrollmentStore::isBondStorePath(bondTail.c_str()), "a long bond store name");
+}
+
+#ifdef FSCom
+// V-02 (review #4 IMP-401): NodeDB::saveToDisk() formats the filesystem when a save fails on an unreadable one; the
+// identity file went with it while the store kept running from RAM, so the next boot found no file and minted a new
+// identity (every enrolled phone locked out). Under test: EnrollmentStore::onFilesystemFormatted() (NodeDB's hook after
+// a successful fsFormat()) and tick(): the next tick writes RAM back, through the real AtomicFileStorage (which
+// recreates /prefs), and a new store loads the same identity and slots. A latched factory reset is never undone: with
+// the latch, the tick after a format writes nothing. A failing rewrite is retried on the next ticks, at most
+// FORMAT_REWRITE_ATTEMPTS times, and nothing is written without a format. Kills a missing rewrite, a rewrite over a
+// latched reset, unbounded retries and a rewrite on every tick.
+void test_filesystem_format_rewrites_the_store_from_ram(void)
+{
+    rmDir("/prefs");
+    {
+        EnrollmentStore st; // default storage: the real file on the portduino FS
+        TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
+        setIdentityOn(st);
+        TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1, "one"), false));
+        TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(2, "two"), false));
+        TEST_ASSERT_TRUE(fsFormat()); // portduino: rmDir("/prefs")
+        TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
+        EnrollmentStore::onFilesystemFormatted();
+        st.tick();
+        TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(ENROLLMENT_FILE_PATH), "the tick after the format wrote the store back");
+    }
+    EnrollmentStore after;
+    TEST_ASSERT_EQUAL(LoadStatus::OK, after.load());
+    expectOriginalIdentity(after, "the identity after the format");
+    TEST_ASSERT_EQUAL(2, after.slotsUsed());
+    const EnrollmentSlot one = idSlot(1), two = idSlot(2);
+    TEST_ASSERT_NOT_NULL(after.find(one.keyId));
+    TEST_ASSERT_NOT_NULL(after.find(two.keyId));
+
+    // A latched factory reset wants the file gone: the format does not bring it back.
+    EnrollmentStore::latchFactoryResetForTest();
+    EnrollmentStore::onFactoryReset();
+    TEST_ASSERT_TRUE(fsFormat());
+    EnrollmentStore::onFilesystemFormatted();
+    after.tick();
+    after.tick();
+    TEST_ASSERT_FALSE_MESSAGE(FSCom.exists(ENROLLMENT_FILE_PATH), "a format rewrote the store over a factory reset");
+    EnrollmentStore::clearFactoryResetLatchForTest();
+    rmDir("/prefs");
+
+    // Bounded retries and no write without a format (the in-memory storage counts every attempt).
+    EnrollmentStore m(mem);
+    m.load();
+    setIdentityOn(m);
+    const int base = mem.attempts;
+    m.tick();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(base, mem.attempts, "a tick without a format wrote");
+    mem.failWrite = true;
+    EnrollmentStore::onFilesystemFormatted();
+    for (int i = 0; i < 10; i++)
+        m.tick();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(base + 3, mem.attempts, "FORMAT_REWRITE_ATTEMPTS failed rewrites, then given up");
+    mem.failWrite = false;
+    EnrollmentStore::onFilesystemFormatted();
+    m.tick();
+    m.tick();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(base + 4, mem.attempts, "the next format: one rewrite, then none");
+}
+#endif // FSCom
+
 #ifdef FSCom
 
 // XModem file transfer is open to every connected client; with KYNOPLAN_GNSS_STREAM it must refuse the identity
@@ -1613,6 +1723,36 @@ void test_admin_delete_file_refuses_bond_store(void)
     TEST_ASSERT_FALSE(FSCom.exists(BOND_LOOKALIKE_FILE));
     TEST_ASSERT_FALSE(FSCom.exists(BOND_LOOKALIKE_DIR_FILE));
     TEST_ASSERT_TRUE(bondFileIntact());
+}
+
+// V-27 (review #4 IMP-410): the PhoneAPI file manifest (getFiles("/"), sent to every connected client) listed
+// Bluefruit's bond store, whose file names are the bonded phones' addresses. Under test: FSCommon.cpp collectFiles()
+// with KYNOPLAN_GNSS_STREAM skips EnrollmentStore::isBondStorePath() directories and files. Control: an ordinary
+// /prefs file and the /adafruitx lookalike are still listed. Kills a manifest that lists the bond store.
+void test_file_manifest_hides_the_bond_store(void)
+{
+    bondFixtureUp = true;
+    FSCom.mkdir("/prefs");
+    FSCom.mkdir("/adafruit");
+    FSCom.mkdir("/adafruit/bond_prph");
+    FSCom.mkdir("/adafruitx");
+    writeFile("/adafruit/bond_prph/AABBCCDDEEFF");
+    writeFile("/prefs/x");
+    writeFile(BOND_LOOKALIKE_DIR_FILE);
+    std::vector<meshtastic_FileInfo> files;
+    {
+        concurrency::LockGuard g(spiLock);
+        files = getFiles("/", 10, 64);
+    }
+    bool bond = false, prefs = false, lookalike = false;
+    for (const auto &f : files) {
+        bond = bond || strstr(f.file_name, "AABBCCDDEEFF") || strstr(f.file_name, "bond_prph");
+        prefs = prefs || strstr(f.file_name, "prefs/x");
+        lookalike = lookalike || strstr(f.file_name, "adafruitx/x");
+    }
+    TEST_ASSERT_FALSE_MESSAGE(bond, "the manifest lists the bond store");
+    TEST_ASSERT_TRUE_MESSAGE(prefs, "control: /prefs/x is listed");
+    TEST_ASSERT_TRUE_MESSAGE(lookalike, "control: /adafruitx/x is listed");
 }
 
 // The real NodeDB::factoryReset() (src/mesh/NodeDB.cpp) must reach EnrollmentStore::onFactoryReset(). Its own
@@ -1822,10 +1962,13 @@ void setup()
     RUN_TEST(test_read_enrollment_file_needs_positive_evidence_for_missing);
     RUN_TEST(test_wipe_removes_everything_and_failed_wipe_keeps_state);
     RUN_TEST(test_protected_path_covers_file_and_tmp);
+    RUN_TEST(test_protected_path_boundaries);
 #ifdef FSCom
+    RUN_TEST(test_filesystem_format_rewrites_the_store_from_ram);
     RUN_TEST(test_xmodem_refuses_identity_file);
     RUN_TEST(test_admin_delete_file_refuses_identity_file);
     RUN_TEST(test_admin_delete_file_refuses_bond_store);
+    RUN_TEST(test_file_manifest_hides_the_bond_store);
     RUN_TEST(test_nodedb_factory_reset_wipes_and_latches_enrollment_store);
     RUN_TEST(test_real_fs_roundtrip_size_and_factory_reset_removal);
     RUN_TEST(test_real_fs_factory_reset_during_write_leaves_no_file);

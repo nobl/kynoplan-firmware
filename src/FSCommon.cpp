@@ -137,6 +137,9 @@ bool renameFile(const char *pathFrom, const char *pathTo)
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/EnrollmentStore.h"
+#endif
 
 /**
  * @brief Platform-agnostic filesystem format / wipe.
@@ -229,6 +232,12 @@ void collectFiles(const char *dirname, uint8_t levels, size_t maxCount, std::vec
 #endif
             bool hasSubDirPath = copyFilePath(pathBuffer, sizeof(pathBuffer), subDirPath, wasLimited);
             file.close();
+#if defined(KYNOPLAN_GNSS_STREAM)
+            if (hasSubDirPath && kynoplan::EnrollmentStore::isBondStorePath(pathBuffer)) {
+                file = root.openNextFile(); // the bond store's file names are bonded phones' addresses
+                continue;
+            }
+#endif
 
             if (levels && hasSubDirPath) {
                 collectFiles(pathBuffer, levels - 1, maxCount, filenames, wasLimited);
@@ -241,6 +250,10 @@ void collectFiles(const char *dirname, uint8_t levels, size_t maxCount, std::vec
             bool hasFilePath = copyFilePath(fileInfo.file_name, sizeof(fileInfo.file_name), file.path(), wasLimited);
 #else
             bool hasFilePath = copyFilePath(fileInfo.file_name, sizeof(fileInfo.file_name), file.name(), wasLimited);
+#endif
+#if defined(KYNOPLAN_GNSS_STREAM)
+            if (hasFilePath && kynoplan::EnrollmentStore::isBondStorePath(fileInfo.file_name))
+                hasFilePath = false;
 #endif
             if (hasFilePath && !pathEndsWithDot(fileInfo.file_name)) {
                 filenames.push_back(fileInfo);

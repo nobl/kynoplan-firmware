@@ -117,6 +117,7 @@ extern "C" void kpProbeModuleRunOnce() __asm__("_ZN18KynoPlanGnssModule7runOnceE
 #include "PhoneAPI.h"
 #include "platform/portduino/PortduinoGlue.h"
 #include "support/AuthPipelineHarness.h"
+#include <algorithm>
 #include <deque>
 
 static constexpr int PHONE_QUEUE_SLOTS = 8; // MeshService's toPhoneQueue capacity in this suite
@@ -148,9 +149,10 @@ static void deleteExtraPhone()
     delete extraPhone;
     extraPhone = nullptr;
 }
-static std::deque<Bytes> kynoFrames;                  // port-300 payloads the phone read
-static std::vector<meshtastic_MeshPacket> meshFrames; // every other packet the phone read
-static std::vector<uint32_t> readPorts;               // the port of every packet the phone read, in reading order
+static std::deque<Bytes> kynoFrames;                      // port-300 payloads the phone read
+static std::vector<meshtastic_MeshPacket> meshFrames;     // every other packet the phone read
+static std::vector<uint32_t> readPorts;                   // the port of every packet the phone read, in reading order
+static std::vector<meshtastic_QueueStatus> queueStatuses; // every QueueStatus pump() read
 
 static void writeToRadio(PhoneAPI &api, const meshtastic_ToRadio &tr)
 {
@@ -209,6 +211,8 @@ static bool pump(PhoneAPI &api)
         TEST_ASSERT_TRUE(pb_decode_from_bytes(buf, n, &meshtastic_FromRadio_msg, &fr));
         if (fr.which_payload_variant == meshtastic_FromRadio_config_complete_id_tag)
             complete = true;
+        if (fr.which_payload_variant == meshtastic_FromRadio_queueStatus_tag)
+            queueStatuses.push_back(fr.queueStatus);
         if (fr.which_payload_variant != meshtastic_FromRadio_packet_tag)
             continue;
         const meshtastic_MeshPacket &p = fr.packet;
@@ -246,6 +250,7 @@ static void baseSetUp()
     kynoFrames.clear();
     meshFrames.clear();
     readPorts.clear();
+    queueStatuses.clear();
 }
 
 // Flag-independent control (both envs): a stock BLE client gets its config and the mesh packets for the phone, and in
@@ -510,6 +515,7 @@ void tearDown(void)
     KynoPlanGnssModule::runPointForTest_ = nullptr;
     KynoPlanGnssModule::beforeEnqueueForTest_ = nullptr;
     KynoPlanGnssModule::physicalDropForTest_ = nullptr;
+    KynoPlanGnssModule::disconnectResultForTest_ = nullptr;
     KynoPlanGnssModule::bondAccessForTest_ = nullptr;
     KynoPlanGnssModule::phonePoolDryForTest_ = false;
     if (savedUserButton) {
@@ -1535,6 +1541,115 @@ void test_coalesced_link_events_reach_the_engine_in_order(void)
                              client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 43)).which_body);
 }
 
+// V-11 / V-12 (review #4 RISK-403, TEST-401): Bluefruit raises DISCONNECTED on the BLE task but runs onDisconnect()'s
+// PhoneAPI close() later on the lower-priority callback task, so on a fast reconnect that CLOSED can arrive after the
+// new link's CONNECTED and want_config. The module took it for the end of the new link: its frames were dropped as
+// "link down" (and an in-flight one made stale) until another want_config. Under test: onBleLinkEvent() counts the
+// closes still owed to DISCONNECTEDs and ignores an owed CLOSED once a newer connection is up, also two late ones
+// after two fast reconnects. The PhoneAPI's own close() still runs (outside the module), so the answers are checked in
+// the side queue, not read. Control: a close of the current link with nothing owed (a ToRadio disconnect or a
+// connection timeout) still ends it. Kills a module that ends the link on every CLOSED, one that flushes or bumps the
+// link generation for an ignored one, and one that ignores genuine closes.
+void test_late_close_of_an_earlier_link_never_ends_the_newer_one(void)
+{
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->linkDownDropsForTest());
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED); // BLE task: link A is gone
+    physicalConnect();                                              // B, before A's close() ran on the callback task
+    connectPhone(*ble);
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 81)))); // in flight
+    ble->close(); // A's onDisconnect(), late
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 82))));
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->linkDownDropsForTest(), "B's frame dropped as link down");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->staleDropsForTest(), "B's in-flight frame made stale");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, kpModule->sideQueueDepthForTest(), "both of B's requests answered");
+    TEST_ASSERT_TRUE(kpModule->engineForTest().linkPolicyForTest().linkUp());
+
+    // Two fast reconnects, both closes late: neither ends C.
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED); // B
+    physicalConnect();
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED); // C1
+    physicalConnect();                                              // C
+    connectPhone(*ble);
+    runModule();
+    ble->close(); // B's
+    ble->close(); // C1's
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 83))));
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->linkDownDropsForTest(), "C's frame dropped as link down");
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->sideQueueDepthForTest());
+
+    // Control: C's own close, nothing owed, ends it (and a DISCONNECTED whose close comes in order changes nothing).
+    ble->close();
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 84))));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "control: a genuine close ends the link");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->sideQueueDepthForTest());
+    connectPhone(*ble);
+    physicalDisconnect();
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 85))));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, kpModule->linkDownDropsForTest(), "control: a disconnect in order ends it");
+}
+
+static void startLogCapture();
+static std::string stopLogCapture();
+static std::vector<uint32_t> disconnectResults; // the SoftDevice's answers, in call order
+static size_t disconnectCalls = 0;
+static uint32_t scriptedDisconnect()
+{
+    const size_t i = disconnectCalls++;
+    return i < disconnectResults.size() ? disconnectResults[i] : kynoplan::DISCONNECT_SUCCESS;
+}
+
+/// One drop of a fresh live link with the SoftDevice answering `results`; the log of the drop.
+static std::string dropAnswered(std::vector<uint32_t> results)
+{
+    physicalDisconnect();
+    physicalConnect();
+    connectPhone(*ble);
+    kpModule->runOnceForTest();
+    disconnectResults = results;
+    disconnectCalls = 0;
+    KynoPlanGnssModule::disconnectResultForTest_ = scriptedDisconnect;
+    startLogCapture();
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    return stopLogCapture();
+}
+
+// V-08 (review #4 IMP-403): dropBleLink() ignored sd_ble_gap_disconnect()'s result, so a failed disconnect left the
+// link up and the DIAG log still said "BLE link dropped". Under test: the result is read; a transient error is retried
+// up to DISCONNECT_ATTEMPTS calls in all, INVALID_STATE / INVALID_CONN_HANDLE (the link is already gone) and
+// INVALID_PARAM are not, and the DIAG line claims the drop only on success. Kills an unread result, unbounded or
+// missing retries, a retry of a gone link, and a success line after a failure.
+void test_drop_reads_the_disconnect_result(void)
+{
+    using namespace kynoplan;
+    const bool diag = KYNOPLAN_GNSS_DIAG != 0;
+    const char *dropped = "KynoPlan GNSS: BLE link dropped";
+    struct Case {
+        std::vector<uint32_t> results;
+        size_t calls;
+        const char *line;
+    } cases[] = {
+        {{DISCONNECT_SUCCESS}, 1, dropped},
+        {{17, 17, DISCONNECT_SUCCESS}, 3, dropped}, // NRF_ERROR_BUSY twice
+        {{17, 17, 17, DISCONNECT_SUCCESS}, 3, "KynoPlan GNSS: BLE link drop failed (error 0x11, 3 attempts)"},
+        {{DISCONNECT_INVALID_STATE}, 1, "KynoPlan GNSS: link drop found the link gone (error 0x8)"},
+        {{DISCONNECT_INVALID_CONN_HANDLE}, 1, "KynoPlan GNSS: link drop found the link gone (error 0x3002)"},
+        {{DISCONNECT_INVALID_PARAM}, 1, "KynoPlan GNSS: BLE link drop failed (error 0x7, 1 attempts)"},
+    };
+    uint32_t drops = KynoPlanGnssModule::physicalDropsForTest_;
+    for (const Case &c : cases) {
+        const std::string log = dropAnswered(c.results);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(++drops, KynoPlanGnssModule::physicalDropsForTest_, c.line);
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(c.calls, disconnectCalls, c.line);
+        TEST_ASSERT_TRUE_MESSAGE((log.find(c.line) != std::string::npos) == diag, c.line);
+        if (c.line != dropped)
+            TEST_ASSERT_TRUE_MESSAGE(log.find(dropped) == std::string::npos, "a failed drop logged as dropped");
+    }
+}
+
 // SPEC 3.4 released peer, the address read at CONNECTED: the peer address is the one the BLE task captured with that
 // connection's CONNECTED (the main loop never reads Bluefruit's BLEConnection, which the BLE task frees at a
 // disconnect). A, released by a HOLD (no bond here: its identity address), is refused when it comes back from the
@@ -2294,9 +2409,11 @@ class DeferralProbe : public MeshModule
     uint8_t deferred = 0;
 };
 
-// Review DEF-105: a frame whose Router delivery is deferred (handleDepth > 0, shared by the BLE and loop tasks) past a
-// want_config keeps the link generation of its BLE ingress, so it is dropped as stale and never answered on the new
-// link. Before the fix the copy was taken at delivery, stamped with the new generation, and answered.
+// Review DEF-105: a frame written while the Router dispatches (handleDepth > 0, shared by the BLE and loop tasks), with
+// a want_config before the main loop takes it, keeps the link generation of its BLE ingress, so it is dropped as stale
+// and never answered on the new link. Before that fix the copy was taken at the deferred Router delivery, stamped with
+// the new generation, and answered; since review #4 IMP-406 an accepted port-300 frame is not handed to the Router at
+// all, so nothing is deferred.
 void test_deferred_delivery_keeps_the_ingress_link_generation(void)
 {
     std::unique_ptr<DeferralProbe> probe(new DeferralProbe());
@@ -2308,7 +2425,7 @@ void test_deferred_delivery_keeps_the_ingress_link_generation(void)
     heard.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
     runPipelineIngress(channelEncode(heard));
     TEST_ASSERT_TRUE_MESSAGE(probe->fired, "test premise: the probe ran inside the dispatch");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, probe->deferred, "test premise: the client frame's delivery was deferred");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, probe->deferred, "the accepted client frame was handed to the Router");
     TEST_ASSERT_EQUAL_UINT8(0, pipelineRouter->deferredLocalPending());
     TEST_ASSERT_TRUE(pump(*ble));
     kynoFrames.clear();
@@ -2318,6 +2435,106 @@ void test_deferred_delivery_keeps_the_ingress_link_generation(void)
     writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 62))));
     runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(62, decode(deviceRecv()).request_id, "control: the new link's frame is answered");
+}
+
+/// Counts what module dispatch hands it, every port; created before kpModule is recreated, so dispatched before it.
+class DispatchSpy : public MeshModule
+{
+  public:
+    DispatchSpy() : MeshModule("kynoplanDispatchSpy") {}
+    bool wantPacket(const meshtastic_MeshPacket *) override { return true; }
+    ProcessMessage handleReceived(const meshtastic_MeshPacket &mp) override
+    {
+        ports.push_back((uint32_t)mp.decoded.portnum);
+        return ProcessMessage::CONTINUE;
+    }
+    size_t count(uint32_t port) const { return (size_t)std::count(ports.begin(), ports.end(), port); }
+    std::vector<uint32_t> ports;
+};
+
+/// kpModule again, after every module created so far (MeshModule dispatch runs in creation order), with the link up.
+static void recreateModuleLast()
+{
+    delete kpModule;
+    kpModule = new KynoPlanGnssModule(*storage);
+    TEST_ASSERT_TRUE(kpModule->start());
+    routingModuleLast();
+    physicalConnect();
+    connectPhone(*ble);
+    kynoFrames.clear();
+    meshFrames.clear();
+    queueStatuses.clear();
+}
+
+// E-02 / V-21 (review #4 IMP-406): an accepted port-300 BLE frame went on from the MeshService tap through sendToMesh(),
+// the Router and module dispatch, where every module with a broad wantPacket() saw the client's KynoPlan frame (only
+// the KynoPlan module's own STOP and the Router guards kept it from the rest). Under test: MeshService::handleToRadio()
+// returns after the tap with the one QueueStatus SPEC 3.10 promises (OK, a fresh packet id for an id-0 write). A spy
+// dispatched before the KynoPlan module never sees it, the frame is still answered. Control: an ordinary port still
+// reaches the spy with its own QueueStatus. Kills an accepted frame handed on to the Router, a missing or doubled
+// QueueStatus, and a QueueStatus with packet id 0.
+void test_accepted_port300_frame_goes_no_further_than_the_tap(void)
+{
+    std::unique_ptr<DispatchSpy> spy(new DispatchSpy());
+    recreateModuleLast();
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 71))));
+    runModule();
+    pump(*ble);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(0, spy->count(300), "module dispatch saw the client's port-300 frame");
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(1, kynoFrames.size(), "the frame is answered");
+    TEST_ASSERT_EQUAL_UINT32(71, decode(kynoFrames[0]).request_id);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(1, queueStatuses.size(), "one QueueStatus per client packet");
+    TEST_ASSERT_EQUAL_INT(ERRNO_OK, queueStatuses[0].res);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0, queueStatuses[0].mesh_packet_id);
+
+    queueStatuses.clear();
+    meshtastic_MeshPacket text = port300Packet(Bytes{'h', 'i'}, meshtastic_PortNum_TEXT_MESSAGE_APP);
+    text.id = 0x7a0001;
+    writePacket(*ble, text);
+    pump(*ble);
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(1, spy->count(meshtastic_PortNum_TEXT_MESSAGE_APP), "control: an ordinary port");
+    TEST_ASSERT_EQUAL_size_t(1, queueStatuses.size());
+    TEST_ASSERT_EQUAL_UINT32(0x7a0001, queueStatuses[0].mesh_packet_id);
+}
+
+// V-22 (review #4 IMP-407): availability() reports REBROADCAST_MODE for the rebroadcast modes whose Router port filter
+// drops private ports (shouldIgnoreNonstandardPorts in Router.cpp), a second copy of that rule. Under test, for every
+// RebroadcastMode from _MIN to _MAX (a new mode also trips the static_assert beside availability()): Capabilities
+// report REBROADCAST_MODE exactly when the Router, in the same mode, drops a known node's port-301 broadcast while it
+// delivers the same packet on a core port. Kills the two predicates drifting apart.
+void test_availability_matches_the_router_port_filter_in_every_mode(void)
+{
+    std::unique_ptr<DispatchSpy> spy(new DispatchSpy());
+    recreateModuleLast();
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->markHasUser(REMOTE_NODE);
+    enrolledClient(false);
+    PacketId id = 0x7b0001;
+    uint32_t rid = 90;
+    size_t privateDropped = 0;
+    for (int m = _meshtastic_Config_DeviceConfig_RebroadcastMode_MIN; m <= _meshtastic_Config_DeviceConfig_RebroadcastMode_MAX;
+         m++) {
+        const auto mode = (meshtastic_Config_DeviceConfig_RebroadcastMode)m;
+        config.device.rebroadcast_mode = mode;
+        spy->ports.clear();
+        for (uint32_t port : {(uint32_t)KYNOPLAN_GNSS_PORTNUM + 1, (uint32_t)meshtastic_PortNum_TEXT_MESSAGE_APP}) {
+            meshtastic_MeshPacket heard = makeDecoded(REMOTE_NODE, NODENUM_BROADCAST, (meshtastic_PortNum)port, SMALL_PAYLOAD);
+            heard.id = id++;
+            heard.hop_limit = heard.hop_start = 3;
+            heard.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+            runPipelineIngress(channelEncode(heard));
+        }
+        drainPhoneQueue();
+        TEST_ASSERT_EQUAL_size_t_MESSAGE(1, spy->count(meshtastic_PortNum_TEXT_MESSAGE_APP), modeName(mode));
+        const bool routerDrops = spy->count(KYNOPLAN_GNSS_PORTNUM + 1) == 0;
+        privateDropped += routerDrops;
+        const kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, rid++));
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, caps.which_body);
+        const bool reportsMode =
+            caps.body.capabilities.availability == kynoplan_gnss_v1_Availability_AVAILABILITY_REBROADCAST_MODE;
+        TEST_ASSERT_EQUAL_MESSAGE(routerDrops, reportsMode, modeName(mode));
+    }
+    TEST_ASSERT_EQUAL_size_t_MESSAGE(1, privateDropped, "test premise: one mode drops private ports");
 }
 
 static KynoPlanGnssModule::RunPoint injectAt;
@@ -2716,7 +2933,8 @@ static void reconnectAs(const E2ePhone *p)
     kynoFrames.clear();
 }
 
-/// A HOLD on the user button at the test clock: press, the tick 1 s later, release. True if any sample was owned.
+/// A HOLD on the user button at the test clock: press, the tick 1 s later, release (10 ms after the tick, confirmed by
+/// the released sample RELEASE_DEBOUNCE_MS later). True if any sample was owned.
 static bool holdButton()
 {
     Time::advanceTestMillis(10);
@@ -2724,6 +2942,8 @@ static bool holdButton()
     Time::advanceTestMillis(HOLD_TICK_MS);
     owned = kynoplanGnssOnButton(true, Time::getMillis()) || owned;
     Time::advanceTestMillis(10);
+    owned = kynoplanGnssOnButton(false, Time::getMillis()) || owned;
+    Time::advanceTestMillis(RELEASE_DEBOUNCE_MS);
     owned = kynoplanGnssOnButton(false, Time::getMillis()) || owned;
     return owned;
 }
@@ -2866,7 +3086,7 @@ static void runEndToEnd(Needles *needles)
     // The releasing HOLD: SessionEnded{RELEASED_BY_BUTTON} drains, then the link drops.
     const uint32_t dropsBefore = KynoPlanGnssModule::physicalDropsForTest_;
     TEST_ASSERT_FALSE(holdButton());
-    const uint32_t tHold = Time::getMillis() - 10; // the tick (holdButton() released 10 ms after it)
+    const uint32_t tHold = Time::getMillis() - 10 - RELEASE_DEBOUNCE_MS; // the tick (holdButton()'s release came after)
     TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "rule 3: the HOLD releases A's link");
     runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(dropsBefore, KynoPlanGnssModule::physicalDropsForTest_, "drain first");
@@ -3232,6 +3452,8 @@ void setup()
     RUN_TEST(test_drop_skips_a_link_that_already_disconnected);
     RUN_TEST(test_toradio_disconnect_then_hold_releases_the_link);
     RUN_TEST(test_coalesced_link_events_reach_the_engine_in_order);
+    RUN_TEST(test_late_close_of_an_earlier_link_never_ends_the_newer_one);
+    RUN_TEST(test_drop_reads_the_disconnect_result);
     RUN_TEST(test_peer_address_comes_from_the_connected_event);
     RUN_TEST(test_drop_never_targets_a_connection_newer_than_the_decision);
     RUN_TEST(test_serial_client_config_does_not_stop_the_ble_stream);
@@ -3251,6 +3473,8 @@ void setup()
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);
+    RUN_TEST(test_accepted_port300_frame_goes_no_further_than_the_tap);
+    RUN_TEST(test_availability_matches_the_router_port_filter_in_every_mode);
     RUN_TEST(test_cross_task_wake_during_run_is_never_lost);
     RUN_TEST(test_slow_frame_defers_the_silence_judgement_one_pass);
     RUN_TEST(test_slow_frame_spaces_the_next_frame_by_its_cost);

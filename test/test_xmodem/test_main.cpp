@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 void test_xmodem_rejects_dotdot_traversal(void)
 {
@@ -703,6 +704,40 @@ void test_xmodem_kynoplan_ordinary_paths_still_transfer(void)
     TEST_ASSERT_EQUAL_HEX8_ARRAY(payload, readBack, sizeof(payload));
 }
 
+static std::string longName(size_t chars) // "/" + chars-1 letters: normalises to chars-1 characters
+{
+    return "/" + std::string(chars - 1, 'k');
+}
+
+void test_xmodem_kynoplan_long_ordinary_names_transfer(void)
+{
+    // V-24 (review #4 IMP-409): the KynoPlan check refused every name that normalised past 94 characters as protected,
+    // so XModem lost names it accepts upstream. Every name the 128-byte buffer carries is judged by its name: 95, 96,
+    // 97 and the longest one (127 characters) are valid, and a 96-character upload is ACKed and lands.
+    const size_t longest = sizeof(meshtastic_XModem_buffer_t::bytes) - 1;
+    for (size_t chars : {(size_t)95, (size_t)96, (size_t)97, longest})
+        TEST_ASSERT_TRUE_MESSAGE(XModemAdapter::isValidFilename(longName(chars).c_str()), longName(chars).c_str());
+    // The protected file stays refused however long the spelling.
+    std::string padded = "/";
+    for (int i = 0; i < 40; i++)
+        padded += "./";
+    padded += "prefs/kynoplan_gnss.bin";
+    TEST_ASSERT_TRUE(padded.size() > 96 && padded.size() < longest);
+    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(padded.c_str()));
+
+    const std::string name = longName(97);
+    uint8_t payload[20];
+    fillPattern(payload, sizeof(payload), 13);
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, name.c_str()));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_ACK, xm->getForPhone().control);
+    xm->handlePacket(makeData(1, payload, sizeof(payload)));
+    xm->handlePacket(makeControl(meshtastic_XModem_Control_EOT));
+    TEST_ASSERT_FALSE(xm->isBusy());
+    uint8_t readBack[32];
+    TEST_ASSERT_EQUAL_size_t(sizeof(payload), readAll(name.c_str(), readBack, sizeof(readBack)));
+    FSCom.remove(name.c_str());
+}
+
 #else // !KYNOPLAN_GNSS_STREAM
 
 void test_xmodem_bond_store_paths_allowed_unflagged(void)
@@ -799,6 +834,7 @@ void setup()
     RUN_TEST(test_xmodem_kynoplan_put_over_a_bond_file_is_naked_and_leaves_it);
     RUN_TEST(test_xmodem_kynoplan_bond_store_refused_after_normalisation);
     RUN_TEST(test_xmodem_kynoplan_ordinary_paths_still_transfer);
+    RUN_TEST(test_xmodem_kynoplan_long_ordinary_names_transfer);
 #else
     RUN_TEST(test_xmodem_bond_store_paths_allowed_unflagged);
 #endif

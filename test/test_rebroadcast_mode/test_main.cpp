@@ -18,9 +18,10 @@
 //                      this build does not know and changes the frame on the air, so the frames here
 //                      carry one: a relay that re-encodes fails on size and bytes.
 //   KynoPlan port 300  with KYNOPLAN_GNSS_STREAM only ([env:coverage-kynoplan]): the CORE_PORTNUMS_ONLY port filter in
-//                      Router::dispatchReceived() treats port 300 like any private port, from the client too (the
-//                      KynoPlan module takes the client's frame at BLE ingress, test_kynoplan_module); off the air
-//                      port 300 never reaches modules (local-only guard). A Router exemption creeping back fails it.
+//                      Router::dispatchReceived() treats ports 300 and 301 like any private port; the client's port
+//                      300 ends at the MeshService tap (the KynoPlan module takes its copy at BLE ingress,
+//                      test_kynoplan_module) and off the air port 300 never reaches modules (local-only guard). A
+//                      Router exemption creeping back fails it.
 //
 // The harness builds real PKI frames, so the suite runs only where PKI is compiled in.
 
@@ -423,8 +424,9 @@ static KynoPlanPortProbe *kynoplanProbe = nullptr;
 
 // The port filter has no KynoPlan exemption (the module takes the client's frame at BLE ingress in MeshService, so Q1
 // and KNOWN_ONLY need nothing from the Router): under CORE_PORTNUMS_ONLY no port-300 or port-301 packet reaches module
-// dispatch, from the client or off the air, exactly as for any private port; under ALL every packet but the mesh port
-// 300 (the local-only guard) does. A Router exemption creeping back fails it.
+// dispatch, from the client or off the air, exactly as for any private port; under ALL only the port-301 ones do: the
+// client's port 300 ends at the MeshService tap (review #4 IMP-406) and the mesh port 300 at the local-only guard. A
+// Router exemption creeping back fails it.
 void test_core_portnums_only_filters_port300_like_any_private_port(void)
 {
     const uint32_t ports[] = {KYNOPLAN_GNSS_PORTNUM, KYNOPLAN_GNSS_PORTNUM + 1};
@@ -446,15 +448,14 @@ void test_core_portnums_only_filters_port300_like_any_private_port(void)
         }
         drainPhoneQueue();
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "nothing here is relayed: all of it is to us");
-        const size_t expected = core ? 0 : 3;
+        const size_t expected = core ? 0 : 2;
         TEST_ASSERT_EQUAL_MESSAGE(expected, kynoplanProbe->seen.size(), modeName(mode));
         if (core)
             continue;
-        TEST_ASSERT_EQUAL_UINT32(KYNOPLAN_GNSS_PORTNUM, kynoplanProbe->seen[0].port);
-        TEST_ASSERT_EQUAL(RX_SRC_USER, kynoplanProbe->seen[0].src);
-        for (size_t i = 1; i < kynoplanProbe->seen.size(); i++)
+        TEST_ASSERT_EQUAL(RX_SRC_USER, kynoplanProbe->seen[0].src); // the client's port 301
+        for (size_t i = 0; i < kynoplanProbe->seen.size(); i++)
             TEST_ASSERT_EQUAL_UINT32_MESSAGE(KYNOPLAN_GNSS_PORTNUM + 1, kynoplanProbe->seen[i].port,
-                                             "mesh port 300 never reaches modules");
+                                             "port 300 never reaches modules, from the client or the mesh");
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->sendCalls, "nothing here is relayed: all of it is to us");
     }
 }

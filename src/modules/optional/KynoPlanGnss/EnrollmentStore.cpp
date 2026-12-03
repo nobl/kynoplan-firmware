@@ -8,6 +8,8 @@
 
 #include "FSCommon.h"
 #include "SPILock.h"
+#include "mesh/generated/meshtastic/admin.pb.h"
+#include "mesh/generated/meshtastic/xmodem.pb.h"
 #include "security/SecureZero.h"
 #ifdef ARCH_NRF52
 #include <nrf_sdm.h>
@@ -59,10 +61,14 @@ constexpr size_t HEADER_LEN = offsetof(DiskImage, version) + 1;
 // The read buffer holds the larger image plus one byte, so an over-long file of either version is seen as such.
 constexpr size_t IMAGE_MAX = sizeof(DiskImageV1) > sizeof(DiskImage) ? sizeof(DiskImageV1) : sizeof(DiskImage);
 
-// Normalised-path buffer for isProtectedPath(); a longer path is refused as protected.
-constexpr size_t PROTECTED_PATH_NORM_MAX = 96;
-// Bluefruit's bond store (bond_prph, bond_cntr): every bonded phone's LTK and IRK, first segment of a normalised path.
-constexpr char BOND_STORE_DIR[] = "adafruit";
+// Normalised-path buffer for isProtectedPath(), sized for every client path (normalising never lengthens one); a
+// longer path is refused as protected.
+constexpr size_t PROTECTED_PATH_NORM_MAX = sizeof(meshtastic_AdminMessage::delete_file_request);
+static_assert(PROTECTED_PATH_NORM_MAX >= sizeof(meshtastic_XModem_buffer_t::bytes) + 1, "an XModem file name fits too");
+// Failed rewrites after a filesystem format before tick() gives up (a failing write can block about 2 s).
+constexpr uint8_t FORMAT_REWRITE_ATTEMPTS = 3;
+static_assert(bondStoreDirOf("/adafruit/bond_prph") && !bondStoreDirOf("/adafruitx/bond") && !bondStoreDirOf("adafruit/x"),
+              "bondStoreDirOf() matches the first segment only");
 
 // Separators of either kind collapse, "." segments drop, case folds, so "/prefs//./KYNOPLAN_gnss.bin" cannot slip past.
 // False (refuse) on any ".." segment, which could resolve onto a protected file, and on a path longer than norm.
@@ -79,7 +85,7 @@ bool normalisePath(const char *path, char (&norm)[PROTECTED_PATH_NORM_MAX])
         if (len == 2 && seg[0] == '.' && seg[1] == '.')
             return false;
         if (len && !(len == 1 && seg[0] == '.')) {
-            if (n + len + 1 >= sizeof(norm))
+            if (n + (n ? 1 : 0) + len >= sizeof(norm)) // separator, segment and the terminator
                 return false;
             if (n)
                 norm[n++] = '/';
@@ -295,6 +301,7 @@ void AtomicFileStorage::recover()
 
 std::atomic<bool> EnrollmentStore::factoryResetLatched_{false};
 std::atomic<EnrollmentStore *> EnrollmentStore::factoryResetTarget_{nullptr};
+std::atomic<uint32_t> EnrollmentStore::formats_{0};
 #if defined(PIO_UNIT_TESTING)
 void (*EnrollmentStore::beforeWriteForTest_)() = nullptr;
 #endif
@@ -551,6 +558,18 @@ EnrollResult EnrollmentStore::rotate(const uint8_t callerKeyId[ENROLL_KEY_ID_LEN
 void EnrollmentStore::tick()
 {
     applyFactoryReset();
+    const uint32_t formats = formats_.load();
+    if (formats == seenFormats_)
+        return;
+    // Nothing to write back when latched (the reset wants the file gone), failed closed or empty.
+    if (!available() || !st_.hasIdentity || persist()) {
+        seenFormats_ = formats;
+        rewriteFailures_ = 0;
+    } else if (++rewriteFailures_ >= FORMAT_REWRITE_ATTEMPTS) {
+        LOG_ERROR("KynoPlan enrollment store not rewritten after a filesystem format");
+        seenFormats_ = formats;
+        rewriteFailures_ = 0;
+    }
 }
 
 EnrollResult EnrollmentStore::wipe()

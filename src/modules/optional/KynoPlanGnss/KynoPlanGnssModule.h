@@ -73,6 +73,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     // The physical drop requestDrop() ends in (sd_ble_gap_disconnect on the X1): counted here, then the hook, if set.
     static uint32_t physicalDropsForTest_;
     static void (*physicalDropForTest_)();
+    // Each disconnect attempt's result in place of the SoftDevice's (null: success).
+    static uint32_t (*disconnectResultForTest_)();
     // True while any task holds linkLock (a probe: try-lock, released at once).
     bool linkLockHeldForTest()
     {
@@ -198,6 +200,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     LinkEventRecord linkEvents[LINK_EVENT_SLOTS] = {};
     size_t linkEventCount = 0;
     uint16_t liveHandle = 0;          // under linkLock: the live connection's handle (valid while physUp)
+    uint32_t closesOwed = 0;          // under linkLock: DISCONNECTEDs whose onDisconnect close() has not arrived
     std::atomic<bool> physUp{false};  // between CONNECTED and DISCONNECTED
     std::atomic<uint32_t> linkGen{0}; // bumped on every link event: ends sessions (SPEC 5)
     std::atomic<uint32_t> connGen{0}; // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)

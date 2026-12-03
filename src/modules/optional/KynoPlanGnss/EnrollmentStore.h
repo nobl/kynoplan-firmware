@@ -22,6 +22,16 @@ constexpr size_t ENROLL_LABEL_MAX = 16;
 constexpr const char *ENROLLMENT_FILE_PATH = "/prefs/kynoplan_gnss.bin";
 constexpr const char *ENROLLMENT_FILE_TMP_PATH = "/prefs/kynoplan_gnss.bin.tmp"; // AtomicFileStorage's write copy
 
+// Bluefruit's bond store (bond_prph, bond_cntr): every bonded phone's LTK and IRK, first segment of a normalised path.
+constexpr char BOND_STORE_DIR[] = "adafruit";
+// path starts with "/" BOND_STORE_DIR "/" (exact case): Bluefruit's BOND_DIR_* are checked with it at compile time.
+constexpr bool bondStoreDirOf(const char *path, size_t i = 0)
+{
+    return i == 0                            ? path[0] == '/' && bondStoreDirOf(path, 1)
+           : i <= sizeof(BOND_STORE_DIR) - 1 ? path[i] == BOND_STORE_DIR[i - 1] && bondStoreDirOf(path, i + 1)
+                                             : path[i] == '/';
+}
+
 enum class EnrollResult : uint8_t {
     OK = 0,
     ERROR_STORAGE,          // the file could not be written; nothing changed
@@ -147,7 +157,10 @@ class EnrollmentStore
     static constexpr uint8_t VERSION = 2;
     static constexpr uint8_t VERSION_V1 = 1; // v0 firmware: slots and a persistent failure counter, migrated by load()
 
-    explicit EnrollmentStore(EnrollmentStorage &storage = defaultEnrollmentStorage()) : storage_(storage) {}
+    explicit EnrollmentStore(EnrollmentStorage &storage = defaultEnrollmentStorage())
+        : storage_(storage), seenFormats_(formats_.load())
+    {
+    }
 
     // Retry after READ_ERROR by calling it again. A pending reset deletes the file first; a VERSION_V1 file keeps its
     // identity and loses its slots in one atomic write, and READ_ERROR (never MISSING) leaves it untouched while that fails.
@@ -174,8 +187,10 @@ class EnrollmentStore
     size_t list(EnrollmentSlot *out, size_t max) const;
     size_t slotsUsed() const;
 
-    // Main loop: applyFactoryReset().
+    // Main loop: applyFactoryReset(), then after a filesystem format rewrites the file from RAM (unless reset latched).
     void tick();
+    // NodeDB::saveToDisk(), any task, after its fsFormat() took the file: counted for every store's next tick().
+    static void onFilesystemFormatted() { formats_++; }
 
     // Deletes the file and empties the store, lifting a failed-closed load. State is kept if the delete fails.
     EnrollResult wipe();
@@ -233,8 +248,11 @@ class EnrollmentStore
 
     static std::atomic<bool> factoryResetLatched_;
     static std::atomic<EnrollmentStore *> factoryResetTarget_;
+    static std::atomic<uint32_t> formats_;
 
     EnrollmentStorage &storage_;
+    uint32_t seenFormats_;        // formats_ when the file last matched RAM (or the rewrite was given up)
+    uint8_t rewriteFailures_ = 0; // failed rewrites since that format
     State st_ = {};
     LoadStatus loadStatus_ = LoadStatus::MISSING;
     bool failedClosed_ = false;
