@@ -15,7 +15,8 @@
 //  - GGA carries no date, so its date is carried from the last RMC, including across midnight and a year end, where the
 //    GGA of 00:00:00 can arrive before (or without) the RMC that carries the new date. Only a status-A RMC dates an
 //    epoch or sets the carried date (a void RMC may carry the receiver's default date, so its own epoch gets the
-//    carried date or none), and an RMC date must exist in the calendar and fall inside MIN_DATE_YEAR..MAX_DATE_YEAR,
+//    carried date or none), a date is carried only while that RMC is under 12 h of device time old (a carried
+//    date does not renew it), and an RMC date must exist in the calendar and fall inside MIN_DATE_YEAR..MAX_DATE_YEAR,
 //    else it is no date at all;
 //  - GGA quality outside NMEA's 0..8, or an empty quality field, is absent (hasGgaQuality false, 0), never a quality
 //    the client must interpret; a reported 0 is present;
@@ -35,7 +36,8 @@
 // default accepted as a date; GGA quality 9 passed through; a void RMC's default date reported as a NO_FIX fix time
 // (cold start: a plausible but wrong fix_utc_ms); an empty or 9 quality reported as a present 0; a parsing change that
 // silently departs from what Meshtastic's own GPS path reads from the same sentences;
-// a stuck parser after an overlong line; decimation choosing the wrong seconds.
+// a stuck parser after an overlong line; decimation choosing the wrong seconds; a GGA-only epoch after a day or more
+// without epochs dated from the stale anchor, a whole day early.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: NmeaEpochAssembler must not be linked into an unflagged build (probed through a mangled symbol, which
@@ -640,6 +642,77 @@ static void test_small_backward_step_leaves_date_unknown(void)
     TEST_ASSERT_FALSE(v[1].hasDate);
 }
 
+// A status-A GGA/RMC pair at device time anchorMs, then one GGA-only epoch at device time ggaMs, closed by timeout.
+static GnssEpoch ggaAfterAnchor(const char *anchorTime, uint32_t anchorMs, const char *ggaTime, uint32_t ggaMs)
+{
+    NmeaEpochAssembler a;
+    feedStr(a, gga(anchorTime), anchorMs);
+    feedStr(a, rmc(anchorTime), anchorMs + 20);
+    feedStr(a, gga(ggaTime), ggaMs);
+    a.poll(ggaMs + NmeaEpochAssembler::DEFAULT_TIMEOUT_MS);
+    std::vector<GnssEpoch> v = drain(a);
+    TEST_ASSERT_EQUAL_UINT32(2, v.size());
+    TEST_ASSERT_TRUE(v[0].hasDate && !v[0].dateCarried);
+    return v[1];
+}
+
+// After a day without epochs (GPS off for 24 h, or a 24 h update interval) the anchor's date is a day or more behind:
+// 13:00 one hour after a 12:00 anchor is the same day, but 25 h after it is the next. The carry needs device time since
+// the anchor below half a day, so a GGA-only epoch after a long gap has no date rather than one a whole day early.
+static void test_date_anchor_older_than_half_a_day_is_not_carried(void)
+{
+    constexpr uint32_t HOUR_MS = 3600000;
+    GnssEpoch e = ggaAfterAnchor("120000.00", 0, "130000.00", 25 * HOUR_MS);
+    TEST_ASSERT_FALSE(e.hasDate);
+    TEST_ASSERT_FALSE(e.dateCarried);
+
+    // 23:00 anchor, 01:00 26 h later: the midnight rule alone would date it anchor + 1, which is a day early.
+    e = ggaAfterAnchor("230000.00", 0, "010000.00", 26 * HOUR_MS);
+    TEST_ASSERT_FALSE(e.hasDate);
+
+    // The same steps after a 1 h and a 2 h gap keep the carried date and the midnight rollover.
+    e = ggaAfterAnchor("120000.00", 0, "130000.00", HOUR_MS);
+    TEST_ASSERT_TRUE(e.hasDate && e.dateCarried);
+    TEST_ASSERT_EQUAL_INT64(DAY_2026_11_27 * MS_PER_DAY + tod(13, 0, 0), e.fixUtcMs);
+    e = ggaAfterAnchor("230000.00", 0, "010000.00", 2 * HOUR_MS);
+    TEST_ASSERT_TRUE(e.hasDate && e.dateCarried);
+    TEST_ASSERT_EQUAL_INT64((DAY_2026_11_27 + 1) * MS_PER_DAY + tod(1, 0, 0), e.fixUtcMs);
+
+    // Boundary: carried 1 ms before half a day, not at it.
+    e = ggaAfterAnchor("000000.00", 0, "115959.99", MS_PER_DAY / 2 - 1);
+    TEST_ASSERT_TRUE(e.hasDate);
+    e = ggaAfterAnchor("000000.00", 0, "120000.00", MS_PER_DAY / 2);
+    TEST_ASSERT_FALSE(e.hasDate);
+
+    // The elapsed time is taken across the 32-bit device-ms wrap.
+    e = ggaAfterAnchor("120000.00", 0xFFFFFFFFu - 1000, "130000.00", HOUR_MS);
+    TEST_ASSERT_TRUE(e.hasDate && e.dateCarried);
+    TEST_ASSERT_EQUAL_INT64(DAY_2026_11_27 * MS_PER_DAY + tod(13, 0, 0), e.fixUtcMs);
+}
+
+// A carried date moves the anchor's time of day (for the midnight rule) but not its age: GGA-only epochs every 6 h do
+// not keep a 12:00 status-A date alive, and once it is too old it is dropped, also for the epochs after.
+static void test_carried_date_does_not_renew_the_anchor_age(void)
+{
+    constexpr uint32_t HOUR_MS = 3600000;
+    constexpr uint32_t T = NmeaEpochAssembler::DEFAULT_TIMEOUT_MS;
+    NmeaEpochAssembler a;
+    feedStr(a, gga("120000.00"), 0);
+    feedStr(a, rmc("120000.00"), 20);
+    feedStr(a, gga("180000.00"), 6 * HOUR_MS);
+    a.poll(6 * HOUR_MS + T);
+    feedStr(a, gga("010000.00"), 13 * HOUR_MS);
+    a.poll(13 * HOUR_MS + T);
+    feedStr(a, gga("010001.00"), 13 * HOUR_MS + 1000);
+    a.poll(13 * HOUR_MS + 1000 + T);
+    std::vector<GnssEpoch> v = drain(a);
+    TEST_ASSERT_EQUAL_UINT32(4, v.size());
+    TEST_ASSERT_TRUE(v[1].hasDate && v[1].dateCarried);
+    TEST_ASSERT_EQUAL_INT64(DAY_2026_11_27 * MS_PER_DAY + tod(18, 0, 0), v[1].fixUtcMs);
+    TEST_ASSERT_FALSE(v[2].hasDate); // 13 h after the status-A RMC, 7 h after the carried date
+    TEST_ASSERT_FALSE(v[3].hasDate); // undated until the next status-A RMC
+}
+
 // A void RMC before the first fix carries whatever date the receiver defaults to (an AG3335 at cold start sends a
 // plausible in-window one). It dates neither its own NO_FIX epoch nor later GGA-only epochs; an earlier status-A date
 // stays the carried one, also for the void RMC's own epoch.
@@ -969,6 +1042,8 @@ void setup()
     RUN_TEST(test_midnight_gga_before_rmc_takes_new_date);
     RUN_TEST(test_midnight_gga_only_carries_rolled_date);
     RUN_TEST(test_small_backward_step_leaves_date_unknown);
+    RUN_TEST(test_date_anchor_older_than_half_a_day_is_not_carried);
+    RUN_TEST(test_carried_date_does_not_renew_the_anchor_age);
     RUN_TEST(test_void_rmc_date_does_not_date_later_epochs);
     RUN_TEST(test_rmc_date_validated_per_month);
     RUN_TEST(test_rmc_year_outside_window_is_no_date);

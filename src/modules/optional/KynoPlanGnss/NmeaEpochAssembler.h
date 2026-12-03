@@ -34,7 +34,7 @@ struct GnssEpoch {
     bool hasGga;
     bool hasGgaQuality;
     bool hasRmc;
-    bool hasDate;     // fixUtcMs is set: from this epoch's RMC if its status is A, else carried from a status-A RMC
+    bool hasDate;     // fixUtcMs is set: from this epoch's RMC if its status is A, else carried from one < 12 h earlier
     bool dateCarried; // hasDate, but the date came from an earlier epoch, not this epoch's RMC
     bool hasPosition;
     bool hasAltitude;
@@ -120,6 +120,7 @@ class NmeaEpochAssembler
     bool hasDateAnchor = false;
     int32_t anchorDays = 0;
     uint32_t anchorTod = 0;
+    uint32_t anchorMs = 0; // deviceMsFirstByte of the status-A RMC epoch that set the date
 
     GnssEpoch queue[QUEUE_CAPACITY];
     size_t queueHead = 0;

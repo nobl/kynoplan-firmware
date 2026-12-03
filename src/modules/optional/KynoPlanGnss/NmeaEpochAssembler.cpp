@@ -507,6 +507,8 @@ void NmeaEpochAssembler::emitPending(GnssEpochClose reason, uint32_t nowMs)
     if (pendingHasRmcDate && e.rmcStatus == 'A') { // a void RMC may carry the receiver's default date
         hasDate = true;
         days = pendingDays;
+    } else if (hasDateAnchor && (uint32_t)(e.deviceMsFirstByte - anchorMs) >= MS_PER_DAY / 2) {
+        hasDateAnchor = false; // too old to tell which day a later time of day falls on
     } else if (hasDateAnchor) {
         // GGA carries no date: reuse the last one, a step back of more than 12 h being a midnight rollover.
         if (tod >= anchorTod) {
@@ -523,6 +525,8 @@ void NmeaEpochAssembler::emitPending(GnssEpochClose reason, uint32_t nowMs)
         e.fixUtcMs = (int64_t)days * MS_PER_DAY + tod;
     // Only a status-A RMC date is trusted to date later GGA-only epochs; a void RMC may carry the receiver's default
     if (hasDate && (e.dateCarried || e.rmcStatus == 'A')) {
+        if (!e.dateCarried)
+            anchorMs = e.deviceMsFirstByte; // a carried date follows the anchor's day but never renews its age
         hasDateAnchor = true;
         anchorDays = days;
         anchorTod = tod;
