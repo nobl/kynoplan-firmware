@@ -157,7 +157,13 @@ bool p256SignatureScalarsValid(const uint8_t sig[P256_SIG_LEN])
 
 bool p256PublicKeyValid(const uint8_t *pub, size_t pubLen)
 {
-    return p256PointEncodingValid(pub, pubLen) && backend::publicKeyOnCurve(pub);
+    if (!p256PointEncodingValid(pub, pubLen))
+        return false;
+#if defined(PIO_UNIT_TESTING)
+    if (testing::publicKeyOnCurveOverride)
+        return testing::publicKeyOnCurveOverride(pub);
+#endif
+    return backend::publicKeyOnCurve(pub);
 }
 
 bool p256PrivateKeyValid(const uint8_t priv[P256_SCALAR_LEN])
@@ -237,6 +243,38 @@ bool ecdsaSign(const uint8_t priv[P256_SCALAR_LEN], const uint8_t pub[P256_PUBKE
     return ok;
 }
 
+namespace
+{
+// y of (0, sqrt(b) mod p) on P-256: scalar 1 gives an all-zero ECDH secret, and y with its low bit flipped is off-curve.
+const uint8_t X0_Y[P256_SCALAR_LEN] = {0x66, 0x48, 0x5c, 0x78, 0x0e, 0x2f, 0x83, 0xd7, 0x24, 0x33, 0xbd,
+                                       0x5d, 0x84, 0xa0, 0x6b, 0xb6, 0x54, 0x1c, 0x2a, 0xf3, 0x1d, 0xae,
+                                       0x87, 0x17, 0x28, 0xbf, 0x85, 0x6a, 0x17, 0x4f, 0x93, 0xf4};
+
+// The backend's refusals: an off-curve point, the zero ECDH secret, and a CCM tag with one bit flipped (output wiped).
+bool selfTestRefusals(const uint8_t *key)
+{
+    uint8_t pub[P256_PUBKEY_LEN] = {P256_UNCOMPRESSED_PREFIX};
+    uint8_t one[P256_SCALAR_LEN] = {0};
+    uint8_t secret[ECDH_SECRET_LEN];
+    memcpy(pub + 1 + P256_SCALAR_LEN, X0_Y, P256_SCALAR_LEN);
+    one[P256_SCALAR_LEN - 1] = 1;
+    bool ok = !ecdh(one, pub, secret);
+    pub[P256_PUBKEY_LEN - 1] ^= 0x01;
+    ok = ok && !p256PublicKeyValid(pub, sizeof(pub)) && !ecdh(one, pub, secret);
+
+    constexpr size_t AAD_LEN = 8, TEXT_LEN = 16;
+    const uint8_t *nonce = key + AES128_KEY_LEN, *aad = X0_Y, *text = X0_Y + AAD_LEN;
+    uint8_t ct[TEXT_LEN + CCM_TAG_LEN], pt[TEXT_LEN];
+    CcmStream stream(key);
+    ok = ok && stream.encrypt(nonce, aad, AAD_LEN, text, TEXT_LEN, ct) &&
+         aes128CcmDecrypt(key, nonce, aad, AAD_LEN, ct, sizeof(ct), pt) && constantTimeEqual(pt, text, TEXT_LEN);
+    ct[sizeof(ct) - 1] ^= 0x01;
+    memset(pt, 0xa5, sizeof(pt));
+    ok = ok && !stream.decrypt(nonce, aad, AAD_LEN, ct, sizeof(ct), pt) && isZero(pt, sizeof(pt));
+    return ok;
+}
+} // namespace
+
 bool selfTest()
 {
     static const uint8_t X[P256_SCALAR_LEN] = {0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21,
@@ -255,9 +293,15 @@ bool selfTest()
     static const char MSG[] = "sample";
     uint8_t sig[P256_SIG_LEN];
     bool ok = p256KeyPairMatches(X, U) && ecdsaSign(X, U, MSG, sizeof(MSG) - 1, sig) && constantTimeEqual(sig, RS, sizeof(RS));
-    if (!ok)
+    if (!ok) {
         LOG_ERROR("KpCrypto self-test (RFC 6979 A.2.5) failed");
-    return ok;
+        return false;
+    }
+    if (!selfTestRefusals(X)) {
+        LOG_ERROR("KpCrypto self-test (refusal vectors) failed");
+        return false;
+    }
+    return true;
 }
 
 bool ecdh(const uint8_t priv[P256_SCALAR_LEN], const uint8_t peerPub[P256_PUBKEY_LEN], uint8_t secret[ECDH_SECRET_LEN])
@@ -346,6 +390,7 @@ bool CcmStream::decrypt(const uint8_t nonce[CCM_NONCE_LEN], const uint8_t *aad, 
 
 #if defined(PIO_UNIT_TESTING)
 testing::CcmDecryptFn testing::ccmDecryptOverride = nullptr;
+testing::PointCheckFn testing::publicKeyOnCurveOverride = nullptr;
 uecc::RngFn testing::blindingRngOverride = nullptr;
 unsigned testing::ueccBlindingCalls = 0;
 #endif

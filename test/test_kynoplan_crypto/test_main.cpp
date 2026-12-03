@@ -34,7 +34,9 @@
 //  - randomBytes() (the module's nonces and ids) fills from the backend RNG - the same blinding RNG, not
 //    HardwareRNG::fill(), whose end() would stop the CC310 under the stream - and fails closed with its output wiped;
 //  - selfTest(), the known-answer test the module runs at start on the device, passes on a correct build and fails
-//    when signing fails;
+//    when signing fails; its refusal vectors (off-curve point, zero ECDH secret, flipped CCM tag with the output
+//    wiped) are what they claim here, and a backend that accepts an off-curve point or ignores the CCM tag fails it.
+//    This host suite runs the OpenSSL backend only: the CC310 backend's refusals run only in that boot self-test;
 //  - CcmStream (the 1 Hz path's fixed-buffer CCM) reproduces the envelopes, rejects oversize input and wipes outputs;
 //  - AES-128-CCM (13-byte nonce, 16-byte tag, 33-byte AAD) reproduces every envelope ciphertext||tag, and decryption
 //    rejects any changed tag, ciphertext, AAD, nonce or key and wipes the output buffer;
@@ -47,7 +49,8 @@
 // out-of-range points; accepting r = 0 / s = n; random-nonce signing; CCM AAD truncation (the in-tree aes-ccm.cpp caps
 // AAD at 30 bytes); plaintext of a forged envelope left in the caller's buffer; a signature released unverified or after
 // an RNG failure; RNG leftovers released after a failed fill; 64 scalar multiplications under cryptLock on a dead RNG;
-// a word-size-dependent RFC 6979 bug that only the 32-bit device build would show.
+// a word-size-dependent RFC 6979 bug that only the 32-bit device build would show; a boot self-test that still passes
+// on a backend accepting off-curve points, zero ECDH secrets or forged CCM tags.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: KpCrypto (kynoplan::crypto) or the vendored micro-ecc must not be linked into an unflagged build. That
@@ -493,6 +496,67 @@ static void test_self_test_passes_and_fails_closed_on_rng_failure(void)
     testing::blindingRngOverride = nullptr;
     TEST_ASSERT_FALSE(ok);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1, rngCalls, "ecdsaSign() blinds with the injected RNG");
+    TEST_ASSERT_TRUE(selfTest());
+}
+
+// selfTest()'s refusal vectors are what they claim on this backend: (0, sqrt(b)) is a valid point whose ECDH with scalar
+// 1 the backend computes as an all-zero secret (so only the zero check refuses it), and the same point with y's low bit
+// flipped is off the curve.
+static void test_self_test_refusal_vectors_are_valid_on_this_backend(void)
+{
+    uint8_t one[32] = {0}, z[ECDH_SECRET_LEN];
+    one[31] = 1;
+    auto xZero = hex(POINT_X_ZERO);
+    TEST_ASSERT_TRUE(p256PublicKeyValid(xZero.data(), xZero.size()));
+    memset(z, 0xAA, sizeof(z));
+    TEST_ASSERT_TRUE(backend::ecdh(one, xZero.data(), z));
+    TEST_ASSERT_TRUE(allZero(z, sizeof(z)));
+    TEST_ASSERT_FALSE(ecdh(one, xZero.data(), z));
+
+    auto offCurve = xZero;
+    offCurve[P256_PUBKEY_LEN - 1] ^= 0x01;
+    TEST_ASSERT_TRUE(p256PointEncodingValid(offCurve.data(), offCurve.size()));
+    TEST_ASSERT_FALSE(backend::publicKeyOnCurve(offCurve.data()));
+    TEST_ASSERT_TRUE(selfTest());
+}
+
+// A point check that accepts everything, as a CC310 configured with a laxer check might.
+static bool acceptAnyPoint(const uint8_t *)
+{
+    return true;
+}
+
+// A CCM backend that decrypts correctly but never checks the tag (CTR keystream: encrypting the ciphertext with the
+// same key and nonce gives the plaintext back).
+static bool ignoreTagDecrypt(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aadLen, const uint8_t *ct,
+                             size_t ctLen, const uint8_t *, uint8_t *pt)
+{
+    uint8_t unusedTag[CCM_TAG_LEN];
+    return backend::ccmEncrypt(key, nonce, aad, aadLen, ct, ctLen, pt, unusedTag, nullptr, 0);
+}
+
+// The boot self-test is the only run of the backend's refusal paths on the X1 (the CC310 cannot run here), so a backend
+// that accepts what it must refuse has to fail it, while each stub still lets every other step of the self-test pass.
+static void test_self_test_fails_on_a_permissive_backend(void)
+{
+    const auto &v = ENVELOPES[0];
+    auto key = hex(v.dir == 1 ? ENV_K_C2D : ENV_K_D2C), nonce = hex(v.nonce), aad = hex(v.aad), pt = hex(v.paddedPlaintext),
+         ct = hex(v.ciphertext);
+    std::vector<uint8_t> back(pt.size());
+
+    testing::ccmDecryptOverride = &ignoreTagDecrypt;
+    bool roundTrip = aes128CcmDecrypt(key.data(), nonce.data(), aad.data(), aad.size(), ct.data(), ct.size(), back.data());
+    bool ok = selfTest();
+    testing::ccmDecryptOverride = nullptr;
+    TEST_ASSERT_TRUE_MESSAGE(roundTrip, "the stub decrypts a genuine envelope");
+    assertBytes(pt, back.data(), back.size(), "the stub's plaintext");
+    TEST_ASSERT_FALSE_MESSAGE(ok, "tag-ignoring CCM");
+
+    testing::publicKeyOnCurveOverride = &acceptAnyPoint;
+    ok = selfTest();
+    testing::publicKeyOnCurveOverride = nullptr;
+    TEST_ASSERT_FALSE_MESSAGE(ok, "point check accepting off-curve points");
+
     TEST_ASSERT_TRUE(selfTest());
 }
 
@@ -942,6 +1006,8 @@ void setup()
     RUN_TEST(test_uecc_signer_aborts_after_one_attempt_when_blinding_rng_fails);
     RUN_TEST(test_uecc_signer_transient_rng_failure_releases_no_signature);
     RUN_TEST(test_self_test_passes_and_fails_closed_on_rng_failure);
+    RUN_TEST(test_self_test_refusal_vectors_are_valid_on_this_backend);
+    RUN_TEST(test_self_test_fails_on_a_permissive_backend);
     RUN_TEST(test_randomBytes_fills_from_backend_and_fails_closed);
     RUN_TEST(test_ccm_reproduces_envelopes);
     RUN_TEST(test_ccm_rejects_tampering_and_wipes_output);

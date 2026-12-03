@@ -68,6 +68,9 @@ namespace testing
 using CcmDecryptFn = bool (*)(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, size_t aadLen, const uint8_t *ct,
                               size_t ctLen, const uint8_t *tag, uint8_t *pt);
 extern CcmDecryptFn ccmDecryptOverride;
+// When set, p256PublicKeyValid() calls this instead of backend::publicKeyOnCurve() (after the encoding checks).
+using PointCheckFn = bool (*)(const uint8_t pub[P256_PUBKEY_LEN]);
+extern PointCheckFn publicKeyOnCurveOverride;
 // When set, ecdsaSign() blinds with this instead of backend::blindingRandom, and randomBytes() fills from it.
 extern uecc::RngFn blindingRngOverride;
 // Blinding requests micro-ecc made (one per signing attempt that reached a scalar multiplication), counted from 0.

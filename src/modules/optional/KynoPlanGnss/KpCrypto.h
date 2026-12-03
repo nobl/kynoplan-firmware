@@ -71,8 +71,8 @@ bool ecdsaVerify(const uint8_t pub[P256_PUBKEY_LEN], const void *msg, size_t msg
 bool ecdsaSign(const uint8_t priv[P256_SCALAR_LEN], const uint8_t pub[P256_PUBKEY_LEN], const void *msg, size_t msgLen,
                uint8_t sig[P256_SIG_LEN]);
 
-// Known-answer test (RFC 6979 A.2.5 "sample") of key derivation, signing and verify-after-sign on this target. The module
-// calls it once at start and keeps the feature unavailable if it returns false (the failure is logged).
+// RFC 6979 A.2.5 known answer (derive, sign, verify-after-sign), then refusal of an off-curve point, the zero ECDH secret
+// and a flipped CCM tag. The module runs it once at start; false (logged) keeps the feature unavailable.
 bool selfTest();
 
 // ECDH-P256: 32-byte x-coordinate. Validates the peer point and rejects an all-zero result.
