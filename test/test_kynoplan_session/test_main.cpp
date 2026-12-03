@@ -63,7 +63,9 @@
 //    RAM and file wiped, the live session and its stream and a pending handshake ended, nothing sent; until then the
 //    calling task has touched nothing;
 //  - review IMP-006: begin() failing on a READ_ERROR load is retried from poll() 1 s later, each wait doubling up to
-//    10 min, until a read works (healthy, same identity); a CORRUPT load is never retried.
+//    10 min, until a read works (healthy, same identity); a CORRUPT load is never retried;
+//  - review DEF-402: a failed first identity write on a MISSING store is retried the same way until a write holds;
+//  - review IMP-402: a ClientAuth without its signature is MALFORMED (6.4.2 step 6) before the availability check.
 //
 // Regressions guarded: discovery refused for an unknown version (a newer client could never learn the range);
 // VERSION_UNSUPPORTED without its range; GetAuthorizationStatus re-exempted from the version check; the field-length
@@ -84,7 +86,7 @@
 // oversize secure frame answered with a plaintext MALFORMED inside a session (an oracle) or not counted; the Hello spacing
 // stored as a deadline (refusing Hellos for ~24.8 days after a long idle); point validation run before the throttles;
 // the 1 Hz idle wake; a transient read error disabling the module until reboot, or its retry unbounded or extended to
-// a corrupt file.
+// a corrupt file; a failed first identity write never retried; an absent ClientAuth signature answered UNAVAILABLE.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: ProtocolEngine and Handshake must not be linked into an unflagged build (probed through mangled
@@ -1065,6 +1067,57 @@ static void test_read_error_load_retried_from_poll_with_backoff_corrupt_never(vo
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
 }
 
+// Review DEF-402: on a MISSING store (first boot, the boot after a factory reset) begin() mints the identity and writes
+// it; a write that fails leaves the store MISSING with no identity. poll() retries that like a READ_ERROR (1 s, then
+// doubling), so the first write that holds makes the engine healthy with the identity persisted, without a reboot.
+// Regression: a failed first identity write keeping the module at AVAILABILITY_UNSPECIFIED until the next reboot.
+static void test_failed_first_identity_write_retried_from_poll(void)
+{
+    rig.reset(new Rig());
+    rig->storage.failWrite = true;
+    const uint32_t t0 = rig->clock.ms;
+    TEST_ASSERT_FALSE(rig->engine.begin());
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, rig->store.lastLoadStatus());
+    TEST_ASSERT_FALSE(rig->store.hasIdentity());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_UNSPECIFIED, capabilitiesAvailability());
+    const std::vector<uint32_t> failing = pollReads(t0, 3000 + 1);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, failing.size(), "retried at 1 s and 3 s while the write fails");
+    TEST_ASSERT_EQUAL_UINT32(1000, failing[0]);
+    TEST_ASSERT_EQUAL_UINT32(3000, failing[1]);
+    TEST_ASSERT_EQUAL_INT(0, rig->storage.writes);
+
+    rig->storage.failWrite = false; // the next retry, 4 s after the last, writes the identity
+    const std::vector<uint32_t> at = pollReads(t0, 7000 + 1);
+    TEST_ASSERT_EQUAL_UINT32(1, at.size());
+    TEST_ASSERT_EQUAL_UINT32(7000, at[0]);
+    TEST_ASSERT_EQUAL_INT(1, rig->storage.writes);
+    TEST_ASSERT_TRUE(rig->store.hasIdentity());
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE, capabilitiesAvailability());
+    EnrollmentStore reread(rig->storage);
+    TEST_ASSERT_EQUAL(LoadStatus::OK, reread.load());
+    TEST_ASSERT_TRUE(reread.hasIdentity());
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(rig->store.identityPublic(), reread.identityPublic(), 65, "the identity persisted");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pollReads(rig->clock.ms, 30 * 60 * 1000).size(), "healthy: no further retry");
+}
+
+// Review IMP-402, SPEC 6.4.2: the presence check (step 6) precedes availability (step 7), so a ClientAuth without its
+// signature is MALFORMED at field_length also on an unhealthy (CORRUPT store) device. Regression: an absent signature
+// answered ERROR_UNAVAILABLE because the availability check ran first.
+static void test_client_auth_without_signature_malformed_before_availability(void)
+{
+    rig->storage.data[10] ^= 0x01;
+    TEST_ASSERT_FALSE(rig->engine.begin());
+    TEST_ASSERT_EQUAL(LoadStatus::CORRUPT, rig->store.lastLoadStatus());
+    feed(encode(frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, 31))); // session_id and signature absent
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 31);
+    TEST_ASSERT_EQUAL_STRING("field_length", stage());
+    Frame a = frameOf(kynoplan_gnss_v1_Frame_client_auth_tag, 32);
+    a.body.client_auth.client_signature.size = 64;
+    feed(encode(a));
+    expectError(kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE, 32);
+    TEST_ASSERT_EQUAL_STRING("availability", stage());
+}
+
 // Review DEF-002: a factory reset latched from another task (NodeDB::factoryReset() on the BLE task) touches nothing
 // there; the engine's next main-loop entry (poll) wipes the store's RAM and file and ends the live session, its stream
 // and a pending handshake. Afterwards the old session's envelopes are dropped silently and a Hello is refused.
@@ -1890,6 +1943,8 @@ void setup()
     RUN_TEST(test_unhealthy_or_rebroadcast_refuses_handshake_and_enrollment_no_gnss_allows);
     RUN_TEST(test_enroll_begin_and_proof_refused_without_state_change);
     RUN_TEST(test_read_error_load_retried_from_poll_with_backoff_corrupt_never);
+    RUN_TEST(test_failed_first_identity_write_retried_from_poll);
+    RUN_TEST(test_client_auth_without_signature_malformed_before_availability);
     RUN_TEST(test_factory_reset_tears_down_session_stream_and_handshake_on_next_poll);
     RUN_TEST(test_hello_missing_field_or_invalid_point_malformed_without_state_change);
     RUN_TEST(test_hello_rate_limit_one_per_2s_with_exact_retry_after_pending_untouched);

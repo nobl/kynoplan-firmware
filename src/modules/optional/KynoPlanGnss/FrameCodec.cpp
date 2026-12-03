@@ -130,6 +130,51 @@ bool frameFieldLengthsValid(const kynoplan_gnss_v1_Frame &f)
     }
 }
 
+// The wire length of the label nanopb kept: the last one of the EnrollBegin bodies since the last other body (a
+// repeated submessage merges, a change of oneof member starts it afresh).
+static size_t enrollBeginLabelWireBytes(const uint8_t *data, size_t len)
+{
+    pb_istream_t is = pb_istream_from_buffer(data, len);
+    size_t label = 0;
+    pb_wire_type_t type;
+    uint32_t tag;
+    bool eof;
+    while (pb_decode_tag(&is, &type, &tag, &eof)) {
+        if (type != PB_WT_STRING || tag != kynoplan_gnss_v1_Frame_enroll_begin_tag) {
+            if (type == PB_WT_STRING && isFrameBody(tag))
+                label = 0;
+            if (!pb_skip_field(&is, type))
+                break;
+            continue;
+        }
+        pb_istream_t body;
+        if (!pb_make_string_substream(&is, &body))
+            break;
+        while (pb_decode_tag(&body, &type, &tag, &eof)) {
+            if (type == PB_WT_STRING && tag == kynoplan_gnss_v1_EnrollBegin_label_tag) {
+                pb_istream_t s;
+                if (!pb_make_string_substream(&body, &s))
+                    break;
+                label = s.bytes_left;
+                if (!pb_close_string_substream(&body, &s))
+                    break;
+            } else if (!pb_skip_field(&body, type)) {
+                break;
+            }
+        }
+        if (!pb_close_string_substream(&is, &body))
+            break;
+    }
+    return label;
+}
+
+bool frameLabelsExact(const kynoplan_gnss_v1_Frame &f, const uint8_t *data, size_t len)
+{
+    if (f.which_body != kynoplan_gnss_v1_Frame_enroll_begin_tag)
+        return true;
+    return enrollBeginLabelWireBytes(data, len) == strnlen(f.body.enroll_begin.label, sizeof(f.body.enroll_begin.label));
+}
+
 bool secureMessageFieldLengthsValid(const kynoplan_gnss_v1_SecureMessage &m)
 {
     const auto &b = m.body;

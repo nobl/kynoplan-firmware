@@ -22,7 +22,8 @@
 //    its uptime instants, a HOLD at t being a press at max(previous step, t - 1 000) and its tick 1 000 ms later;
 //  - the transcripts table (U, both ble-enroll labels, RFC 6979 device signature, H256(U), key_id) and the device side
 //    of the client checks (a device signature binds the device's own U only, not the USB-era label);
-//  - ENR-3 order: durable write, success haptic, EnrollResult; a failed write is FAILURE then Result{STORAGE} with
+//  - ENR-3 order: the committing HOLD's tick (6.2 step 5), then durable write, success haptic, EnrollResult; a failed
+//    write is the tick, FAILURE then Result{STORAGE} with
 //    nothing stored, and a reboot keeps exactly what was durably written;
 //  - ownership: owned on every sample at WAITING_FOR_HOLD and through a committing 4 s hold to its release; not owned
 //    at NONE or CHALLENGED before the tick; a plain HOLD without a transaction is never owned (Q2) and, with the link
@@ -33,7 +34,9 @@
 //    (push), SessionEnded{RELEASED_BY_BUTTON} if a session is live, then asks for the drop;
 //  - Q6 (device_id under 8 bytes: Begin ERROR_UNAVAILABLE, no draw), the zero transaction_id redraw, the 120 s deadline
 //    at the button and in poll()'s due time, CANCELLED{FACTORY_RESET} only while the link is up, and the 6.3 re-check
-//    at the HOLD (SLOTS_FULL before any write; INITIAL with a slot present -> ALREADY_ENROLLED).
+//    at the HOLD (SLOTS_FULL before any write; INITIAL with a slot present -> ALREADY_ENROLLED);
+//  - review DEF-401: a Begin label holding a 0x00 byte is MALFORMED at field_length before any draw (U binds the wire
+//    bytes, 6.4.3).
 //
 // Regressions guarded by part 2: a snapshot taken at the tick instead of the press edge, a dropped same-transaction
 // check, a commit at the release, a haptic or Result before the write, a removed re-check, a failed Proof not counted or
@@ -109,6 +112,7 @@ extern "C" void kpProbeSignalUpdate() __asm__("_ZN8kynoplan12SignalPlayer6update
 #include <deque>
 #include <map>
 #include <memory>
+#include <pb_encode.h>
 #include <stdint.h>
 #include <string>
 #include <unity.h>
@@ -1655,8 +1659,9 @@ Frame decodeSent(const Bytes &b)
 }
 } // namespace
 
-// ENR-3: the durable write, then the success haptic, then EnrollResult; nothing at the release. Kills a haptic or a
-// Result before the write and a commit at the release.
+// SPEC 6.2 step 5 and ENR-3: the HOLD tick first (review DEF-404: the handler lets go at about 1 s, not after the
+// durable write), then the durable write, the success haptic and EnrollResult; nothing at the release. Kills a missing
+// tick, a success haptic or a Result before the write and a commit at the release.
 static void test_commit_order_write_then_haptic_then_result(void)
 {
     auto rig = emptyRig();
@@ -1666,12 +1671,12 @@ static void test_commit_order_write_then_haptic_then_result(void)
     TEST_ASSERT_TRUE(rig->button(true, 11999));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig->log.size(), "nothing at 999 ms");
     TEST_ASSERT_TRUE(rig->button(true, 12000));
-    const EffectLog want = {"write", "haptic:short", "send:result_ok"};
-    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "ENR-3 order: write, success haptic, Result");
+    const EffectLog want = {"haptic:tick", "write", "haptic:short", "send:result_ok"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "6.2 step 5 tick, then ENR-3 order: write, success haptic, Result");
     TEST_ASSERT_EQUAL_UINT32(1, rig->store->slotsUsed());
     TEST_ASSERT_TRUE(rig->button(false, 12500));
     rig->engine->poll(12300, false, 0);
-    const EffectLog after = {"write", "haptic:short", "send:result_ok", "haptic:short"};
+    const EffectLog after = {"haptic:tick", "write", "haptic:short", "send:result_ok", "haptic:short"};
     TEST_ASSERT_TRUE_MESSAGE(rig->log == after, "the second SHORT 300 ms later; the release adds nothing");
     TEST_ASSERT_EQUAL_INT(0, rig->drop.drops);
     // Durable: a reboot right after keeps the slot (initial_reboot_after_durable_write).
@@ -1687,8 +1692,8 @@ static void test_commit_failed_write_storage_result_nothing_stored(void)
     establishInitial(*rig, 10000);
     rig->storage.failWrites = true;
     rig->hold(11000);
-    const EffectLog want = {"write", "haptic:long", "send:result_fail"};
-    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "failed write, FAILURE, Result");
+    const EffectLog want = {"haptic:tick", "write", "haptic:long", "send:result_fail"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "HOLD tick, failed write, FAILURE, Result");
     const std::vector<Bytes> sent = rig->takeSent();
     const Frame r = decodeSent(sent[0]);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_STORAGE, r.body.enroll_result.error);
@@ -1912,7 +1917,7 @@ static void test_plain_hold_releases_the_link_unowned(void)
 // SPEC 6.2 step 5 / 3.4: every rule 3 release ticks exactly once at the HOLD tick, before its frames (a session-only
 // release: tick, SessionEnded, drop), while a HOLD that releases nothing stays silent. Rule 4 after a timer drop is the
 // discriminating case: hold() fires the expired admission deadline first (DROP_LINK, ADMISSION_TIMEOUT) and then finds no
-// link, so the drop is the timer's and no tick may play. Rule 1 (SUCCESS only) and rule 2 (nothing) are pinned by
+// link, so the drop is the timer's and no tick may play. Rule 1 (the tick, then SUCCESS) and rule 2 (nothing) are pinned by
 // test_commit_order_write_then_haptic_then_result and test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels.
 // Kills a tick for any DROP_LINK, a second tick from the cancel path, and a release without a tick.
 static void test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent(void)
@@ -2261,7 +2266,8 @@ static void test_hold_recheck_slots_full_and_initial_slot_present(void)
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_SLOTS_FULL, r.body.enroll_result.error);
     TEST_ASSERT_EQUAL_INT_MESSAGE(writes, rig.storage.writes, "the re-check refuses before any write");
     TEST_ASSERT_EQUAL_UINT32(0, rig.engine->cooldownForTest().failures());
-    TEST_ASSERT_EQUAL_STRING("haptic:long", rig.log.at(0).c_str());
+    const EffectLog wantFull = {"haptic:tick", "haptic:long", "send:result_fail"};
+    TEST_ASSERT_TRUE_MESSAGE(rig.log == wantFull, "the HOLD tick, then FAILURE and the Result; no write");
 
     auto initial = emptyRig();
     establishInitial(*initial, 1000);
@@ -2270,6 +2276,70 @@ static void test_hold_recheck_slots_full_and_initial_slot_present(void)
     const Frame a = decodeSent(initial->takeSent().at(0));
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_ALREADY_ENROLLED, a.body.enroll_result.error);
     TEST_ASSERT_EQUAL_UINT32(1, initial->store->slotsUsed());
+}
+
+namespace
+{
+// add_phone_ok_hold's EnrollBegin (client_new, request id 0x4242) with the label bytes appended raw to its body; every
+// other byte as the canonical encoding.
+Bytes beginWithRawLabel(const Bytes &label)
+{
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[3].firstStep];
+    Frame f = decodeOk(begin.inputFrame.data, begin.inputFrame.size, "add_phone_ok_hold Begin");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_begin_tag, f.which_body);
+    kynoplan_gnss_v1_EnrollBegin body = f.body.enroll_begin;
+    memset(body.label, 0, sizeof(body.label));
+    uint8_t sub[MAX_FRAME_BYTES];
+    pb_ostream_t os = pb_ostream_from_buffer(sub, sizeof(sub));
+    TEST_ASSERT_TRUE(pb_encode(&os, kynoplan_gnss_v1_EnrollBegin_fields, &body));
+    Bytes inner(sub, sub + os.bytes_written);
+    inner.push_back(0x1A); // field 3 (label), length-delimited
+    inner.push_back((uint8_t)label.size());
+    inner.insert(inner.end(), label.begin(), label.end());
+    Frame header = frameOf(0, 0x4242);
+    Bytes out = encode(header);
+    out.push_back(0xBA); // field 23 (enroll_begin), length-delimited: varint key 186
+    out.push_back(0x01);
+    TEST_ASSERT_LESS_THAN_UINT32(128, inner.size());
+    out.push_back((uint8_t)inner.size());
+    out.insert(out.end(), inner.begin(), inner.end());
+    return out;
+}
+} // namespace
+
+// Review DEF-401, SPEC 6.4.3: U binds the label bytes exactly as sent, while nanopb's char[17] ends at the first 0x00.
+// An EnrollBegin whose label holds a 0x00 (41 00 42, also a trailing 41 00) is refused ERROR_MALFORMED at field_length,
+// echoing the request id, before any draw: no transaction, nothing counted or stored. The control (41 42 43 in the same
+// hand-made frame) is challenged, so the refusal is the NUL's. Regression: the device building U and the stored label
+// from the shorter strnlen length (its Challenge signature then fails on the client).
+static void test_enroll_begin_label_with_nul_malformed_no_draw(void)
+{
+    for (const Bytes &label : {Bytes{0x41, 0x00, 0x42}, Bytes{0x41, 0x00}}) {
+        Rig rig(key("device_identity"), {&key("client_static")});
+        const int writes = rig.storage.writes;
+        rig.frame(beginWithRawLabel(label), 1000);
+        const std::vector<Bytes> sent = rig.takeSent();
+        TEST_ASSERT_EQUAL_UINT32(1, sent.size());
+        const Frame e = decodeSent(sent[0]);
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, e.which_body);
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, e.body.error.code);
+        TEST_ASSERT_EQUAL_UINT32(0x4242, e.request_id);
+        TEST_ASSERT_EQUAL_STRING("field_length", rejectStageName(rig.engine->lastRejectStage()));
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, rig.entropy.draws, "refused before any draw");
+        TEST_ASSERT_FALSE(rig.engine->transactionForTest().active());
+        TEST_ASSERT_EQUAL_UINT32(0, rig.engine->cooldownForTest().failures());
+        TEST_ASSERT_EQUAL_UINT32(1, rig.store->slotsUsed());
+        TEST_ASSERT_EQUAL_INT(writes, rig.storage.writes);
+    }
+    Rig rig(key("device_identity"), {&key("client_static")});
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[3].firstStep];
+    rig.entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig.entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig.frame(beginWithRawLabel(Bytes{0x41, 0x42, 0x43}), 1000);
+    const std::vector<Bytes> sent = rig.takeSent();
+    TEST_ASSERT_EQUAL_UINT32(1, sent.size());
+    TEST_ASSERT_EQUAL_STRING("challenge", bodyName(sent[0].data(), sent[0].size()).c_str());
+    TEST_ASSERT_EQUAL_UINT32(3, rig.engine->transactionForTest().labelLen());
 }
 
 // The flagged half of the unflagged probe: the mangled names it checks are the real symbols.
@@ -2331,6 +2401,7 @@ void setup()
     RUN_TEST(test_poll_due_time_includes_transaction_deadline);
     RUN_TEST(test_factory_reset_cancels_transaction_only_while_link_up);
     RUN_TEST(test_hold_recheck_slots_full_and_initial_slot_present);
+    RUN_TEST(test_enroll_begin_label_with_nul_malformed_no_draw);
     RUN_TEST(test_unflagged_probe_symbols_resolve_here);
     exit(UNITY_END());
 }

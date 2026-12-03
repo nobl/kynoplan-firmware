@@ -148,8 +148,9 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool handleOneFrame();
     void syncLink();
     void syncAwake();
-    // A frame or a link event the main loop has not taken yet (a wake() from another task may have announced it).
-    bool workPending();
+    // A frame or a link event the main loop has not taken yet (a wake() from another task may have announced it); a
+    // frame still spaced after a slow one is not, until nowMs reaches its turn.
+    bool workPending(uint32_t nowMs);
     void logDrops();
     void logTransitions();
     void logStacks();
@@ -176,6 +177,13 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
 
     bool markersOk = false;
     bool lastPressed = false;
+    // A frame or button sample that held the loop >= SLOW_HOLD_MS: the next poll defers the silence judgement (never two
+    // polls in a row) and the next frame waits as long as it held.
+    uint32_t heldSincePoll = 0;
+    bool silenceDeferred = false;
+    bool frameSpaced = false;
+    uint32_t nextFrameAtMs = 0;
+    void noteHeld(uint32_t startMs, bool spaceFrames);
     // The link events not yet given to the engine, oldest first, under linkLock. Consecutive CONFIG_START / CLOSED
     // merge; when full, the oldest connection that came and went unseen is removed.
     struct LinkEventRecord {

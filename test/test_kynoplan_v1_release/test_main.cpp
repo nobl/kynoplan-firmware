@@ -45,10 +45,10 @@
 // admits inside the window; a ToRadio disconnect (CLOSED) keeps the link, its admission deadline, an armed idle release
 // and an admission already earned, while a physical DISCONNECTED ends the link; a HOLD at the session's idle deadline
 // fires that deadline first; the idle release counts from the idle deadline; a rotated session releases both its keys;
-// poll()'s due time includes the admission and idle-release deadlines; a malformed or off-curve ClientHello naming the
-// released key is MALFORMED and drops nothing (7.1 applies to well-formed Hellos only). Stage S7: a factory reset that
-// ends the session does not arm the idle release (SPEC 3.4 (a) is exhaustive, contract #46) and ends LinkPolicy's
-// stream; the engine's own peer-identity copies (CONNECTED, HOLD) are wiped before the actions run (the IRK stays in
+// poll()'s due time includes the admission and idle-release deadlines and the window's end (review IMP-404); a malformed or
+// off-curve ClientHello naming the released key is MALFORMED and drops nothing (7.1 applies to well-formed Hellos only). Stage
+// S7: a factory reset that ends the session does not arm the idle release (SPEC 3.4 (a) is exhaustive, contract #46) and ends
+// LinkPolicy's stream; the engine's own peer-identity copies (CONNECTED, HOLD) are wiped before the actions run (the IRK stays in
 // RAM in LinkPolicy only).
 //
 // Regressions guarded: rule order swapped, the stream checked at the press edge, the transaction checked at the tick,
@@ -1397,6 +1397,25 @@ static void test_engine_poll_due_time_includes_admission_and_idle_release(void)
     TEST_ASSERT_EQUAL_UINT32(2000, idle.engine->poll(60000, false, 0));
 }
 
+// Review IMP-404: poll()'s due time also includes the handover window's end, so the released peer identity (its IRK)
+// leaves RAM and the window closes at hold + 120 000, not up to the 10 s idle poll later. Nothing else is due then (no
+// link, no session, no admission or idle release), so the 1 000 ms can only come from the window. Kills a due time
+// that ignores the window end.
+static void test_engine_poll_due_time_includes_the_window_end(void)
+{
+    EngineRig rig({&v1Key("client_static")});
+    releaseThroughEngine(rig, 10000);
+    const LinkPolicy &p = rig.engine->linkPolicyForTest();
+    TEST_ASSERT_TRUE(p.releasedPeer().resolved());
+    TEST_ASSERT_FALSE_MESSAGE(p.admissionArmed() || p.idleReleaseArmed() || rig.engine->sessionLive(),
+                              "test premise: only the window is due");
+    TEST_ASSERT_EQUAL_UINT32(1000, rig.engine->poll(10000 + RELEASE_WINDOW_MS - 1000, false, 0));
+    TEST_ASSERT_TRUE(p.windowOpen());
+    rig.engine->poll(10000 + RELEASE_WINDOW_MS, false, 0);
+    TEST_ASSERT_FALSE(p.windowOpen());
+    TEST_ASSERT_FALSE_MESSAGE(p.releasedPeer().resolved(), "the released peer is wiped at the window's end");
+}
+
 // A's live session (s1 of trace 0) on a link with identity `p`, from t; the client side of the channel in cl.
 static void sessionOnLink(EngineRig &rig, uint32_t t, const PeerIdentity &p, SecureChannel &cl)
 {
@@ -1811,6 +1830,7 @@ void setup()
     RUN_TEST(test_engine_idle_release_counts_from_the_idle_deadline);
     RUN_TEST(test_rotated_session_releases_both_keys);
     RUN_TEST(test_engine_poll_due_time_includes_admission_and_idle_release);
+    RUN_TEST(test_engine_poll_due_time_includes_the_window_end);
     RUN_TEST(test_engine_factory_reset_does_not_arm_the_idle_release);
     RUN_TEST(test_engine_wipes_its_peer_identity_copies);
     RUN_TEST(test_window_ends_at_exactly_120000_after_the_hold);

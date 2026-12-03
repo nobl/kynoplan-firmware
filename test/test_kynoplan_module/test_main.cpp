@@ -314,6 +314,7 @@ class MemStorage : public EnrollmentStorage
   public:
     Bytes data;
     bool exists = false;
+    uint32_t writeHoldsMs = 0; // a slow flash: each write advances the test clock this much
     ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
     {
         n = 0;
@@ -325,6 +326,7 @@ class MemStorage : public EnrollmentStorage
     }
     bool write(const uint8_t *buf, size_t len) override
     {
+        Time::advanceTestMillis(writeHoldsMs);
         data.assign(buf, buf + len);
         exists = true;
         return true;
@@ -450,8 +452,9 @@ static std::string nmea(const std::string &body)
     return "$" + body + tail;
 }
 
-/// One receiver epoch (a 3D fix, 1 Jan 2030) through the GPS tap as GPS::runOnce() delivers it, 1 s of clock per epoch.
-static void feedEpoch()
+/// One receiver epoch (a 3D fix, 1 Jan 2030) through the GPS tap as GPS::runOnce() delivers it, 1 s of clock per epoch
+/// (800 ms plus tailMs).
+static void feedEpoch(uint32_t tailMs = 200)
 {
     const uint32_t s = utcSecond++;
     char hms[16];
@@ -465,7 +468,7 @@ static void feedEpoch()
     kynoplanGnssOnDrainEnd(mono);
     Time::advanceTestMillis(800);
     kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic()); // past the assembler timeout: the epoch is out
-    Time::advanceTestMillis(200);
+    Time::advanceTestMillis(tailMs);
 }
 
 static Sample expectSample(const SecureMessage &m)
@@ -2369,6 +2372,87 @@ void test_cross_task_wake_during_run_is_never_lost(void)
     TEST_ASSERT_TRUE_MESSAGE(dueAfterRunWith(RP::AFTER_RECHECK, bleConfigRestarts), "link event after the last look");
 }
 
+/// A second enrolled phone, so a revoke_all_others of the session's client really removes a slot (a durable write).
+static void enrollAnotherPhone()
+{
+    KpClient other(deviceSend, deviceRecv);
+    EnrollmentSlot s = {};
+    memcpy(s.clientPublicKey, other.key.pub, 65);
+    memcpy(s.keyId, other.key.keyId, 8);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(s, false));
+}
+
+static SecureMessage revokeAllOthers()
+{
+    SecureMessage m = client->msgOf(kynoplan_gnss_v1_SecureMessage_revoke_enrollment_tag);
+    m.body.revoke_enrollment.revoke_all_others = true;
+    return m;
+}
+
+// Review DEF-403 / TEST-403, SPEC 9.3: a frame whose durable write holds the main loop (here 2 200 ms of flash on a
+// stream whose last epoch is 900 ms old) must not make the poll() that follows it report RECEIVER_SILENT: the GPS
+// thread could not drain the epoch that arrived meanwhile. That poll defers the judgement (no heartbeat produced, the
+// stream's seq unchanged); the next pass judges again, and with still no epoch (3 100 ms) the real silence yields the
+// heartbeat at the next seq. Regressions: the heartbeat produced right after the held loop (a false SILENT, its seq
+// burnt), or a deferral that swallows the real silence.
+void test_slow_frame_defers_the_silence_judgement_one_pass(void)
+{
+    enrolledClient();
+    enrollAnotherPhone();
+    startStream();
+    feedEpoch(0);
+    runModule();
+    const Sample first = expectSample(client->open(deviceRecv()));
+    const kynoplan::Stream &st = kpModule->engineForTest().stream();
+    const uint32_t dueAt900 = RECEIVER_SILENT_MS + 1 - 900;
+    const uint32_t due = st.msUntilSilence((uint32_t)Time::getMillisMonotonic());
+    TEST_ASSERT_TRUE_MESSAGE(due > dueAt900, "test premise: the last epoch is less than 900 ms old");
+    Time::advanceTestMillis(due - dueAt900);
+    TEST_ASSERT_EQUAL_UINT32(dueAt900, st.msUntilSilence((uint32_t)Time::getMillisMonotonic()));
+
+    storage->writeHoldsMs = 2200;
+    client->sendSecure(revokeAllOthers()); // one runOnce(): the frame, then the poll
+    storage->writeHoldsMs = 0;
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->storeForTest().slotsUsed(), "test premise: the write happened");
+    TEST_ASSERT_FALSE_MESSAGE(st.hasPending(), "no heartbeat produced right after the held loop");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag, client->open(deviceRecv()).which_body);
+    expectNoKynoFrame("no RECEIVER_SILENT sample after the held loop");
+
+    kpModule->runOnceForTest(); // the next pass, still no epoch
+    const Sample hb = expectSample(client->open(deviceRecv()));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, hb.kind);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(first.seq + 1, hb.seq, "the deferred poll burnt no seq");
+}
+
+// Review RISK-405: a frame that held the main loop (>= 50 ms; here a 2 200 ms write) spaces the next queued frame by
+// as long as it held, instead of the module running again at once: driven through OSThread::run() as the scheduler
+// does, the module is due again 2 200 ms later with the second frame still queued, handles it then and not 1 ms
+// earlier, and answers both in order (no refusal, nothing contract-visible). Regression: one expensive frame after
+// another monopolising the loop (GPS drain, mesh, other threads starved).
+void test_slow_frame_spaces_the_next_frame_by_its_cost(void)
+{
+    enrolledClient();
+    enrollAnotherPhone();
+    storage->writeHoldsMs = 2200;
+    writePacket(*ble, port300Packet(client->seal(revokeAllOthers())));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 72))));
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->mailboxDepthForTest());
+    kpModule->runThreadForTest();
+    storage->writeHoldsMs = 0;
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->storeForTest().slotsUsed(), "test premise: the slow write happened");
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(2200, kpModule->dueInForTest(), "due again as long after as the frame held the loop");
+
+    Time::advanceTestMillis(2199);
+    kpModule->runThreadForTest();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->mailboxDepthForTest(), "not 1 ms early");
+    Time::advanceTestMillis(1);
+    kpModule->runThreadForTest();
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_ack_tag, client->open(deviceRecv()).which_body);
+    TEST_ASSERT_EQUAL_UINT32(72, decode(deviceRecv()).request_id);
+}
+
 static void phoneReadsEmpty()
 {
     TEST_ASSERT_FALSE(readNextKyno(*ble));
@@ -3168,6 +3252,8 @@ void setup()
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);
     RUN_TEST(test_cross_task_wake_during_run_is_never_lost);
+    RUN_TEST(test_slow_frame_defers_the_silence_judgement_one_pass);
+    RUN_TEST(test_slow_frame_spaces_the_next_frame_by_its_cost);
     RUN_TEST(test_drop_delivered_during_run_is_not_rescheduled_away);
     RUN_TEST(test_pipelined_requests_beyond_the_side_queue_are_not_answered);
     RUN_TEST(test_mailbox_full_and_oversize);

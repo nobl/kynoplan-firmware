@@ -44,6 +44,7 @@ bool KynoPlanGnssModule::phonePoolDryForTest_ = false;
 
 namespace
 {
+constexpr uint32_t SLOW_HOLD_MS = 50; // a frame or button sample that held the main loop this long (crypto, flash write)
 #if KYNOPLAN_GNSS_DIAG
 constexpr uint32_t DROP_LOG_INTERVAL_MS = 60 * 1000;
 constexpr uint32_t STACK_LOG_INTERVAL_MS = 60 * 1000;
@@ -315,9 +316,23 @@ void KynoPlanGnssModule::wake()
 }
 
 // A delivered drop is work too: a wake() from takeForPhone() can be overwritten by runOnce()'s setIntervalFromNow().
-bool KynoPlanGnssModule::workPending()
+bool KynoPlanGnssModule::workPending(uint32_t nowMs)
 {
-    return mailbox.size() || linkGen.load() != processedLinkGen || dropDelivered();
+    const bool frameDue = mailbox.size() && (!frameSpaced || Throttle::deadlinePassedAt(nowMs, nextFrameAtMs));
+    return frameDue || linkGen.load() != processedLinkGen || dropDelivered();
+}
+
+void KynoPlanGnssModule::noteHeld(uint32_t startMs, bool spaceFrames)
+{
+    const uint32_t endMs = Time::getMillis();
+    const uint32_t heldMs = endMs - startMs;
+    if (heldMs < SLOW_HOLD_MS)
+        return;
+    heldSincePoll = heldMs > heldSincePoll ? heldMs : heldSincePoll;
+    if (spaceFrames) {
+        frameSpaced = true;
+        nextFrameAtMs = endMs + heldMs;
+    }
 }
 
 // Every queued link event, in order, each at its own instant: before any frame of its link (3.4 released peer).
@@ -365,10 +380,9 @@ bool KynoPlanGnssModule::handleOneFrame()
         return false;
     syncLink(); // a link event after the pop's frame was stamped makes it stale
     if (rxFrame.linkGen == processedLinkGen) {
-#if KYNOPLAN_GNSS_DIAG
         const uint32_t startMs = Time::getMillis();
-#endif
         engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen, rxFrame.ingressMs);
+        noteHeld(startMs, true);
 #if KYNOPLAN_GNSS_DIAG
         const uint32_t heldMs = Time::getMillis() - startMs;
         if (heldMs >= SLOW_FRAME_LOG_MS)
@@ -398,12 +412,22 @@ int32_t KynoPlanGnssModule::runOnce()
     loopTask = currentTask();
 #endif
     syncLink(); // a CONNECTED is the engine's before any frame of its link
-    handleOneFrame();
+    if (frameSpaced && Throttle::deadlinePassedAt(Time::getMillis(), nextFrameAtMs))
+        frameSpaced = false; // cleared even with nothing queued: a stale deadline would read as future after the wrap
+    if (!frameSpaced)
+        handleOneFrame();
     // now before the look: a frame pushed after it is stamped no earlier than now (SPEC 10.4).
     const uint32_t now = adapters.nowMs();
     uint32_t oldestMs = 0;
     const bool queued = mailbox.oldestIngressMs(oldestMs);
-    uint32_t next = engine.poll(now, queued, oldestMs);
+    const bool judgeSilence = heldSincePoll == 0 || silenceDeferred;
+    silenceDeferred = !judgeSilence;
+    heldSincePoll = 0;
+    uint32_t next = engine.poll(now, queued, oldestMs, judgeSilence);
+    if (frameSpaced) {
+        const uint32_t spacedFor = Throttle::deadlinePassedAt(now, nextFrameAtMs) ? 0 : nextFrameAtMs - now;
+        next = spacedFor < next ? spacedFor : next;
+    }
     const uint32_t dropDue = serviceDrop(now);
     if (dropDue < next)
         next = dropDue;
@@ -424,7 +448,7 @@ int32_t KynoPlanGnssModule::runOnce()
     // Due time first, then the look for work: a wake() before the look is seen by it (and overwritten by nothing after
     // it, as RUN_SAME keeps the interval); one after it has set interval 0 itself, which run() keeps.
     setIntervalFromNow(next);
-    if (workPending())
+    if (workPending(Time::getMillis()))
         return 0; // one frame per run: a handshake frame can hold the loop for a while
 #if defined(PIO_UNIT_TESTING)
     if (runPointForTest_)
@@ -607,7 +631,9 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
          i++)
         handleOneFrame();
     const bool queued = mailbox.oldestIngressMs(oldestMs);
+    const uint32_t startMs = Time::getMillis();
     const bool owned = engine.onButton(pressed, nowMs, queued, oldestMs);
+    noteHeld(startMs, false); // a commit HOLD's durable write
     if (owned || pressed != lastPressed)
         wake(); // poll() schedules any haptic signal from here
     lastPressed = pressed;

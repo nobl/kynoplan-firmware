@@ -55,6 +55,9 @@ bool encodeSecureMessage(const kynoplan_gnss_v1_SecureMessage &msg, uint8_t *out
 
 // 3.6: every present (non-empty) field has its exact length; strings and repeated fields within their maxima.
 bool frameFieldLengthsValid(const kynoplan_gnss_v1_Frame &frame);
+// False for a decoded EnrollBegin whose label holds a 0x00 byte: U binds the wire bytes (6.4.3), nanopb's C string ends
+// at the first 0x00. data/len are the frame decodeFrame() accepted into `frame`.
+bool frameLabelsExact(const kynoplan_gnss_v1_Frame &frame, const uint8_t *data, size_t len);
 bool secureMessageFieldLengthsValid(const kynoplan_gnss_v1_SecureMessage &msg);
 
 // 3.6b sender rule: an Error carries only code, plus retry_after_ms for RATE_LIMITED and the version range for

@@ -36,8 +36,8 @@ class ProtocolEngine
     ProtocolEngine(const ProtocolEngine &) = delete;
     ProtocolEngine &operator=(const ProtocolEngine &) = delete;
 
-    // selfTest, store load, identity (generated through Entropy when MISSING, then checked). False = unhealthy: the
-    // engine fails closed (availability UNSPECIFIED, handshake refused); poll() retries a READ_ERROR.
+    // selfTest, store load, identity (generated when MISSING, then checked). False = unhealthy: fails closed (availability
+    // UNSPECIFIED, handshake refused); poll() retries a READ_ERROR and a failed first identity write.
     bool begin();
     // One received frame of the BLE connection connGen, judged at its ingress instant atMs (10.4); a new connGen is a
     // new connection (throttles reset).
@@ -57,9 +57,9 @@ class ProtocolEngine
         applyFactoryReset();
         stream_.onEpoch(e, availability());
     }
-    // Timers (up to a queued frame's ingress instant, 10.4), store tick, signals, heartbeat and sample hand-off; ms until
-    // the next due time (at most 10000 idle, 250 streaming, 20 with a sample pending).
-    uint32_t poll(uint32_t nowMs, bool frameQueued, uint32_t oldestIngressMs);
+    // Timers (to a queued frame's ingress, 10.4), store tick, signals, heartbeat (not judged if !judgeSilence: the loop was
+    // just held) and hand-off; ms until next due (at most 10000 idle, 250 streaming, 20 with a sample pending).
+    uint32_t poll(uint32_t nowMs, bool frameQueued, uint32_t oldestIngressMs, bool judgeSilence = true);
     // True from StartStream until StopStream or the session end (9.2: the receiver stays awake while streaming). The
     // glue kicks the GPS thread on its false -> true edge.
     bool wantsReceiverAwake() const { return stream_.running(); }
@@ -125,7 +125,8 @@ class ProtocolEngine
     bool acceptsAuthRequests();
     // First main-loop entry after a factory reset latched: store RAM, session, stream and handshake end.
     void applyFactoryReset();
-    // begin() again once due while unhealthy after a READ_ERROR load; ms until the next retry, SignalPlayer::IDLE if none.
+    // begin() again once due while unhealthy after a READ_ERROR load or a failed first identity write; ms until the next
+    // retry, SignalPlayer::IDLE if none.
     uint32_t retryLoad(uint32_t now);
     // A frame of connection connGen the engine has not seen: its CONNECTED, unless onLinkEvent() announced it.
     void newConnection(uint32_t connGen, uint32_t now);
@@ -156,7 +157,7 @@ class ProtocolEngine
     void teardownSession();
     void countHandshakeFailure(uint32_t requestId, RejectStage stage);
 
-    void handlePlain(uint32_t now);
+    void handlePlain(uint32_t now, const uint8_t *data, size_t len);
     void handleHello(uint32_t now);
     void handleAuth(uint32_t now);
     void handleEnrollment(uint32_t now);
@@ -212,7 +213,9 @@ class ProtocolEngine
     bool linkDropped_ = false;              // the current connection was dropped or disconnected: its frames are discarded
     TxnState fedTxnState_ = TxnState::NONE; // what LinkPolicy last heard of the transaction
     uint32_t fedTxnGeneration_ = 0;
-    // A READ_ERROR load is retried from poll(): first 1 s after it, each wait doubling up to 10 min.
+    bool selfTestOk_ = false;
+    // A READ_ERROR load or a failed first identity write is retried from poll(): first 1 s after it, each wait doubling
+    // up to 10 min.
     static constexpr uint32_t LOAD_RETRY_MIN_MS = 1000;
     static constexpr uint32_t LOAD_RETRY_MAX_MS = 600000;
     uint32_t loadRetryAtMs_ = 0;

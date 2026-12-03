@@ -142,8 +142,9 @@ ProtocolEngine::~ProtocolEngine()
 bool ProtocolEngine::begin()
 {
     healthy_ = false;
-    loadRetryAtMs_ = clock_.nowMs() + loadRetryDelayMs_; // when poll() retries a READ_ERROR below
-    if (!crypto::selfTest())
+    loadRetryAtMs_ = clock_.nowMs() + loadRetryDelayMs_; // when poll() retries a READ_ERROR or identity write below
+    selfTestOk_ = crypto::selfTest();
+    if (!selfTestOk_)
         return false;
     LoadStatus st = store_.load();
     if ((st != LoadStatus::OK && st != LoadStatus::MISSING) || !store_.available())
@@ -161,13 +162,16 @@ bool ProtocolEngine::begin()
 
 uint32_t ProtocolEngine::retryLoad(uint32_t now)
 {
-    // A failed read may be transient; CORRUPT and a newer format stay failed closed (no retry) until a factory reset.
-    if (healthy_ || store_.lastLoadStatus() != LoadStatus::READ_ERROR || EnrollmentStore::factoryResetLatched())
+    // A failed read or first identity write may be transient; CORRUPT and a newer format stay failed closed (no retry)
+    // until a factory reset.
+    const LoadStatus st = store_.lastLoadStatus();
+    const bool identityWriteFailed = st == LoadStatus::MISSING && selfTestOk_ && !store_.hasIdentity() && store_.available();
+    if (healthy_ || (st != LoadStatus::READ_ERROR && !identityWriteFailed) || EnrollmentStore::factoryResetLatched())
         return SignalPlayer::IDLE;
     if (Throttle::deadlinePassedAt(now, loadRetryAtMs_)) {
         loadRetryDelayMs_ = loadRetryDelayMs_ >= LOAD_RETRY_MAX_MS / 2 ? LOAD_RETRY_MAX_MS : loadRetryDelayMs_ * 2;
         if (begin())
-            LOG_INFO("KynoPlan GNSS: enrollment store readable again, module enabled");
+            LOG_INFO("KynoPlan GNSS: enrollment store %s, module enabled", identityWriteFailed ? "written" : "readable again");
     }
     return healthy_ ? SignalPlayer::IDLE : remainingUntil(now, loadRetryAtMs_);
 }
@@ -446,6 +450,7 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint
         crypto::secureWipe(&peer, sizeof(peer)); // the bond's IRK: LinkPolicy keeps the released copy only
         if (holdCommits(a) && txn_.established()) {
             arbiter_.claim();
+            signals_.cue(HapticCue::TICK); // 6.2 step 5, before the durable write holds the loop
             commitHold(now);
         } else {
             if (holdCancels(a) && txn_.active())
@@ -542,7 +547,7 @@ void ProtocolEngine::commitHold(uint32_t now)
     sendPlain();
 }
 
-uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
+uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIngressMs, bool judgeSilence)
 {
     applyFactoryReset();
     const uint32_t retryIn = retryLoad(now);
@@ -573,9 +578,14 @@ uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIng
         uint32_t r = remainingUntil(now, policy_.idleReleaseAtMs());
         next = r < next ? r : next;
     }
+    if (policy_.windowOpen()) { // the released IRK is wiped at the window's end, not at the next idle poll
+        uint32_t r = remainingUntil(now, policy_.windowUntilMs());
+        next = r < next ? r : next;
+    }
     if (live_ && stream_.running()) {
         const uint32_t mono = clock_.monotonicMs();
-        stream_.checkSilence(mono, availability());
+        if (judgeSilence)
+            stream_.checkSilence(mono, availability());
         handOffSample(false);
         stream_.dropExpired(mono); // still held back by the queue or the link: counted when it expires, not later
         uint32_t r = POLL_STREAMING_MS;
@@ -618,7 +628,7 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
     } else if (rx_.which_body == kynoplan_gnss_v1_Frame_secure_tag) {
         handleSecure(now);
     } else {
-        handlePlain(now);
+        handlePlain(now, data, len);
     }
     crypto::secureWipe(&rx_, sizeof(rx_));
 #if KYNOPLAN_GNSS_DIAG
@@ -630,7 +640,7 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
 }
 
 // 6.4.2: version (only GetCapabilities answers any version), then the body, then the 3.6 lengths, then the body's rules.
-void ProtocolEngine::handlePlain(uint32_t now)
+void ProtocolEngine::handlePlain(uint32_t now, const uint8_t *data, size_t len)
 {
     const uint32_t rid = rx_.request_id;
     const pb_size_t body = rx_.which_body;
@@ -649,7 +659,7 @@ void ProtocolEngine::handlePlain(uint32_t now)
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNSUPPORTED_MESSAGE);
         return;
     }
-    if (!frameFieldLengthsValid(rx_)) {
+    if (!frameFieldLengthsValid(rx_) || !frameLabelsExact(rx_, data, len)) {
         stage_ = RejectStage::FIELD_LENGTH;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
@@ -973,14 +983,14 @@ void ProtocolEngine::handleAuth(uint32_t now)
 {
     const uint32_t rid = rx_.request_id;
     const kynoplan_gnss_v1_ClientAuth &auth = rx_.body.client_auth;
+    if (auth.client_signature.size != SIGNATURE_BYTES) { // 6.4.2 step 6 (presence) before step 7 (availability)
+        stage_ = RejectStage::FIELD_LENGTH;
+        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
+        return;
+    }
     if (!acceptsAuthRequests()) {
         stage_ = RejectStage::AVAILABILITY;
         sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_UNAVAILABLE);
-        return;
-    }
-    if (auth.client_signature.size != SIGNATURE_BYTES) {
-        stage_ = RejectStage::FIELD_LENGTH;
-        sendError(rid, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         return;
     }
     // Nothing pending (never, or already expired and counted by expireTimers()) or another session_id (a replaced
