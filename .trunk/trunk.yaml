@@ -142,14 +142,39 @@ lint:
     - linters: [ALL]
       paths:
         - bin/**
-    # Vendored micro-ecc stays byte-identical to its pinned upstream commit (see VENDORED.txt).
-    - linters: [ALL]
+    # Vendored micro-ecc: upstream files kept byte-identical, except uECC.c.inc, which carries
+    # rfc6979-byte-order.patch; all sha256-pinned in its VENDORED.txt and checked by proto/regen.py.
+    # The contract schema vendored byte-identical to kynoplan-protocol contract-v1.0.2, and the nanopb output generated
+    # from it by proto/regen.py (see proto/VENDORED.txt); regen.py itself stays linted.
+    # Every enabled linter except the secret scanners (gitleaks, trufflehog), which keep scanning these paths.
+    - linters:
+        - ascii-dash
+        - too-many-defined
+        - node-id-format
+        - unity-exit
+        - unset-sentinel-millis
+        - checkov
+        - renovate
+        - prettier
+        - yamllint
+        - bandit
+        - trivy
+        - taplo
+        - ruff
+        - isort
+        - markdownlint
+        - oxipng
+        - svgo
+        - actionlint
+        - flake8
+        - hadolint
+        - shfmt
+        - shellcheck
+        - black
+        - git-diff-check
+        - clang-format
       paths:
         - src/modules/optional/KynoPlanGnss/third_party/**
-    # Contract schema vendored byte-identical to kynoplan-protocol contract-v1.0.2, and the nanopb output generated
-    # from it by proto/regen.py (see proto/VENDORED.txt). regen.py itself stays linted.
-    - linters: [ALL]
-      paths:
         - src/modules/optional/KynoPlanGnss/generated/**
         - src/modules/optional/KynoPlanGnss/proto/kynoplan_gnss.proto
         - src/modules/optional/KynoPlanGnss/proto/kynoplan_gnss.options

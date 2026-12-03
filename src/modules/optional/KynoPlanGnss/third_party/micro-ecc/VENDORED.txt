@@ -20,5 +20,17 @@ Patch (rfc6979-byte-order.patch, uECC_sign_deterministic only; fixes 1-2 are the
   3. Comment only: the function comment above uECC_sign_deterministic, which listed the two deviations fixed by 1-2,
      now says the function follows RFC 6979 3.2.
 
+Pins (checked by ../../proto/regen.py in both modes, so also in CI; every file here except VENDORED.txt and
+.clang-format must be pinned; a re-vendor re-applies the patch and updates these lines):
+  LICENSE.txt               sha256 ffd8b033d2df7568c25a98866bd92b1656f7da82d7f813c0b2eb85ec36611193
+  uECC.h                    sha256 a411babd2cba41d067bdb5e14bf7c838ade8f0fc360ad24dbd68a9f693d11ede
+  uECC_vli.h                sha256 a8ff7957855e6520674cad4bcaf8f3e752d40f6c3f7501915c3504c777be1e7a
+  types.h                   sha256 61bd255c0dca4c69dfc779cc5c1fe1cbff47039d4bb7f37578a88f63b7fca466
+  platform-specific.inc     sha256 af1ef1ccb0b253b5d20e6080678514782c562d5bf909ce9a67dde73e50da605a
+  curve-specific.inc        sha256 9e9d8d6771731dce2e084a4469d0dd2e9ac6245c8773766198a83f82d24b6313
+  asm_arm.inc               sha256 bd37042c9366ad2308c0b42bd997aa36fa04e5dd20a5f6997e807d021dbcd2f8
+  uECC.c.inc                sha256 3746d743d7552e4fcb32b06c743f02bd6c5ab96e9bac5773dd293619309ae3c2
+  rfc6979-byte-order.patch  sha256 bd851e172776c9fe47aa2f931c7bef66d5813a250a8ebbc56523fd84b2f6b3b5
+
 Host tests also compile uECC.c.inc a second time with uECC_WORD_SIZE 4 and no assembly
 (test/test_kynoplan_crypto/uecc_word32.cpp), unmodified, to cover the 32-bit word path the X1 uses.

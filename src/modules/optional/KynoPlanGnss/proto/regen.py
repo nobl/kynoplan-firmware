@@ -10,6 +10,8 @@ generates into a temporary directory and exits 1 if the committed files are stal
 
 With --vendored (for CI, where the protocol repo is absent) the tag check is replaced by the sha256 pins in
 VENDORED.txt: the vendored .proto/.options and test/support/KpProtocolVectorsV1.h must match them.
+Tag mode also runs the tag's own tools/export_c_v1_vectors.py --check on KpProtocolVectorsV1.h. Both modes check
+the micro-ecc sha256 pins in ../third_party/micro-ecc/VENDORED.txt.
 """
 
 import argparse
@@ -34,6 +36,10 @@ OUTPUTS = ("kynoplan_gnss.pb.h", "kynoplan_gnss.pb.c.inc")
 VENDORED_TXT = os.path.join(PROTO_DIR, "VENDORED.txt")
 VECTORS_HEADER = os.path.join(FIRMWARE_ROOT, "test", "support", "KpProtocolVectorsV1.h")
 PIN_LINE = re.compile(r"^\s+(\S+)\s+sha256 ([0-9a-f]{64})\s*$", re.MULTILINE)
+V1_EXPORTER = "tools/export_c_v1_vectors.py"
+V1_EXPORTER_DEPS = ("tools/export_c_protocol_vectors.py",)  # imported from its own directory
+MICRO_ECC_DIR = os.path.join(MODULE_DIR, "third_party", "micro-ecc")
+MICRO_ECC_UNPINNED = ("VENDORED.txt", ".clang-format")
 NANOPB_VERSION = "nanopb-0.4.9.3"
 NANOPB_PIN = (
     "https://github.com/nanopb/nanopb/archive/0.4.93.zip"  # platformio.ini lib_deps
@@ -64,20 +70,64 @@ def check_contract(repo, ref):
         with open(os.path.join(PROTO_DIR, name), "rb") as f:
             if f.read() != want:
                 fail(f"proto/{name} differs from {ref}:{CONTRACT_PATH}/{name}")
+    check_vectors_at_tag(repo, sha, ref)
 
 
-def check_vendored_pins():
-    with open(VENDORED_TXT, encoding="utf-8") as f:
+def check_vectors_at_tag(repo, sha, ref):
+    """Run the tag's own exporter with --check on the vendored vectors header (read from the tag, not the worktree)."""
+    git_dir = git(repo, "rev-parse", "--absolute-git-dir").strip()
+    with tempfile.TemporaryDirectory(prefix="kp-regen-") as tmp:
+        os.makedirs(os.path.join(tmp, "tools"))
+        for rel in (V1_EXPORTER, *V1_EXPORTER_DEPS):
+            with open(os.path.join(tmp, rel), "wb") as f:
+                f.write(git(repo, "show", f"{sha}:{rel}", binary=True))
+        # The exporter runs `git -C <its parent dir>`; GIT_DIR points that at the protocol repo.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env["GIT_DIR"] = git_dir
+        cmd = [
+            sys.executable,
+            "-I",
+            os.path.join(tmp, V1_EXPORTER),
+            VECTORS_HEADER,
+            "--ref",
+            ref,
+            "--check",
+        ]
+        r = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True)
+    out = (r.stdout + r.stderr).strip()
+    if r.returncode or not out.startswith("OK "):
+        fail(
+            f"{os.path.basename(VECTORS_HEADER)} does not match {ref}'s {V1_EXPORTER} --check (exit {r.returncode}): "
+            f"{out[-600:]}"
+        )
+
+
+def check_pins(manifest, files):
+    """files: {name: path}; every name needs a `<name>  sha256 <hex>` line in manifest that matches the file."""
+    with open(manifest, encoding="utf-8") as f:
         pins = dict(PIN_LINE.findall(f.read()))
-    files = {name: os.path.join(PROTO_DIR, name) for name in VENDORED}
-    files[os.path.basename(VECTORS_HEADER)] = VECTORS_HEADER
+    label = os.path.relpath(manifest, MODULE_DIR)
     for name, path in files.items():
         if name not in pins:
-            fail(f"VENDORED.txt pins no sha256 for {name}")
+            fail(f"{label} pins no sha256 for {name}")
         with open(path, "rb") as f:
             got = hashlib.sha256(f.read()).hexdigest()
         if got != pins[name]:
-            fail(f"{name} has sha256 {got}, VENDORED.txt pins {pins[name]}")
+            fail(f"{name} has sha256 {got}, {label} pins {pins[name]}")
+
+
+def check_vendored_pins():
+    files = {name: os.path.join(PROTO_DIR, name) for name in VENDORED}
+    files[os.path.basename(VECTORS_HEADER)] = VECTORS_HEADER
+    check_pins(VENDORED_TXT, files)
+
+
+def check_micro_ecc_pins():
+    names = sorted(set(os.listdir(MICRO_ECC_DIR)) - set(MICRO_ECC_UNPINNED))
+    check_pins(
+        os.path.join(MICRO_ECC_DIR, "VENDORED.txt"),
+        {name: os.path.join(MICRO_ECC_DIR, name) for name in names},
+    )
 
 
 def find_generator():
@@ -161,6 +211,7 @@ def main():
         check_vendored_pins()
     else:
         check_contract(args.protocol_repo, args.ref)
+    check_micro_ecc_pins()
     gen = find_generator()
     with tempfile.TemporaryDirectory() as tmp:
         texts = generate(gen, tmp)

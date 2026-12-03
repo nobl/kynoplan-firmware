@@ -1,8 +1,8 @@
 name: KynoPlan Verification
 
 # Fork-only gate for the KynoPlan Enhanced GNSS work: the whole native suite set (upstream's own sharded
-# runner, which includes the coverage-kynoplan shard), a strict KynoPlan suite check, and the X1 build (also with
-# KYNOPLAN_GNSS_DIAG=0) plus the vendored contract pin check.
+# runner, which includes the coverage-kynoplan and coverage-kynoplan-nodiag shards), a strict KynoPlan suite check,
+# and the X1 build (RAM/flash budget enforced; also built with KYNOPLAN_GNSS_DIAG=0) plus the vendored pin checks.
 # It deliberately does not call main_matrix.yml (the full hardware build matrix).
 
 on:
@@ -22,7 +22,12 @@ on:
       - "bin/run-tests.sh"
       - "bin/test-shards.py"
       - "bin/check-test-attribution.py"
+      - "bin/pio-test-isolate.sh"
+      - "bin/lib/**"
       - "bin/platformio-*.py"
+      - "bin/collect_sizes.py"
+      - "bin/size_report.py"
+      - "bin/kynoplan_size_budgets.json"
       - "version.properties"
       - ".github/actions/**"
       - ".github/workflows/test_native.yml"
@@ -43,7 +48,12 @@ on:
       - "bin/run-tests.sh"
       - "bin/test-shards.py"
       - "bin/check-test-attribution.py"
+      - "bin/pio-test-isolate.sh"
+      - "bin/lib/**"
       - "bin/platformio-*.py"
+      - "bin/collect_sizes.py"
+      - "bin/size_report.py"
+      - "bin/kynoplan_size_budgets.json"
       - "version.properties"
       - ".github/actions/**"
       - ".github/workflows/test_native.yml"
@@ -83,6 +93,27 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Every test/test_kynoplan_* suite is in both KynoPlan test_filters
+        # The filters are hand-maintained; a suite missing from them runs only unflagged (one not-linked case).
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import configparser, os, sys
+
+          ini = configparser.ConfigParser(interpolation=None, strict=False)
+          ini.read("variants/native/portduino/platformio.ini")
+          dirs = sorted(d for d in os.listdir("test") if d.startswith("test_kynoplan_") and os.path.isdir(os.path.join("test", d)))
+          errors = [] if dirs else ["no test/test_kynoplan_* directory found; nothing to verify is a failure"]
+          for env in ("coverage-kynoplan", "coverage-kynoplan-nodiag"):
+              listed = set(ini.get(f"env:{env}", "test_filter", fallback="").split())
+              errors += [f"test/{d} is missing from the [env:{env}] test_filter" for d in dirs if d not in listed]
+          if errors:
+              for e in errors:
+                  print(f"::error title=KynoPlan test_filter::{e}")
+              sys.exit(1)
+          print(f"{len(dirs)} test/test_kynoplan_* suite(s), all listed in both KynoPlan test_filters")
+          PY
+
       - name: Report name
         id: version
         run: echo "long=$(./bin/buildinfo.py long)" >> "$GITHUB_OUTPUT"
@@ -92,7 +123,7 @@ jobs:
         with:
           name: platformio-test-report-${{ steps.version.outputs.long }}
 
-      - name: Every coverage-kynoplan suite ran, nothing failed, nothing was skipped
+      - name: Every coverage-kynoplan(-nodiag) suite ran, nothing failed, nothing was skipped
         env:
           NATIVE_RESULT: ${{ needs.native.result }}
         run: |
@@ -102,14 +133,16 @@ jobs:
 
           ini = configparser.ConfigParser(interpolation=None, strict=False)
           ini.read("variants/native/portduino/platformio.ini")
-          expected = ini.get("env:coverage-kynoplan", "test_filter", fallback="").split()
+          envs = ("coverage-kynoplan", "coverage-kynoplan-nodiag")
+          expected = {env: ini.get(f"env:{env}", "test_filter", fallback="").split() for env in envs}
           errors = []
-          if not expected:
-              errors.append("no test_filter for [env:coverage-kynoplan]; nothing to verify is a failure")
+          for env in envs:
+              if not expected[env]:
+                  errors.append(f"no test_filter for [env:{env}]; nothing to verify is a failure")
           if os.environ["NATIVE_RESULT"] != "success":
               errors.append(f"native workflow result is {os.environ['NATIVE_RESULT']!r}, not 'success'")
 
-          seen, cases, skipped = {}, 0, 0
+          seen, cases, skipped = {env: {} for env in envs}, 0, 0
           for suite in ET.parse("testreport.xml").getroot().iter("testsuite"):
               n = int(suite.get("tests", "0"))
               if n == 0:
@@ -125,19 +158,21 @@ jobs:
               if skip:
                   errors.append(f"{name}: {skip} skipped (a skipped case is not verification)")
               env, _, base = name.partition(":")
-              if env == "coverage-kynoplan":
-                  seen[base] = seen.get(base, 0) + n
+              if env in seen:
+                  seen[env][base] = seen[env].get(base, 0) + n
 
-          for s in expected:
-              if seen.get(s, 0) == 0:
-                  errors.append(f"coverage-kynoplan:{s} produced no test cases (missing or did not run)")
+          for env in envs:
+              for s in expected[env]:
+                  if seen[env].get(s, 0) == 0:
+                      errors.append(f"{env}:{s} produced no test cases (missing or did not run)")
 
-          print(f"{cases} case(s) across the report; coverage-kynoplan: {len(seen)}/{len(expected)} suites with cases; {skipped} skipped")
+          counts = "; ".join(f"{env}: {len(seen[env])}/{len(expected[env])} suites with cases" for env in envs)
+          print(f"{cases} case(s) across the report; {counts}; {skipped} skipped")
           if errors:
               for e in errors:
                   print(f"::error title=KynoPlan suites::{e}")
               sys.exit(1)
-          print("RESULT: GREEN - every coverage-kynoplan suite ran; no failure or skip anywhere in the native report.")
+          print("RESULT: GREEN - every coverage-kynoplan(-nodiag) suite ran; no failure or skip anywhere in the native report.")
           PY
 
   x1-build:
@@ -172,6 +207,14 @@ jobs:
             grep "nrf52_warm_region" build.log | tail -1 || true
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: ${{ env.X1_ENV }} RAM/flash budget (bin/kynoplan_size_budgets.json)
+        # Fails closed: no manifest, no ram_bytes/flash_bytes or a value over budget exits 1 (--enforce-budgets).
+        run: |
+          set -euo pipefail
+          python3 bin/collect_sizes.py ".pio/build/$X1_ENV" x1-sizes.json
+          python3 bin/size_report.py x1-sizes.json --budgets bin/kynoplan_size_budgets.json --enforce-budgets \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Build ${{ env.X1_ENV }} with KYNOPLAN_GNSS_DIAG=0 (release configuration)
         env:
           PLATFORMIO_BUILD_DIR: ${{ github.workspace }}/.pio/build-diag0
@@ -198,7 +241,7 @@ jobs:
             grep -E "^(RAM|Flash):" build-diag0.log || true
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: KynoPlan contract pins and nanopb output (regen.py --check --vendored)
+      - name: KynoPlan contract and micro-ecc pins, nanopb output (regen.py --check --vendored)
         # Needs the Nanopb generator the build put in .pio/libdeps; the tag comparison stays local (no protocol repo here).
         run: python3 src/modules/optional/KynoPlanGnss/proto/regen.py --check --vendored
 

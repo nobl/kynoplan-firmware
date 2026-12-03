@@ -1,0 +1,16 @@
+{
+  "_comment": [
+    "KynoPlan X1 static-size budgets, enforced by the x1-build job of .github/workflows/kynoplan_verify.yml",
+    "via: bin/size_report.py <sizes.json> --budgets bin/kynoplan_size_budgets.json --enforce-budgets",
+    "Same schema and metrics as bin/ram_budgets.json. Kept out of that file on purpose: its size-budget-gate",
+    "in main_matrix.yml fails closed on a budgeted env its build did not produce, and pull-request runs build",
+    "only the board_level = pr subset, which does not include seeed_mesh_tracker_X1.",
+    "",
+    "Limits are about 3 percent above the DIAG=1 image (the larger one; the DIAG=0 build is not gated).",
+    "Raise them deliberately, in the change that needs the headroom, and say why in its description."
+  ],
+  "seeed_mesh_tracker_X1": {
+    "ram_bytes": 89000,
+    "flash_bytes": 583500
+  }
+}
