@@ -271,7 +271,7 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanB
             }
         } else if (ev == KynoplanBleLinkEvent::DISCONNECTED) {
             physUp = false;
-            closesOwed++; // onDisconnect's close(), queued to the lower-priority callback task, is still to come
+            closesOwed++; // the link's close() is still to come: in order on the BLE task, or late from onDisconnect
         }
         e.conn = connGen.load();
         queueLinkEvent(e);

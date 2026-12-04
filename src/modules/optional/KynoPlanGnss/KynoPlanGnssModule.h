@@ -200,7 +200,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     LinkEventRecord linkEvents[LINK_EVENT_SLOTS] = {};
     size_t linkEventCount = 0;
     uint16_t liveHandle = 0;          // under linkLock: the live connection's handle (valid while physUp)
-    uint32_t closesOwed = 0;          // under linkLock: DISCONNECTEDs whose onDisconnect close() has not arrived
+    uint32_t closesOwed = 0;          // under linkLock: DISCONNECTEDs whose close() has not arrived
     std::atomic<bool> physUp{false};  // between CONNECTED and DISCONNECTED
     std::atomic<uint32_t> linkGen{0}; // bumped on every link event: ends sessions (SPEC 5)
     std::atomic<uint32_t> connGen{0}; // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)

@@ -123,14 +123,15 @@ extern "C" void kpProbeModuleRunOnce() __asm__("_ZN18KynoPlanGnssModule7runOnceE
 static constexpr int PHONE_QUEUE_SLOTS = 8; // MeshService's toPhoneQueue capacity in this suite
 static constexpr uint32_t T0 = 1000000;
 
-/// A BLE (or serial) PhoneAPI whose link never drops by itself.
+/// A BLE (or serial) PhoneAPI whose link drops only when a case clears linkUp (what checkIsConnected() reports).
 class TestPhone : public PhoneAPI
 {
   public:
     explicit TestPhone(bool ble = true) { api_type = ble ? TYPE_BLE : TYPE_SERIAL; }
+    bool linkUp = true;
 
   protected:
-    bool checkIsConnected() override { return true; }
+    bool checkIsConnected() override { return linkUp; }
 };
 
 typedef std::vector<uint8_t> Bytes;
@@ -375,12 +376,12 @@ static void physicalConnectFrom(uint8_t addrTag)
     kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED, &peer);
 }
 
-/// A physical disconnect in device order: the BLE task's DISCONNECTED, then onDisconnect's PhoneAPI close() on the
-/// callback task.
+/// A physical disconnect in device order, through the production entry points: the BLE task's DISCONNECTED (with its
+/// in-order PhoneAPI close()), then Bluefruit's onDisconnect on the callback task.
 static void physicalDisconnect()
 {
-    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED);
-    ble->close();
+    kynoplanGnssOnBleDisconnected(ble);
+    kynoplanGnssCloseForDisconnectCallback(ble);
 }
 
 /// One FromRadio read up to and including the next port-300 frame (true), or up to an empty read (false).
@@ -498,6 +499,7 @@ void setUp(void)
     kpModule = new KynoPlanGnssModule(*storage);
     TEST_ASSERT_TRUE_MESSAGE(kpModule->start(), "the module must start healthy");
     routingModuleLast();
+    kynoplanGnssResetBleClosesForTest(); // process-wide: a case may leave a DISCONNECTED without its onDisconnect
     ble = new TestPhone(true);
     physicalConnect();
     connectPhone(*ble);
@@ -1589,6 +1591,92 @@ void test_late_close_of_an_earlier_link_never_ends_the_newer_one(void)
     physicalDisconnect();
     writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 85))));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, kpModule->linkDownDropsForTest(), "control: a disconnect in order ends it");
+}
+
+/// What the phone of a live link gets: a mesh packet, the QueueStatus of a port-300 request and the module's answer.
+static void expectTheLinkDelivers(PacketId meshId, uint32_t requestId, const char *why)
+{
+    queueStatuses.clear();
+    kynoFrames.clear();
+    meshFrames.clear();
+    pipelineService->sendToPhone(meshPacketForPhone(meshId));
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, requestId))));
+    runModule();
+    pump(*ble);
+    TEST_ASSERT_TRUE_MESSAGE(ble->isConnected(), why);
+    TEST_ASSERT_EQUAL_MESSAGE(1, meshFrames.size(), why);
+    TEST_ASSERT_EQUAL_HEX32(meshId, meshFrames[0].id);
+    TEST_ASSERT_EQUAL_MESSAGE(1, queueStatuses.size(), why);
+    TEST_ASSERT_EQUAL_MESSAGE(1, kynoFrames.size(), why);
+    const kynoplan_gnss_v1_Frame answer = decode(kynoFrames.front());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, answer.which_body);
+    TEST_ASSERT_EQUAL_UINT32(requestId, answer.request_id);
+}
+
+// RISK-403 part 2 / TEST-401: the late onDisconnect close() also reset the BLE PhoneAPI itself (state, FromRadio and
+// side-queue pull), so the newer link's phone heard nothing. Under test: kynoplanGnssOnBleDisconnected() closes the
+// PhoneAPI in order on the BLE task, and kynoplanGnssCloseForDisconnectCallback() (Bluefruit's onDisconnect) closes
+// only when that did not happen. Order: DISCONNECTED, CONNECTED, the new link's want_config, then the old link's
+// callback. Kills a callback that closes again (the stock path) and an in-order path that leaves the close to it.
+// Controls: the in-order close ends the current link at once, a callback without one still closes (stock
+// fallback), and a ToRadio disconnect of the newer link still ends it (no close count left owed in the module).
+void test_late_disconnect_callback_leaves_the_newer_link_delivering(void)
+{
+    runModule();
+    kynoplanGnssOnBleDisconnected(ble); // A
+    TEST_ASSERT_FALSE_MESSAGE(ble->isConnected(), "control: the in-order close ends the current link");
+    queueStatuses.clear();
+    pump(*ble);
+    TEST_ASSERT_EQUAL_MESSAGE(0, meshFrames.size() + kynoFrames.size() + queueStatuses.size(), "a closed link reads nothing");
+    physicalConnect(); // B
+    connectPhone(*ble);
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssCloseForDisconnectCallback(ble), "A's late callback closed again");
+    expectTheLinkDelivers(0x5200, 91, "B silenced by A's late close");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->linkDownDropsForTest());
+
+    disconnectPhone(*ble);
+    writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 92))));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "control: B's ToRadio disconnect ends it");
+
+    // Control: a DISCONNECTED that made no in-order close (no PhoneAPI then) leaves the close to the callback.
+    connectPhone(*ble);
+    kynoplanGnssOnBleDisconnected(nullptr);
+    TEST_ASSERT_TRUE(ble->isConnected());
+    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssCloseForDisconnectCallback(ble), "control: the stock close as the fallback");
+    TEST_ASSERT_FALSE(ble->isConnected());
+}
+
+// RISK-403 part 2 (R2 residual): PhoneAPI::checkConnectionTimeout() (main loop, on a FromNum notify) closes once the
+// link is gone, before Bluefruit's onDisconnect. With the close only in onDisconnect, that timeout close used up the
+// module's owed close, so the later one ended a newer link. Under test: both orders of the timeout close around the
+// in-order close, then the newer link's want_config and the old link's late callback; the newer link keeps delivering
+// and its KynoPlan frames are answered. Kills a close left to onDisconnect.
+void test_connection_timeout_then_late_callback_leaves_the_newer_link_delivering(void)
+{
+    runModule();
+    kynoplanGnssOnBleDisconnected(ble); // A, closed in order
+    ble->linkUp = false;
+    pipelineService->sendToPhone(meshPacketForPhone(0x5300));
+    pipelineService->loop(); // the main loop's FromNum notify: a closed PhoneAPI no longer observes it
+    physicalConnect();       // B
+    ble->linkUp = true;
+    connectPhone(*ble);
+    kynoplanGnssCloseForDisconnectCallback(ble); // A's, late
+    expectTheLinkDelivers(0x5301, 93, "B silenced after A's timeout and late close");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->linkDownDropsForTest());
+
+    // The timeout close first (the link freed before the BLE task's DISCONNECTED reached the hook), then the rest.
+    ble->linkUp = false;
+    pipelineService->sendToPhone(meshPacketForPhone(0x5302));
+    pipelineService->loop(); // onNotify() -> checkConnectionTimeout() -> close()
+    TEST_ASSERT_FALSE_MESSAGE(ble->isConnected(), "the timeout close ends the dead link");
+    kynoplanGnssOnBleDisconnected(ble); // B
+    physicalConnect();                  // C
+    ble->linkUp = true;
+    connectPhone(*ble);
+    kynoplanGnssCloseForDisconnectCallback(ble); // B's, late
+    expectTheLinkDelivers(0x5303, 94, "C silenced after B's timeout and late close");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->linkDownDropsForTest());
 }
 
 static void startLogCapture();
@@ -3453,6 +3541,8 @@ void setup()
     RUN_TEST(test_toradio_disconnect_then_hold_releases_the_link);
     RUN_TEST(test_coalesced_link_events_reach_the_engine_in_order);
     RUN_TEST(test_late_close_of_an_earlier_link_never_ends_the_newer_one);
+    RUN_TEST(test_late_disconnect_callback_leaves_the_newer_link_delivering);
+    RUN_TEST(test_connection_timeout_then_late_callback_leaves_the_newer_link_delivering);
     RUN_TEST(test_drop_reads_the_disconnect_result);
     RUN_TEST(test_peer_address_comes_from_the_connected_event);
     RUN_TEST(test_drop_never_targets_a_connection_newer_than_the_decision);

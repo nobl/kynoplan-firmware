@@ -191,12 +191,18 @@ void onConnect(uint16_t conn_handle)
 void onDisconnect(uint16_t conn_handle, uint8_t reason)
 {
     LOG_INFO("BLE Disconnected, reason = 0x%x", reason);
+#if defined(KYNOPLAN_GNSS_STREAM)
+    // Usually closed in order on the BLE task already; a newer link's session and ToRadio filter are then left alone.
+    if (kynoplanGnssCloseForDisconnectCallback(bluetoothPhoneAPI))
+        memset(lastToRadio, 0, sizeof(lastToRadio));
+#else
     if (bluetoothPhoneAPI) {
         bluetoothPhoneAPI->close();
     }
 
     // Clear the last ToRadio packet buffer to avoid rejecting first packet from new connection
     memset(lastToRadio, 0, sizeof(lastToRadio));
+#endif
 
     // Notify UI (or any other interested firmware components)
     meshtastic::BluetoothStatus newStatus(meshtastic::BluetoothStatus::ConnectionState::DISCONNECTED);
@@ -226,7 +232,8 @@ static void onKynoplanBleEvent(ble_evt_t *evt)
         kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED, &peer);
     } else if (evt->header.evt_id == BLE_GAP_EVT_DISCONNECTED && gap.conn_handle == kynoplanConnHandle) {
         kynoplanConnHandle = BLE_CONN_HANDLE_INVALID;
-        kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::DISCONNECTED);
+        kynoplanGnssOnBleDisconnected(bluetoothPhoneAPI);
+        memset(lastToRadio, 0, sizeof(lastToRadio));
     }
 }
 #endif

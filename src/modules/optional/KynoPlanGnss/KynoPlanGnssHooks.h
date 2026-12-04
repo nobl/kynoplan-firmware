@@ -43,6 +43,14 @@ void kynoplanGnssSetLinkTap(KynoplanLinkFn fn);
 // Any task (BLE task, main loop): the sink queues the event under a short lock and wakes the module.
 void kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer = nullptr);
 
+class PhoneAPI;
+// NRF52Bluetooth, BLE task, at the peripheral link's DISCONNECTED: DISCONNECTED, then api's close(), in order with the
+// next link's events, so onDisconnect's close() (callback task, possibly after the next want_config) is not needed.
+void kynoplanGnssOnBleDisconnected(PhoneAPI *api);
+// NRF52Bluetooth onDisconnect, callback task: closes api only if kynoplanGnssOnBleDisconnected() has not; true if it did.
+bool kynoplanGnssCloseForDisconnectCallback(PhoneAPI *api);
+void kynoplanGnssResetBleClosesForTest();
+
 // MeshService::handleToRadio(), BLE PhoneAPI task: the payload of a port-300 packet it accepted (SPEC 3.4), at ingress,
 // before any routing, so the module stamps it with the link generation it arrived on. The sink copies only.
 using KynoplanClientFrameFn = void (*)(const uint8_t *data, size_t len);
