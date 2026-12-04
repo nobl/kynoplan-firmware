@@ -15,7 +15,9 @@
 //     ButtonThread::runOnce() button hook (src/input/ButtonThread.cpp);
 //     the Router's port-300 ingress gate (src/mesh/Router.cpp). CONNECTED (with the peer address) and DISCONNECTED come
 //     from NRF52Bluetooth.cpp's BLE-task event callback, which native builds do not compile: the suite reports them
-//     through kynoplanGnssOnBleLinkEvent() as that callback does, a physical disconnect followed by onDisconnect's close().
+//     through kynoplanGnssOnBleLinkEvent() as that callback does. A physical disconnect goes through the same hooks the
+//     device calls: kynoplanGnssOnBleDisconnected() (BLE task: DISCONNECTED, then the PhoneAPI close() in order) and
+//     kynoplanGnssCloseForDisconnectCallback() (Bluefruit's onDisconnect, callback task: closes only if that did not).
 //   - The suite's module order is production's (Modules.cpp: the optional modules, RoutingModule last).
 //
 // Why (kynoplan-protocol tag contract-v1.0; firmware module design 1.2, 2.4, 3 row S6, 4):
