@@ -1,6 +1,6 @@
 // Unit tests for the KynoPlan GNSS contract v1.1 receiver accuracy estimates (h_accuracy_dm = 19, v_accuracy_dm = 20):
 // gstEstimate() and the GST matching and bounded GST wait of NmeaEpochAssembler (NmeaEpochAssembler.cpp), the field
-// gating in Stream::onEpoch() (Stream.cpp), the available_fields overload of fillCapabilities() (ProtocolEngine.cpp)
+// gating in Stream::onEpoch() (Stream.cpp), the available_fields argument of fillCapabilities() (ProtocolEngine.cpp)
 // and the receiver command sequence of ReceiverGst.h, against the sample_accuracy.json tables of
 // test/support/KpProtocolVectorsV1.h (V1_ACC_*, exported from the contract v1.1 draft; regenerate, never edit).
 //
@@ -643,9 +643,6 @@ static void test_fixture_capabilities_2047_with_gst_511_without_byteExact(void)
         TEST_ASSERT_TRUE_MESSAGE(encodeFrame(f, buf, sizeof(buf), len), r.name);
         TEST_ASSERT_TRUE_MESSAGE(sameBytes(buf, len, r.responseFrame), r.name);
     }
-    kynoplan_gnss_v1_Capabilities c;
-    fillCapabilities(AVAILABLE, c); // the v1.0 entry point keeps 511
-    TEST_ASSERT_EQUAL_UINT32(511, c.available_fields);
 }
 
 static void test_fixture_size_budget_rows_encode_and_fit(void)

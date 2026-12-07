@@ -22,9 +22,7 @@
 namespace kynoplan
 {
 
-// 4.3 X1 Capabilities for the given availability.
-void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &out);
-// The same with available_fields = availableFields (4.3 v1.1: 2047 while the receiver accepted GST, else 511).
+// 4.3 X1 Capabilities; available_fields is 2047 while the receiver accepted GST, else 511 (v1.1).
 void fillCapabilities(Availability availability, uint32_t availableFields, kynoplan_gnss_v1_Capabilities &out);
 
 // SPEC 3.6-3.8, 4-9, 12 on the main loop: pre-session requests, the BLE enrollment with its HOLD, the handshake, one

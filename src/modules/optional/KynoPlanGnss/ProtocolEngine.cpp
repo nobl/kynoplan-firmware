@@ -106,11 +106,6 @@ bool isClientBody(pb_size_t body)
 }
 } // namespace
 
-void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &c)
-{
-    fillCapabilities(availability, AVAILABLE_FIELDS, c);
-}
-
 void fillCapabilities(Availability availability, uint32_t availableFields, kynoplan_gnss_v1_Capabilities &c)
 {
     c = kynoplan_gnss_v1_Capabilities_init_zero;

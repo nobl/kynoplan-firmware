@@ -100,7 +100,7 @@
 
 // Mangled names of kynoplan::fillCapabilities() (ProtocolEngine.cpp) and kynoplan::deriveSessionKeys() (Handshake.cpp).
 extern "C" void kpProbeFillCapabilities() __asm__(
-    "_ZN8kynoplan16fillCapabilitiesE30_kynoplan_gnss_v1_AvailabilityR30_kynoplan_gnss_v1_Capabilities") __attribute__((weak));
+    "_ZN8kynoplan16fillCapabilitiesE30_kynoplan_gnss_v1_AvailabilityjR30_kynoplan_gnss_v1_Capabilities") __attribute__((weak));
 extern "C" void kpProbeDeriveSessionKeys() __asm__("_ZN8kynoplan17deriveSessionKeysEPKhS1_S1_S1_PhS2_") __attribute__((weak));
 
 #if defined(KYNOPLAN_GNSS_STREAM)
