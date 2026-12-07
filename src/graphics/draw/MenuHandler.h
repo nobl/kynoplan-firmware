@@ -31,6 +31,8 @@ class menuHandler
         CompassPointNorthMenu,
         ResetNodeDbMenu,
         BuzzerModeMenuPicker,
+        NotificationsMenu,
+        VibrationMenu,
         MuiPicker,
         BrightnessPicker,
         RebootMenu,
@@ -65,6 +67,7 @@ class menuHandler
         DisplayUnits,
         MessageBubblesMenu,
         ThemeMenu,
+        KeyboardBacklightMenu,
         HamModeConfirm,
         LicensedToNormalConfirm,
         NodeInfoChannelMenu,
@@ -111,6 +114,8 @@ class menuHandler
     static void GPSUpdateIntervalMenu();
     static void GPSPositionBroadcastMenu();
     static void BuzzerModeMenu();
+    static void notificationsMenu();
+    static void vibrationMenu();
     static void switchToMUIMenu();
     static void nodeListMenu();
     static void radarBearingsMenu();
@@ -141,6 +146,7 @@ class menuHandler
     static void displayUnitsMenu();
     static void messageBubblesMenu();
     static void themeMenu();
+    static void keyboardBacklightMenu();
     static void textMessageMenu();
     static void hamModeConfirmMenu();
     static void licensedToNormalConfirmMenu();

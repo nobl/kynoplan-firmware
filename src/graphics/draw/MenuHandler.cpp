@@ -23,6 +23,7 @@
 #include "graphics/draw/UIRenderer.h"
 #include "input/RotaryEncoderInterruptImpl1.h"
 #include "input/UpDownInterruptImpl1.h"
+#include "input/cardKbI2cImpl.h"
 #include "main.h"
 #include "mesh/Default.h"
 #if HAS_LORA_FEM
@@ -1477,7 +1478,7 @@ void menuHandler::systemBaseMenu()
     bannerOptions.optionsEnumPtr = optionsEnumArray;
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == Notifications) {
-            menuHandler::menuQueue = menuHandler::BuzzerModeMenuPicker;
+            menuHandler::menuQueue = menuHandler::NotificationsMenu;
             screen->runNow();
         } else if (selected == ScreenOptions) {
             menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
@@ -2481,6 +2482,110 @@ void menuHandler::bluetoothToggleMenu()
     screen->showOverlayBanner(bannerOptions);
 }
 
+static bool hasVibrationMotor()
+{
+#if defined(PIN_VIBRATION) || defined(HAS_DRV2605) || defined(UNPHONE)
+    return true;
+#else
+    return moduleConfig.external_notification.output_vibra != 0;
+#endif
+}
+
+void menuHandler::notificationsMenu()
+{
+    enum optionsNumbers { Back, Sounds, Vibration, enumEnd };
+    static const char *optionsArray[enumEnd] = {"Back"};
+    static int optionsEnumArray[enumEnd] = {Back};
+    int options = 1;
+
+    optionsArray[options] = "Sounds";
+    optionsEnumArray[options++] = Sounds;
+
+    if (hasVibrationMotor()) {
+        optionsArray[options] = "Vibration";
+        optionsEnumArray[options++] = Vibration;
+    }
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Notifications";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsEnumPtr = optionsEnumArray;
+    bannerOptions.optionsCount = options;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Sounds) {
+            menuQueue = BuzzerModeMenuPicker;
+            screen->runNow();
+        } else if (selected == Vibration) {
+            menuQueue = VibrationMenu;
+            screen->runNow();
+        } else if (selected == Back) {
+            menuQueue = SystemBaseMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::vibrationMenu()
+{
+    enum optionsNumbers { Back, AlertMessage, AlertBell, enumEnd };
+    static const char *optionsArray[enumEnd] = {"Back"};
+    static int optionsEnumArray[enumEnd] = {Back};
+    const auto &extNotify = moduleConfig.external_notification;
+    int options = 1;
+
+    optionsArray[options] = extNotify.alert_message_vibra ? "Message: On" : "Message: Off";
+    optionsEnumArray[options++] = AlertMessage;
+
+    optionsArray[options] = extNotify.alert_bell_vibra ? "Bell: On" : "Bell: Off";
+    optionsEnumArray[options++] = AlertBell;
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Vibration";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsEnumPtr = optionsEnumArray;
+    bannerOptions.optionsCount = options;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Back) {
+            menuQueue = NotificationsMenu;
+            screen->runNow();
+            return;
+        }
+        auto &extNotify = moduleConfig.external_notification;
+        if (selected == AlertMessage)
+            extNotify.alert_message_vibra = !extNotify.alert_message_vibra;
+        else if (selected == AlertBell)
+            extNotify.alert_bell_vibra = !extNotify.alert_bell_vibra;
+        else
+            return;
+
+        const bool vibraOn = extNotify.alert_message_vibra || extNotify.alert_bell_vibra;
+        if (!vibraOn && externalNotificationModule && externalNotificationModule->getExternal(1))
+            externalNotificationModule->setExternalState(1, false);
+
+        bool needsReboot = false;
+        if (vibraOn && !extNotify.enabled) {
+            extNotify.enabled = true;
+            needsReboot = true;
+        }
+#ifdef PIN_VIBRATION
+        if (vibraOn && !extNotify.output_vibra) {
+            extNotify.output_vibra = PIN_VIBRATION;
+            needsReboot = true;
+        }
+#endif
+        service->reloadConfig(SEGMENT_MODULECONFIG);
+        if (needsReboot) {
+            rebootAtMsec = Time::timerEndsAtMillis(DEFAULT_REBOOT_SECONDS * 1000);
+            return;
+        }
+        menuQueue = VibrationMenu; // reopen so the new state is shown
+        screen->runNow();
+    };
+    bannerOptions.InitialSelected = 0;
+    screen->showOverlayBanner(bannerOptions);
+}
+
 void menuHandler::BuzzerModeMenu()
 {
     static const char *optionsArray[] = {"All Enabled", "All Disabled", "Notifications", "System Only", "DMs Only"};
@@ -2959,9 +3064,9 @@ void menuHandler::screenOptionsMenu()
     bool hasSupportBrightness = false;
 #endif
 
-    enum optionsNumbers { Back, Brightness, FrameToggles, DisplayUnits, MessageBubbles, Theme };
-    static const char *optionsArray[7] = {"Back"};
-    static int optionsEnumArray[7] = {Back};
+    enum optionsNumbers { Back, Brightness, FrameToggles, DisplayUnits, MessageBubbles, Theme, KeyboardLight };
+    static const char *optionsArray[8] = {"Back"};
+    static int optionsEnumArray[8] = {Back};
     int options = 1;
 
     // Only show brightness for B&W displays
@@ -2984,6 +3089,11 @@ void menuHandler::screenOptionsMenu()
     optionsEnumArray[options++] = Theme;
 #endif
 
+    if (cardKbI2cImpl && cardKbI2cImpl->hasKeyboardLight()) {
+        optionsArray[options] = "Keyboard Light";
+        optionsEnumArray[options++] = KeyboardLight;
+    }
+
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Display Options";
     bannerOptions.optionsArrayPtr = optionsArray;
@@ -3005,10 +3115,51 @@ void menuHandler::screenOptionsMenu()
         } else if (selected == Theme) {
             menuHandler::menuQueue = menuHandler::ThemeMenu;
             screen->runNow();
+        } else if (selected == KeyboardLight) {
+            menuHandler::menuQueue = menuHandler::KeyboardBacklightMenu;
+            screen->runNow();
         } else {
             menuQueue = SystemBaseMenu;
             screen->runNow();
         }
+    };
+    screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::keyboardBacklightMenu()
+{
+    enum optionsNumbers { Back, Off, On, WhileTyping };
+    static const char *optionsArray[] = {"Back", "Off", "On", "While Typing"};
+    static int optionsEnumArray[] = {Back, Off, On, WhileTyping};
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Keyboard Light";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 4;
+    bannerOptions.optionsEnumPtr = optionsEnumArray;
+    switch (uiconfig.keyboard_backlight) {
+    case meshtastic_DeviceUIConfig_KeyboardBacklightMode_ON:
+        bannerOptions.InitialSelected = On;
+        break;
+    case meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING:
+        bannerOptions.InitialSelected = WhileTyping;
+        break;
+    default:
+        bannerOptions.InitialSelected = Off;
+        break;
+    }
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Back) {
+            menuQueue = ScreenOptionsMenu;
+            screen->runNow();
+            return;
+        }
+        uiconfig.keyboard_backlight = (selected == On)            ? meshtastic_DeviceUIConfig_KeyboardBacklightMode_ON
+                                      : (selected == WhileTyping) ? meshtastic_DeviceUIConfig_KeyboardBacklightMode_WHILE_TYPING
+                                                                  : meshtastic_DeviceUIConfig_KeyboardBacklightMode_OFF;
+        saveUIConfig();
+        if (cardKbI2cImpl) // apply now rather than at the keyboard's next poll
+            cardKbI2cImpl->setIntervalFromNow(0);
     };
     screen->showOverlayBanner(bannerOptions);
 }
@@ -3464,6 +3615,12 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case BuzzerModeMenuPicker:
         BuzzerModeMenu();
         break;
+    case NotificationsMenu:
+        notificationsMenu();
+        break;
+    case VibrationMenu:
+        vibrationMenu();
+        break;
     case MuiPicker:
         switchToMUIMenu();
         break;
@@ -3568,6 +3725,9 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case ThemeMenu:
         break;
 #endif
+    case KeyboardBacklightMenu:
+        keyboardBacklightMenu();
+        break;
     case HamModeConfirm:
         hamModeConfirmMenu();
         break;
