@@ -4,6 +4,9 @@
 #include "mesh/RadioInterface.h"
 #include "mesh/Throttle.h"
 #include <Arduino.h>
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/LedHeartbeat.h"
+#endif
 
 /*
 StatusLEDModule manages the device's status LEDs, updating their states based on power and Bluetooth status.
@@ -156,13 +159,27 @@ int32_t StatusLEDModule::runOnce()
     }
 #else
     if (power_state != charging && power_state != charged && !doing_fast_blink && !config.device.led_heartbeat_disabled) {
-        if (CHARGE_LED_state == LED_STATE_ON) {
-            CHARGE_LED_state = LED_STATE_OFF;
-            my_interval = 999;
+#if defined(KYNOPLAN_GNSS_STREAM)
+        if (power_state == discharging) { // critical keeps the stock red heartbeat
+            const kynoplan::LedStep s = kynoplan::ledHeartbeat.step(millis());
+            CHARGE_LED_state = s.on;
+            my_interval = s.nextInMs;
         } else {
-            CHARGE_LED_state = LED_STATE_ON;
-            my_interval = 1;
+#endif
+            if (CHARGE_LED_state == LED_STATE_ON) {
+                CHARGE_LED_state = LED_STATE_OFF;
+                my_interval = 999;
+            } else {
+                CHARGE_LED_state = LED_STATE_ON;
+                my_interval = 1;
+            }
+#if defined(KYNOPLAN_GNSS_STREAM)
         }
+#endif
+    } else {
+#if defined(KYNOPLAN_GNSS_STREAM)
+        kynoplan::ledHeartbeat.restart();
+#endif
     }
 #endif
 #ifdef LED_PAIRING

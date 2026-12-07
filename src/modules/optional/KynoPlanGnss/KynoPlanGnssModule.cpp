@@ -7,6 +7,7 @@
 #include "KpCrypto.h"
 #include "KpCryptoBackend.h"
 #include "KynoPlanGnssPort.h"
+#include "LedHeartbeat.h"
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "Router.h"
@@ -689,8 +690,11 @@ void KynoPlanGnssModule::onDrainEnd(uint32_t monotonicMs)
 {
     assembler.poll(monotonicMs);
     kynoplan::GnssEpoch e;
-    while (assembler.pop(e))
+    while (assembler.pop(e)) {
+        if (e.valid)
+            kynoplan::ledHeartbeat.noteFix(Time::getMillis()); // the status LED's double flash
         engine.onEpoch(e);
+    }
     if (engine.stream().hasPending())
         wake();
 }

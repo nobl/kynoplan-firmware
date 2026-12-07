@@ -1,0 +1,295 @@
+// KynoPlan status-LED heartbeat: kynoplan::LedHeartbeat (src/modules/optional/KynoPlanGnss/LedHeartbeat.cpp), the pattern
+// StatusLEDModule::runOnce() walks for the Mesh-Tracker X1's green LED while the battery is not critical.
+//
+// Without a valid receiver fix the pattern must be the stock heartbeat exactly (1 ms on, 999 ms off, so the LED never
+// looks dead); with one it is two 1 ms flashes 200 ms apart inside the same 1000 ms cycle. The fix decision is taken at
+// the start of a cycle, the double flash starts at the first valid fix and ends only after LED_FIX_LOST_MS (3000 ms)
+// without one, so a 1-2 s loss does not flicker.
+//
+// Regressions guarded: the no-fix pattern drifting from the stock one; a cycle longer or shorter than 1000 ms (extra
+// wake-ups or a changed heartbeat rate); the double flash cut short or stretched by a fix arriving or lapsing mid-cycle;
+// the debounce boundary off by one, applied only one way, or broken across the 32-bit clock wrap; a fix at ms 0 or an
+// unset fix time read as a fix; a restart() (charging, disabled, critical) that leaves the LED lit or a cycle half-run.
+//
+// Not reachable here: the gating around the call in StatusLEDModule (led_heartbeat_disabled, charging, charged, critical
+// keep their stock code, the hook sits only in the discharging heartbeat branch) and GnssEpoch::valid feeding noteFix().
+//
+// Without KYNOPLAN_GNSS_STREAM the pattern is not compiled: one case probes that it is not linked.
+#include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
+#include "TestUtil.h"
+
+// Mangled name of the object kynoplan::ledHeartbeat (LedHeartbeat.cpp).
+extern "C" void kpProbeLedHeartbeat() __asm__("_ZN8kynoplan12ledHeartbeatE") __attribute__((weak));
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/LedHeartbeat.h"
+#include <vector>
+
+using namespace kynoplan;
+
+void setUp(void) {}
+void tearDown(void) {}
+
+namespace
+{
+struct Beat {
+    bool on;
+    uint32_t nextInMs;
+};
+
+// Walk `steps` steps from nowMs, advancing the clock by each step's delay as the scheduler does.
+std::vector<Beat> walk(LedHeartbeat &h, uint32_t &nowMs, int steps)
+{
+    std::vector<Beat> out;
+    for (int i = 0; i < steps; i++) {
+        const LedStep s = h.step(nowMs);
+        out.push_back({s.on, s.nextInMs});
+        nowMs += s.nextInMs;
+    }
+    return out;
+}
+
+uint32_t total(const std::vector<Beat> &v)
+{
+    uint32_t t = 0;
+    for (const Beat &b : v)
+        t += b.nextInMs;
+    return t;
+}
+
+void expectSingle(const std::vector<Beat> &v, size_t at)
+{
+    TEST_ASSERT_TRUE(v[at].on);
+    TEST_ASSERT_EQUAL_UINT32(1, v[at].nextInMs);
+    TEST_ASSERT_FALSE(v[at + 1].on);
+    TEST_ASSERT_EQUAL_UINT32(999, v[at + 1].nextInMs);
+}
+
+void expectDouble(const std::vector<Beat> &v, size_t at)
+{
+    TEST_ASSERT_TRUE(v[at].on);
+    TEST_ASSERT_EQUAL_UINT32(1, v[at].nextInMs);
+    TEST_ASSERT_FALSE(v[at + 1].on);
+    TEST_ASSERT_EQUAL_UINT32(199, v[at + 1].nextInMs);
+    TEST_ASSERT_TRUE(v[at + 2].on);
+    TEST_ASSERT_EQUAL_UINT32(1, v[at + 2].nextInMs);
+    TEST_ASSERT_FALSE(v[at + 3].on);
+    TEST_ASSERT_EQUAL_UINT32(799, v[at + 3].nextInMs);
+}
+} // namespace
+
+static void test_no_fix_is_the_stock_single_flash(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 5000;
+    const auto v = walk(h, now, 6); // three cycles
+    for (size_t c = 0; c < 3; c++)
+        expectSingle(v, c * 2);
+}
+
+static void test_unset_fix_time_is_not_a_fix(void)
+{
+    LedHeartbeat h; // lastFixMs_ is 0 and now is 0: only the seen flag tells "no fix" from "fix just now"
+    uint32_t now = 0;
+    expectSingle(walk(h, now, 2), 0);
+}
+
+static void test_fix_gives_the_double_flash_in_the_same_cycle_length(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 5000;
+    h.noteFix(now);
+    const auto v = walk(h, now, 4);
+    expectDouble(v, 0);
+    TEST_ASSERT_EQUAL_UINT32(1000, total(v));
+}
+
+static void test_single_cycle_is_1000_ms(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 0;
+    TEST_ASSERT_EQUAL_UINT32(1000, total(walk(h, now, 2)));
+}
+
+static void test_fix_arriving_mid_cycle_waits_for_the_next_cycle(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 5000;
+    auto v = walk(h, now, 1); // first flash lit
+    h.noteFix(now);
+    auto rest = walk(h, now, 1);
+    v.insert(v.end(), rest.begin(), rest.end());
+    expectSingle(v, 0);
+    TEST_ASSERT_EQUAL_UINT32(1000, total(v));
+    expectDouble(walk(h, now, 4), 0);
+}
+
+static void test_fix_lapsing_mid_double_flash_finishes_the_cycle(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 5000;
+    h.noteFix(now);
+    auto v = walk(h, now, 1); // first flash lit: the cycle is decided double
+    now += 5000;              // the fix lapses before the step that ends that flash; the clock is read only at a cycle start
+    auto rest = walk(h, now, 3);
+    v.insert(v.end(), rest.begin(), rest.end());
+    expectDouble(v, 0);
+    TEST_ASSERT_EQUAL_UINT32(1000, total(v));
+    expectSingle(walk(h, now, 2), 0);
+}
+
+static void test_double_flash_ends_exactly_after_3_s_without_a_fix(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 10000;
+    h.noteFix(10000);
+    now = 10000 + LED_FIX_LOST_MS - 1;
+    expectDouble(walk(h, now, 4), 0);
+    LedHeartbeat g;
+    g.noteFix(10000);
+    now = 10000 + LED_FIX_LOST_MS;
+    expectSingle(walk(g, now, 2), 0);
+}
+
+static void test_short_loss_does_not_flicker(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 20000;
+    h.noteFix(now);
+    // A fix every 3rd second never lets the gap reach the limit; cycle starts land 1 s apart.
+    for (int s = 0; s < 6; s++) {
+        if (s % 3 == 0)
+            h.noteFix(now);
+        expectDouble(walk(h, now, 4), 0);
+    }
+}
+
+static void test_double_flash_starts_at_the_first_fix_and_returns_after_loss(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 1000;
+    expectSingle(walk(h, now, 2), 0);
+    h.noteFix(now);
+    expectDouble(walk(h, now, 4), 0);
+    now += 4000; // no fix for longer than the limit
+    expectSingle(walk(h, now, 2), 0);
+    h.noteFix(now);
+    expectDouble(walk(h, now, 4), 0);
+}
+
+static void test_debounce_across_the_clock_wrap(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 0xFFFFFF00u;
+    h.noteFix(now);
+    now = 0xFFFFFF00u + 1000; // wrapped, 1 s after the fix
+    expectDouble(walk(h, now, 4), 0);
+    now = 0xFFFFFF00u + LED_FIX_LOST_MS + 10; // wrapped, past the limit
+    expectSingle(walk(h, now, 2), 0);
+}
+
+// A fix noted just before the wrap, read while the clock is still short of it: lastFixMs_ + LED_FIX_LOST_MS has wrapped,
+// so a plain `now < lastFixMs_ + LED_FIX_LOST_MS` reads "no fix".
+static void test_fix_inside_the_window_before_the_wrap_is_a_fix(void)
+{
+    const uint32_t samples[] = {0xFFFFFF00u, 0xFFFFFF80u, 0xFFFFFFFFu};
+    for (uint32_t at : samples) {
+        LedHeartbeat h;
+        h.noteFix(0xFFFFFF00u);
+        uint32_t now = at;
+        expectDouble(walk(h, now, 4), 0);
+    }
+}
+
+static void test_fix_just_before_the_wrap_read_just_after_it(void)
+{
+    LedHeartbeat h;
+    h.noteFix(0xFFFFFFF0u);
+    uint32_t now = 0x10u; // 32 ms later
+    expectDouble(walk(h, now, 4), 0);
+}
+
+static void test_3_s_boundary_holds_across_the_wrap(void)
+{
+    LedHeartbeat h;
+    h.noteFix(0xFFFFFF00u);
+    uint32_t now = 0xFFFFFF00u + LED_FIX_LOST_MS - 1; // wrapped, 2999 ms
+    expectDouble(walk(h, now, 4), 0);
+    LedHeartbeat g;
+    g.noteFix(0xFFFFFF00u);
+    now = 0xFFFFFF00u + LED_FIX_LOST_MS; // wrapped, 3000 ms
+    expectSingle(walk(g, now, 2), 0);
+}
+
+static void test_restart_begins_a_new_cycle_with_the_led_off_first(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 5000;
+    h.noteFix(now);
+    walk(h, now, 1); // first flash lit, then the heartbeat stops (charging, disabled, critical)
+    h.restart();
+    expectDouble(walk(h, now, 4), 0); // a whole cycle from its start: lit first, never a stale "off" step
+}
+
+static void test_flash_is_never_lit_two_steps_in_a_row(void)
+{
+    LedHeartbeat h;
+    uint32_t now = 5000;
+    h.noteFix(now);
+    const auto v = walk(h, now, 16);
+    for (size_t i = 1; i < v.size(); i++)
+        TEST_ASSERT_FALSE(v[i].on && v[i - 1].on);
+    uint32_t lit = 0;
+    for (const Beat &b : v)
+        if (b.on)
+            lit += b.nextInMs;
+    TEST_ASSERT_EQUAL_UINT32(8, lit); // 4 cycles x 2 flashes x 1 ms: no more LED energy than 2 stock flashes
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_no_fix_is_the_stock_single_flash);
+    RUN_TEST(test_unset_fix_time_is_not_a_fix);
+    RUN_TEST(test_fix_gives_the_double_flash_in_the_same_cycle_length);
+    RUN_TEST(test_single_cycle_is_1000_ms);
+    RUN_TEST(test_fix_arriving_mid_cycle_waits_for_the_next_cycle);
+    RUN_TEST(test_fix_lapsing_mid_double_flash_finishes_the_cycle);
+    RUN_TEST(test_double_flash_ends_exactly_after_3_s_without_a_fix);
+    RUN_TEST(test_short_loss_does_not_flicker);
+    RUN_TEST(test_double_flash_starts_at_the_first_fix_and_returns_after_loss);
+    RUN_TEST(test_debounce_across_the_clock_wrap);
+    RUN_TEST(test_fix_inside_the_window_before_the_wrap_is_a_fix);
+    RUN_TEST(test_fix_just_before_the_wrap_read_just_after_it);
+    RUN_TEST(test_3_s_boundary_holds_across_the_wrap);
+    RUN_TEST(test_restart_begins_a_new_cycle_with_the_led_off_first);
+    RUN_TEST(test_flash_is_never_lit_two_steps_in_a_row);
+    exit(UNITY_END());
+}
+
+void loop() {}
+
+#else // !KYNOPLAN_GNSS_STREAM
+
+#include <unity.h>
+
+void setUp(void) {}
+void tearDown(void) {}
+
+static void test_led_heartbeat_not_linked_without_flag(void)
+{
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeLedHeartbeat == nullptr, "LedHeartbeat linked into an unflagged build");
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_led_heartbeat_not_linked_without_flag);
+    exit(UNITY_END());
+}
+
+void loop() {}
+
+#endif // KYNOPLAN_GNSS_STREAM
