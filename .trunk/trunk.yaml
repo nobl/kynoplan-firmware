@@ -144,8 +144,9 @@ lint:
         - bin/**
     # Vendored micro-ecc: upstream files kept byte-identical, except uECC.c.inc, which carries
     # rfc6979-byte-order.patch; all sha256-pinned in its VENDORED.txt and checked by proto/regen.py.
-    # The contract schema vendored byte-identical to kynoplan-protocol contract-v1.0.2, and the nanopb output generated
-    # from it by proto/regen.py (see proto/VENDORED.txt); regen.py itself stays linted.
+    # The contract schema vendored byte-identical from the kynoplan-protocol commit pinned in
+    # src/modules/optional/KynoPlanGnss/proto/VENDORED.txt, and the nanopb output proto/regen.py generates from it;
+    # regen.py itself stays linted.
     # Every enabled linter except the secret scanners (gitleaks, trufflehog), which keep scanning these paths.
     - linters:
         - ascii-dash

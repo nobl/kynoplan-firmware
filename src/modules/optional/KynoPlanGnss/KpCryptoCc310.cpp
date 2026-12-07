@@ -63,8 +63,8 @@ concurrency::Lock *acquire(concurrency::Lock *l)
     return l;
 }
 
-// cryptLock, then an idempotent nRFCrypto.begin(). Never end(): it is an on/off flag, not a count, and would stop the
-// library under Bluefruit LESC, which begins it once. The CC310 itself is powered only per operation by the library.
+// cryptLock, then nRFCrypto.begin(), which returns at once once begun; the linked library's end() does nothing.
+// The library stays up for Bluefruit LESC and powers the CC310 itself per operation.
 class Cc310Session
 {
   public:
@@ -228,7 +228,7 @@ bool blindingRandom(uint8_t *dest, unsigned size)
     return size <= CRYS_MAX_LEN && KP_CC310_CALL(nRFCrypto.Random.generate(dest, (uint16_t)size));
 }
 
-// Not HardwareRNG::fill(): its end() would stop the library under Bluefruit LESC.
+// Not HardwareRNG::fill(): it calls the CC310 RNG without cryptLock and without the scheduler guard.
 bool randomBytes(uint8_t *dest, unsigned size)
 {
     Cc310Session cc;
