@@ -6,10 +6,8 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM) && defined(KP_CRYPTO_BACKEND_CC310)
 
-#include "FreeRTOS.h"
-#include "SchedulerGuard.h"
+#include "Cc310SchedulerGuard.h"
 #include "concurrency/Lock.h"
-#include "task.h"
 #include <Adafruit_nRFCrypto.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,24 +31,9 @@ namespace
 // Largest length the CRYS AES-CCM and RNG calls used here accept (16-bit length fields).
 constexpr size_t CRYS_MAX_LEN = UINT16_MAX;
 
-struct SchedulerPolicy {
-    static void suspend() { vTaskSuspendAll(); }
-    static void resume() { (void)xTaskResumeAll(); }
-#if KP_SCHED_GUARD_STATS
-    // The cycle counter, not micros(): the tick count is frozen while the scheduler is suspended.
-    static uint32_t stamp()
-    {
-        if (!dwt_enabled())
-            dwt_enable();
-        return DWT->CYCCNT;
-    }
-    static uint32_t usSince(uint32_t start) { return (DWT->CYCCNT - start) / (SystemCoreClock / 1000000U); }
-#endif
-};
-
 template <class F> auto guarded(F &&f) -> decltype(f())
 {
-    return runGuarded<SchedulerPolicy>(f);
+    return runGuarded<Cc310SchedulerPolicy>(f);
 }
 
 // One library call under the guard. The argument must not itself contain a guarded call (the guard cannot nest).
@@ -261,7 +244,7 @@ bool ecdh(const uint8_t priv[P256_SCALAR_LEN], const uint8_t peerPub[P256_PUBKEY
 #if KP_SCHED_GUARD_STATS
 SchedulerGuardStats cc310GuardStats()
 {
-    return SchedulerGuard<SchedulerPolicy>::stats();
+    return SchedulerGuard<Cc310SchedulerPolicy>::stats();
 }
 #endif
 
