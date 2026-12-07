@@ -65,9 +65,9 @@ void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs)
     lineLost(); // after the GST answer wait
     gstSession.answered(answer, nowMs);
 #if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
-    LOG_DEBUG("KynoPlan GNSS: receiver GST %s", answer == kynoplan::GstAnswer::ACCEPTED ? "on (not saved)"
+    LOG_DEBUG("KynoPlan GNSS: receiver GST %s", answer == kynoplan::GstAnswer::ACCEPTED  ? "on (not saved)"
                                                 : answer == kynoplan::GstAnswer::REFUSED ? "refused"
-                                                                                          : "unanswered");
+                                                                                         : "unanswered");
 #endif
 }
 

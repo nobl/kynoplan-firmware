@@ -42,8 +42,7 @@ void Stream::onEpoch(const GnssEpoch &e, Availability availability, uint32_t ava
 {
     const bool counterBack = haveEpoch_ && e.epochCounter - lastEpochCounter_ - 1 >= 0x80000000u; // not after the last
     // Completed before StartStream but released after it (held for its GST): the next epoch is the stream's next.
-    const bool beforeStart =
-        running() && streamEpochCounter_ == 0 && !Throttle::deadlinePassedAt(e.deviceMsComplete, startMs_);
+    const bool beforeStart = running() && streamEpochCounter_ == 0 && !Throttle::deadlinePassedAt(e.deviceMsComplete, startMs_);
     if (beforeStart) {
         epochBase_ = e.epochCounter;
         baseKnown_ = true;

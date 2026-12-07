@@ -35,7 +35,7 @@ class LedHeartbeat
   private:
     bool fixed(uint32_t nowMs) const;
     void forgetLostFix(uint32_t nowMs); // seen_ cleared once lost, so the 32-bit clock never wraps back into the window
-    uint8_t phase_ = 0; // 0 cycle start, 1 first flash lit, 2 gap, 3 second flash lit
+    uint8_t phase_ = 0;                 // 0 cycle start, 1 first flash lit, 2 gap, 3 second flash lit
     bool double_ = false;
     bool seen_ = false;
     uint32_t lastFixMs_ = 0;

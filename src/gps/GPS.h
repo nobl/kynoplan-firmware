@@ -107,7 +107,7 @@ class GPS : private concurrency::OSThread
     friend class GpsTestShim; // native reply-parser tests
 #endif
 #if defined(KYNOPLAN_GNSS_STREAM)
-    friend void kynoplanGnssKick(); // reschedules this (privately inherited) thread
+    friend void kynoplanGnssKick();      // reschedules this (privately inherited) thread
     friend struct KynoplanGpsReceiverIo; // the receiver GST hooks' write and answer wait
 #endif
   public:

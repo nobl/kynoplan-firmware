@@ -147,9 +147,9 @@ class ScriptedSerial : public HardwareSerial
         ticksWhenEmpty = false;
         answer = nullptr;
     }
-    std::string consumed;                         // every byte anything read from the port, in order
-    std::string written;                          // every byte written to the receiver, in order
-    bool ticksWhenEmpty = false;                  // available() on an empty port advances the test clock by 1 ms
+    std::string consumed;                                     // every byte anything read from the port, in order
+    std::string written;                                      // every byte written to the receiver, in order
+    bool ticksWhenEmpty = false;                              // available() on an empty port advances the test clock by 1 ms
     std::string (*answer)(const std::string &line) = nullptr; // the receiver's reply to each written line
 
   private:
