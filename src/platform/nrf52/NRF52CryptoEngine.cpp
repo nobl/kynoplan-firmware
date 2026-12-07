@@ -2,6 +2,11 @@
 #include "configuration.h"
 #include <Adafruit_nRFCrypto.h>
 #include <nrf_cc310/include/crys_ec_mont_edw_error.h>
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/Cc310SchedulerGuard.h"
+// No task switch inside these CC310 calls: Bluefruit LESC on the BLE task would spin on the library lock they hold.
+#define KP_CC310_GUARDED(...) kynoplan::crypto::runGuarded<kynoplan::crypto::Cc310SchedulerPolicy>([&]() { return __VA_ARGS__; })
+#endif
 class NRF52CryptoEngine : public CryptoEngine
 {
   public:
@@ -42,7 +47,11 @@ class NRF52CryptoEngine : public CryptoEngine
             return false; // matches Curve25519::eval
         if (!nRFCrypto.begin())
             return CryptoEngine::x25519(out, scalar, point);
+#if defined(KYNOPLAN_GNSS_STREAM)
+        bool ok = KP_CC310_GUARDED(point ? cc310X25519.agree(out, scalar, point) : cc310X25519.publicKey(out, scalar));
+#else
         bool ok = point ? cc310X25519.agree(out, scalar, point) : cc310X25519.publicKey(out, scalar);
+#endif
         uint32_t err = cc310X25519.lastError();
         nRFCrypto.end();
         if (ok)
@@ -63,7 +72,14 @@ class NRF52CryptoEngine : public CryptoEngine
     {
         if (!nRFCrypto.begin())
             return CryptoEngine::ed25519Verify(signature, edPubKey, msg, msgLen);
+#if defined(KYNOPLAN_GNSS_STREAM)
+        // Guarded only when the library uses msg in place (aligned, in RAM): otherwise it mallocs a copy.
+        const bool inPlace = ((uintptr_t)msg & 3) == 0 && (uintptr_t)msg >= 0x20000000;
+        bool ok = inPlace ? KP_CC310_GUARDED(cc310Ed25519.verify(signature, msg, msgLen, edPubKey))
+                          : cc310Ed25519.verify(signature, msg, msgLen, edPubKey);
+#else
         bool ok = cc310Ed25519.verify(signature, msg, msgLen, edPubKey);
+#endif
         uint32_t err = cc310Ed25519.lastError();
         nRFCrypto.end();
         if (ok)
@@ -115,7 +131,11 @@ class NRF52CryptoEngine : public CryptoEngine
     {
         if (!nRFCrypto.begin())
             return false;
+#if defined(KYNOPLAN_GNSS_STREAM)
+        bool ok = KP_CC310_GUARDED(cc310Ed25519.scalarMultBase(point, scalar));
+#else
         bool ok = cc310Ed25519.scalarMultBase(point, scalar);
+#endif
         uint32_t err = cc310Ed25519.lastError();
         nRFCrypto.end();
         if (!ok)
