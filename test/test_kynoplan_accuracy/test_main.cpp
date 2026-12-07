@@ -16,6 +16,9 @@
 //    poll() once GST_WAIT_MS have passed since its completion, by the next epoch (which never overtakes it), or by
 //    setGstExpected(false) at the next poll(). Its device_ms stays the completion stamp, so the wait shows in age_ms.
 //    Without GST expected, epochs leave exactly as before (no hold);
+//  - SPEC 9.2 / 9.3 with the wait (review DEF-002): an epoch completed before StartStream and released after it is
+//    receiver state only, so the stream's first sample is the next epoch (epoch_counter 1, nothing superseded);
+//    one completed in the StartStream millisecond counts; the RECEIVER_SILENT clock never moves backwards;
 //  - SPEC 9.3 / 4.3 samples and capabilities, every row: the fields Stream puts on each fixture epoch, under the
 //    fixture mask, encode to exactly the fixture StreamSample bytes, and seal to exactly the fixture frame; the
 //    Capabilities response carries 2047 with GST accepted and 511 without, byte for byte;
@@ -27,6 +30,7 @@
 // floor or empty-field rule missing; a GST compared as text, matched to another second, matched a day later, attached
 // to a NO_FIX or dead-reckoning epoch, or dropped when it arrives before GGA/RMC; a wait that never ends, ends before
 // the GST of the same drain, reorders epochs, restamps device_ms, or holds epochs while the receiver does not print GST;
+// a held pre-start epoch counted as the stream's first sample, or pulling the silence clock back (false RECEIVER_SILENT);
 // the fields sent under mask 511 or on NO_FIX; 2047 advertised without an accepted GST; a save sent after the GST
 // enable, a GST enable that trusts a refusal, or a save without GST off before it.
 //
@@ -571,6 +575,126 @@ static void test_stream_receiver_silent_carries_no_estimates(void)
     TEST_ASSERT_FALSE(out.has_h_accuracy_dm || out.has_v_accuracy_dm);
 }
 
+// --- a held epoch released after StartStream ---
+
+// An assembler expecting GST, with the 10:15:41 fix and its GST released at T0 - 1000 (pop it).
+void fixWithGstBeforeT0(NmeaEpochAssembler &a)
+{
+    a.setGstExpected(true);
+    fixAt(a, "101541.00", T0 - 1000);
+    feedStr(a, gst("101541.00", "4.1", "5.3", "11.8"), T0 - 1000);
+}
+
+void startAt(kynoplan::Stream &s, uint32_t ms)
+{
+    RejectStage why = RejectStage::NONE;
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_NONE, s.start(1000, AVAILABLE, ms, why));
+}
+
+// The held epoch completed before StartStream: released after it, it is receiver state only, so the stream's first
+// sample is the next epoch, epoch_counter 1, with nothing superseded.
+static void test_held_epoch_released_after_start_is_not_a_stream_sample(void)
+{
+    for (bool epochBeforeStart : {true, false}) {
+        NmeaEpochAssembler a;
+        FixedEntropy entropy;
+        kynoplan::Stream s(entropy);
+        if (epochBeforeStart) {
+            fixWithGstBeforeT0(a); // an epoch the stream saw before StartStream: its base is known
+            s.onEpoch(only(a), AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+        } else {
+            a.setGstExpected(true);
+        }
+        fixAt(a, "101542.00", T0);
+        TEST_ASSERT_EQUAL_UINT32(0, a.available()); // held for its GST
+        startAt(s, T0 + 50);
+        a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS);
+        const GnssEpoch held = only(a);
+        TEST_ASSERT_EQUAL_UINT32(T0, held.deviceMsComplete);
+        s.onEpoch(held, AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+        TEST_ASSERT_FALSE_MESSAGE(s.hasPending(), "an epoch completed before StartStream became a sample");
+
+        fixAt(a, "101543.00", T0 + 1000);
+        feedStr(a, gst("101543.00", "4.1", "5.3", "11.8"), T0 + 1000);
+        s.onEpoch(only(a), AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+        Sample out = kynoplan_gnss_v1_StreamSample_init_zero;
+        TEST_ASSERT_EQUAL(kynoplan::Stream::Take::READY, s.takePending(T0 + 1000, out));
+        TEST_ASSERT_EQUAL_UINT32(1, out.epoch_counter);
+        TEST_ASSERT_EQUAL_UINT32(T0 + 1000, out.device_ms);
+        TEST_ASSERT_EQUAL_UINT32(0, out.dropped_total);
+        kynoplan_gnss_v1_StreamStatus st;
+        s.fillStatus(T0 + 1000, AVAILABLE, st);
+        TEST_ASSERT_EQUAL_UINT32(1, st.epochs_total);
+    }
+}
+
+// The silence clock starts at StartStream; a held epoch completed before it must not pull it back, so no
+// RECEIVER_SILENT comes before 3 s after the start.
+static void test_held_epoch_released_after_start_keeps_the_silence_clock(void)
+{
+    NmeaEpochAssembler a;
+    FixedEntropy entropy;
+    kynoplan::Stream s(entropy);
+    fixWithGstBeforeT0(a);
+    s.onEpoch(only(a), AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+    fixAt(a, "101542.00", T0);
+    const uint32_t start = T0 + 50;
+    startAt(s, start);
+    a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS);
+    s.onEpoch(only(a), AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+    s.checkSilence(start + RECEIVER_SILENT_MS, AVAILABLE);
+    TEST_ASSERT_FALSE_MESSAGE(s.hasPending(), "RECEIVER_SILENT before 3 s after StartStream");
+    s.checkSilence(start + RECEIVER_SILENT_MS + 1, AVAILABLE);
+    Sample out = kynoplan_gnss_v1_StreamSample_init_zero;
+    TEST_ASSERT_EQUAL(kynoplan::Stream::Take::READY, s.takePending(start + RECEIVER_SILENT_MS + 1, out));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, out.kind);
+    TEST_ASSERT_EQUAL_UINT32(0, out.epoch_counter);
+    TEST_ASSERT_EQUAL_UINT32(0, out.dropped_total);
+}
+
+// The boundary: an epoch completed in the StartStream millisecond counts, one completed 1 ms earlier does not.
+static void test_epoch_completed_at_the_start_ms_counts(void)
+{
+    for (uint32_t startDelay : {0u, 1u}) {
+        NmeaEpochAssembler a;
+        FixedEntropy entropy;
+        kynoplan::Stream s(entropy);
+        fixWithGstBeforeT0(a);
+        s.onEpoch(only(a), AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+        fixAt(a, "101542.00", T0);
+        startAt(s, T0 + startDelay);
+        a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS);
+        s.onEpoch(only(a), AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+        TEST_ASSERT_EQUAL(startDelay == 0, s.hasPending());
+    }
+}
+
+// A heartbeat moved the silence clock to its own instant; an epoch completed 1 ms earlier and released after it is a
+// stream epoch, but the silence clock keeps the later instant.
+static void test_silence_clock_never_moves_backwards(void)
+{
+    NmeaEpochAssembler a;
+    FixedEntropy entropy;
+    kynoplan::Stream s(entropy);
+    a.setGstExpected(true);
+    const uint32_t start = T0 - RECEIVER_SILENT_MS - 1;
+    startAt(s, start);
+    fixAt(a, "101542.00", T0 - 1); // held
+    s.checkSilence(T0, AVAILABLE); // the heartbeat at start + 3001
+    Sample out = kynoplan_gnss_v1_StreamSample_init_zero;
+    TEST_ASSERT_EQUAL(kynoplan::Stream::Take::READY, s.takePending(T0, out));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, out.kind);
+    s.sampleSent();
+    a.poll(T0 - 1 + NmeaEpochAssembler::GST_WAIT_MS);
+    s.onEpoch(only(a), AVAILABLE, AVAILABLE_FIELDS_WITH_ACCURACY);
+    TEST_ASSERT_EQUAL(kynoplan::Stream::Take::READY, s.takePending(T0 - 1 + NmeaEpochAssembler::GST_WAIT_MS, out));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, out.kind);
+    s.sampleSent();
+    s.checkSilence(T0 + RECEIVER_SILENT_MS, AVAILABLE);
+    TEST_ASSERT_FALSE_MESSAGE(s.hasPending(), "the silence clock moved back to the epoch's completion");
+    TEST_ASSERT_EQUAL_UINT32(1, s.msUntilSilence(T0 + RECEIVER_SILENT_MS));
+}
+
 // --- fixtures: samples, capabilities, size budget ---
 
 // Each samples row through the assembler (GGA, RMC, then its GST) and Stream under the row's mask; the estimates and
@@ -757,6 +881,10 @@ void setup()
     RUN_TEST(test_no_wait_when_gst_not_expected);
     RUN_TEST(test_stream_fields_only_on_new_fix_under_their_bits);
     RUN_TEST(test_stream_receiver_silent_carries_no_estimates);
+    RUN_TEST(test_held_epoch_released_after_start_is_not_a_stream_sample);
+    RUN_TEST(test_held_epoch_released_after_start_keeps_the_silence_clock);
+    RUN_TEST(test_epoch_completed_at_the_start_ms_counts);
+    RUN_TEST(test_silence_clock_never_moves_backwards);
     RUN_TEST(test_fixture_samples_every_row_byteExact);
     RUN_TEST(test_fixture_capabilities_2047_with_gst_511_without_byteExact);
     RUN_TEST(test_fixture_size_budget_rows_encode_and_fit);

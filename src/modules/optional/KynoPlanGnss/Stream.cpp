@@ -2,6 +2,7 @@
 
 #include "Stream.h"
 #include "KpCrypto.h"
+#include "mesh/Throttle.h"
 #include <string.h>
 
 namespace kynoplan
@@ -40,7 +41,13 @@ kynoplan_gnss_v1_ReceiverState Stream::receiverState(uint32_t nowMs, Availabilit
 void Stream::onEpoch(const GnssEpoch &e, Availability availability, uint32_t availableFields)
 {
     const bool counterBack = haveEpoch_ && e.epochCounter - lastEpochCounter_ - 1 >= 0x80000000u; // not after the last
-    if (running() && !baseKnown_) { // no epoch seen before StartStream: this one is the stream's first
+    // Completed before StartStream but released after it (held for its GST): the next epoch is the stream's next.
+    const bool beforeStart =
+        running() && streamEpochCounter_ == 0 && !Throttle::deadlinePassedAt(e.deviceMsComplete, startMs_);
+    if (beforeStart) {
+        epochBase_ = e.epochCounter;
+        baseKnown_ = true;
+    } else if (running() && !baseKnown_) { // no epoch seen before StartStream: this one is the stream's first
         epochBase_ = e.epochCounter - 1;
         baseKnown_ = true;
     } else if (running() && counterBack) { // the assembler restarted its count: the stream's epoch_counter continues
@@ -51,14 +58,16 @@ void Stream::onEpoch(const GnssEpoch &e, Availability availability, uint32_t ava
     lastEpochMs_ = e.deviceMsComplete;
     lastEpochCounter_ = e.epochCounter;
     const uint32_t counter = e.epochCounter - epochBase_;
-    if (!running() || counter == 0 || counter >= 0x80000000u)
+    if (!running() || beforeStart || counter == 0 || counter >= 0x80000000u)
         return; // completed before StartStream: receiver state only
 
     epochs_++;
     if (!e.valid)
         invalidEpochs_++;
     streamEpochCounter_ = counter;
-    silenceRefMs_ = e.deviceMsComplete;
+    if (Throttle::deadlinePassedAt(e.deviceMsComplete, silenceRefMs_))
+        silenceRefMs_ = e.deviceMsComplete; // never back to before a heartbeat
+
     todRing_[todNext_] = e.utcTodMs;
     todNext_ = (todNext_ + 1) % MEDIAN_INTERVAL_EPOCHS;
     if (todCount_ < MEDIAN_INTERVAL_EPOCHS)
@@ -169,7 +178,7 @@ kynoplan_gnss_v1_ErrorCode Stream::start(uint32_t periodMs, Availability availab
     epochBase_ = lastEpochCounter_;
     baseKnown_ = haveEpoch_;
     haveSelectedSecond_ = false;
-    silenceRefMs_ = nowMs;
+    silenceRefMs_ = startMs_ = nowMs;
     state_ = kynoplan_gnss_v1_StreamState_STREAM_STATE_STARTING;
     return kynoplan_gnss_v1_ErrorCode_ERROR_NONE;
 }
@@ -296,6 +305,7 @@ void Stream::endSession()
     baseKnown_ = false;
     streamEpochCounter_ = 0;
     silenceRefMs_ = 0;
+    startMs_ = 0;
     seq_ = 0;
     dropped_ = 0;
     epochs_ = 0;

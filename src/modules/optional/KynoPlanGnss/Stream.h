@@ -81,6 +81,7 @@ class Stream
     bool haveSelectedSecond_ = false; // a sample came from selectedSecond_ (above 1 Hz the rest of it is decimated)
     int64_t selectedSecond_ = 0;
     uint32_t silenceRefMs_ = 0; // StartStream, the last epoch of the stream or the last heartbeat
+    uint32_t startMs_ = 0;      // StartStream; an epoch completed before it is never a stream epoch
     uint32_t seq_ = 0;          // last seq produced = produced_total
     uint32_t dropped_ = 0;
     uint32_t epochs_ = 0;
