@@ -35,10 +35,28 @@ LedStep LedHeartbeat::step(uint32_t nowMs)
         phase_ = 0;
         return {false, LED_CYCLE_MS - LED_DOUBLE_GAP_MS - LED_FLASH_MS};
     default:
+        forgetLostFix(nowMs);
         double_ = fixed(nowMs);
         phase_ = 1;
         return {true, LED_FLASH_MS};
     }
+}
+
+void LedHeartbeat::forgetLostFix(uint32_t nowMs)
+{
+    if (!fixed(nowMs))
+        seen_ = false;
+}
+
+bool LedHeartbeat::drive(bool running, bool discharging, uint32_t nowMs, LedStep &out)
+{
+    forgetLostFix(nowMs); // every run, also while the heartbeat is off or stock
+    if (!running)
+        restart();
+    if (!running || !discharging)
+        return false;
+    out = step(nowMs);
+    return true;
 }
 
 } // namespace kynoplan

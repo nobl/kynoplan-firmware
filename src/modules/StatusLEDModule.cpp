@@ -5,6 +5,7 @@
 #include "mesh/Throttle.h"
 #include <Arduino.h>
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "UptimeClock.h"
 #include "modules/optional/KynoPlanGnss/LedHeartbeat.h"
 #endif
 
@@ -111,6 +112,30 @@ int StatusLEDModule::handleLoRaRx(uint32_t)
 }
 #endif
 
+#if !defined(LED_HEARTBEAT)
+// The heartbeat on the charge LED while `running`: 1 ms on, 999 ms off (with KynoPlan GNSS on battery, its fix pattern).
+static void chargeLedHeartbeat(bool running, [[maybe_unused]] bool discharging, bool &ledState, unsigned int &interval)
+{
+#if defined(KYNOPLAN_GNSS_STREAM)
+    kynoplan::LedStep s;
+    if (kynoplan::ledHeartbeat.drive(running, discharging, Time::getMillis(), s)) {
+        ledState = s.on ? LED_STATE_ON : LED_STATE_OFF;
+        interval = s.nextInMs;
+        return;
+    }
+#endif
+    if (!running)
+        return;
+    if (ledState == LED_STATE_ON) {
+        ledState = LED_STATE_OFF;
+        interval = 999;
+    } else {
+        ledState = LED_STATE_ON;
+        interval = 1;
+    }
+}
+#endif
+
 int32_t StatusLEDModule::runOnce()
 {
     my_interval = 1000;
@@ -158,29 +183,9 @@ int32_t StatusLEDModule::runOnce()
         digitalWrite(LED_HEARTBEAT, HEARTBEAT_LED_state);
     }
 #else
-    if (power_state != charging && power_state != charged && !doing_fast_blink && !config.device.led_heartbeat_disabled) {
-#if defined(KYNOPLAN_GNSS_STREAM)
-        if (power_state == discharging) { // critical keeps the stock red heartbeat
-            const kynoplan::LedStep s = kynoplan::ledHeartbeat.step(millis());
-            CHARGE_LED_state = s.on;
-            my_interval = s.nextInMs;
-        } else {
-#endif
-            if (CHARGE_LED_state == LED_STATE_ON) {
-                CHARGE_LED_state = LED_STATE_OFF;
-                my_interval = 999;
-            } else {
-                CHARGE_LED_state = LED_STATE_ON;
-                my_interval = 1;
-            }
-#if defined(KYNOPLAN_GNSS_STREAM)
-        }
-#endif
-    } else {
-#if defined(KYNOPLAN_GNSS_STREAM)
-        kynoplan::ledHeartbeat.restart();
-#endif
-    }
+    chargeLedHeartbeat(power_state != charging && power_state != charged && !doing_fast_blink &&
+                           !config.device.led_heartbeat_disabled,
+                       power_state == discharging, CHARGE_LED_state, my_interval);
 #endif
 #ifdef LED_PAIRING
     if (!config.bluetooth.enabled || Throttle::hasElapsed(PAIRING_LED_starttime, 30 * 1000) || doing_fast_blink) {

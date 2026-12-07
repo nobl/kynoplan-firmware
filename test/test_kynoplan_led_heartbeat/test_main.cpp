@@ -9,10 +9,14 @@
 // Regressions guarded: the no-fix pattern drifting from the stock one; a cycle longer or shorter than 1000 ms (extra
 // wake-ups or a changed heartbeat rate); the double flash cut short or stretched by a fix arriving or lapsing mid-cycle;
 // the debounce boundary off by one, applied only one way, or broken across the 32-bit clock wrap; a fix at ms 0 or an
-// unset fix time read as a fix; a restart() (charging, disabled, critical) that leaves the LED lit or a cycle half-run.
+// unset fix time read as a fix; a restart() (charging, charged, disabled, critical fast blink) that leaves the LED lit
+// or a cycle half-run; a fix lost for good shown again 2^32 ms later (49.7 days), also when the pattern was not stepped
+// meanwhile (review IMP-001); drive() stepping the pattern on critical (the stock heartbeat's case) or not restarting
+// it while the heartbeat is off.
 //
-// Not reachable here: the gating around the call in StatusLEDModule (led_heartbeat_disabled, charging, charged, critical
-// keep their stock code, the hook sits only in the discharging heartbeat branch) and GnssEpoch::valid feeding noteFix().
+// Not reachable here: StatusLEDModule::runOnce() itself (no suite constructs StatusLEDModule): the power_state and
+// led_heartbeat_disabled condition it passes to drive() through chargeLedHeartbeat(), and the LED_STATE_ON mapping.
+// GnssEpoch::valid feeding noteFix() is pinned in test_kynoplan_module.
 //
 // Without KYNOPLAN_GNSS_STREAM the pattern is not compiled: one case probes that it is not linked.
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
@@ -221,12 +225,69 @@ static void test_3_s_boundary_holds_across_the_wrap(void)
     expectSingle(walk(g, now, 2), 0);
 }
 
+// A fix lost for good must not come back when the 32-bit clock returns to the fix's window, 2^32 ms (49.7 days) later.
+static void test_old_fix_never_returns_after_the_clock_wrap(void)
+{
+    const uint32_t fixAt = 5000;
+    LedHeartbeat h;
+    h.noteFix(fixAt);
+    uint32_t now = fixAt + LED_FIX_LOST_MS; // the loss, seen at a cycle start
+    expectSingle(walk(h, now, 2), 0);
+    now = fixAt + 10; // 2^32 + 10 ms after the fix: no fix since
+    expectSingle(walk(h, now, 2), 0);
+}
+
+// The same while StatusLEDModule does not step the pattern (charging, charged, disabled, or critical's stock
+// heartbeat): drive() still forgets the lost fix, so the first cycle back on battery after the wrap is single.
+static void test_old_fix_forgotten_while_the_pattern_is_not_stepped(void)
+{
+    const uint32_t fixAt = 5000;
+    for (bool running : {false, true}) { // off, or running on critical (not discharging)
+        LedHeartbeat h;
+        h.noteFix(fixAt);
+        LedStep out = {false, 0};
+        TEST_ASSERT_FALSE(h.drive(running, false, fixAt + LED_FIX_LOST_MS, out));
+        TEST_ASSERT_TRUE(h.drive(true, true, fixAt + 10, out)); // 2^32 + 10 ms after the fix
+        TEST_ASSERT_TRUE(out.on);
+        TEST_ASSERT_TRUE(h.drive(true, true, fixAt + 11, out));
+        TEST_ASSERT_FALSE(out.on);
+        TEST_ASSERT_EQUAL_UINT32(LED_CYCLE_MS - LED_FLASH_MS, out.nextInMs);
+    }
+}
+
+// StatusLEDModule's three cases: on battery the pattern runs; on critical the stock heartbeat applies (`out` and the
+// pattern untouched); when the heartbeat does not run, the pattern restarts from a cycle start.
+static void test_drive_selects_the_pattern_the_stock_heartbeat_or_a_restart(void)
+{
+    LedHeartbeat h;
+    h.noteFix(5000);
+    LedStep out = {false, 0};
+    TEST_ASSERT_TRUE(h.drive(true, true, 5000, out));
+    TEST_ASSERT_TRUE(out.on);
+    TEST_ASSERT_EQUAL_UINT32(LED_FLASH_MS, out.nextInMs);
+
+    LedStep untouched = {true, 12345};
+    TEST_ASSERT_FALSE(h.drive(true, false, 5001, untouched)); // critical
+    TEST_ASSERT_TRUE(untouched.on);
+    TEST_ASSERT_EQUAL_UINT32(12345, untouched.nextInMs);
+    TEST_ASSERT_TRUE(h.drive(true, true, 5001, out)); // the cycle continues where it was: the gap
+    TEST_ASSERT_FALSE(out.on);
+    TEST_ASSERT_EQUAL_UINT32(LED_DOUBLE_GAP_MS - LED_FLASH_MS, out.nextInMs);
+
+    TEST_ASSERT_TRUE(h.drive(true, true, 5200, out)); // the second flash lit: the next step would be the long gap
+    TEST_ASSERT_TRUE(out.on);
+    TEST_ASSERT_FALSE(h.drive(false, true, 5201, out)); // charging, charged or disabled
+    TEST_ASSERT_TRUE(h.drive(true, true, 5300, out));
+    TEST_ASSERT_TRUE_MESSAGE(out.on, "after the heartbeat was off the cycle starts lit");
+    TEST_ASSERT_EQUAL_UINT32(LED_FLASH_MS, out.nextInMs);
+}
+
 static void test_restart_begins_a_new_cycle_with_the_led_off_first(void)
 {
     LedHeartbeat h;
     uint32_t now = 5000;
     h.noteFix(now);
-    walk(h, now, 1); // first flash lit, then the heartbeat stops (charging, disabled, critical)
+    walk(h, now, 1); // first flash lit, then the heartbeat stops (charging, charged, disabled, critical fast blink)
     h.restart();
     expectDouble(walk(h, now, 4), 0); // a whole cycle from its start: lit first, never a stale "off" step
 }
@@ -263,6 +324,9 @@ void setup()
     RUN_TEST(test_fix_inside_the_window_before_the_wrap_is_a_fix);
     RUN_TEST(test_fix_just_before_the_wrap_read_just_after_it);
     RUN_TEST(test_3_s_boundary_holds_across_the_wrap);
+    RUN_TEST(test_old_fix_never_returns_after_the_clock_wrap);
+    RUN_TEST(test_old_fix_forgotten_while_the_pattern_is_not_stepped);
+    RUN_TEST(test_drive_selects_the_pattern_the_stock_heartbeat_or_a_restart);
     RUN_TEST(test_restart_begins_a_new_cycle_with_the_led_off_first);
     RUN_TEST(test_flash_is_never_lit_two_steps_in_a_row);
     exit(UNITY_END());

@@ -26,11 +26,15 @@ class LedHeartbeat
     void noteFix(uint32_t nowMs);
     // Next LED level and delay. The fix decision is taken at the start of each cycle, so a cycle is never cut short.
     LedStep step(uint32_t nowMs);
-    // The heartbeat is not running (charging, disabled, critical): the next step starts a new cycle.
+    // The heartbeat is not running (charging, charged, disabled, or the critical fast blink): the next step starts a cycle.
     void restart() { phase_ = 0; }
+    // One StatusLEDModule run: true with `out` while the heartbeat runs on battery; false for the stock heartbeat
+    // (critical, `out` untouched) or when it does not run, which restarts the cycle.
+    bool drive(bool running, bool discharging, uint32_t nowMs, LedStep &out);
 
   private:
     bool fixed(uint32_t nowMs) const;
+    void forgetLostFix(uint32_t nowMs); // seen_ cleared once lost, so the 32-bit clock never wraps back into the window
     uint8_t phase_ = 0; // 0 cycle start, 1 first flash lit, 2 gap, 3 second flash lit
     bool double_ = false;
     bool seen_ = false;
