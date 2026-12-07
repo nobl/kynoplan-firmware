@@ -101,6 +101,8 @@ class NmeaEpochAssembler
     // Never closes an epoch by timeout: bytes are stamped once per drain, so a late stamp is not a late sentence.
     void feed(char c, uint32_t monotonicMs);
     void feed(const char *data, size_t len, uint32_t monotonicMs);
+    // Bytes were read past the line in progress (a receiver answer awaited): it is dropped, not continued.
+    void dropPartialLine() { inLine = lineOverflow = false; }
     // Emits the pending epoch if its timeout has passed, and a valid epoch whose GST wait is over. Call it after each
     // drain, once the UART has been emptied.
     void poll(uint32_t nowMs);

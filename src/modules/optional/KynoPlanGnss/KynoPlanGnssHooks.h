@@ -24,10 +24,26 @@ void kynoplanGnssOnDrainEnd(uint32_t monotonicMs);
 // True while a stream client needs NMEA, so the receiver must stay powered between position fixes.
 bool kynoplanGnssWantsReceiverAwake();
 
-// GPS -> module: the receiver acknowledged GST output for its current power session (never saved); false while it
-// sleeps or is off, and until it acknowledges again after a wake.
+// The receiver acknowledged GST output for its current power session (never saved); false while it sleeps or is off,
+// and until it acknowledges again after a wake. Main loop only; the setter stands in for the GPS thread in tests.
 void kynoplanGnssSetReceiverAccuracy(bool accepted);
 bool kynoplanGnssReceiverAccuracy();
+
+// GPS.cpp's Airoha receiver GST (ReceiverGst.h), all on the GPS thread. write sends one line; awaitAny blocks up to
+// waitMs for one of acks and reads the bytes it waits through, so the tap never sees them.
+struct KynoplanReceiverIo {
+    void (*write)(const char *line);
+    bool (*awaitAny)(const char *const *acks, size_t n, uint32_t waitMs, const char **matched);
+};
+// setup(): saves the receiver configuration with GST off; GST is due for this session RECEIVER_GST_SETTLE_MS later.
+void kynoplanGnssReceiverConfigured(const KynoplanReceiverIo &io, uint32_t nowMs);
+// setPowerState(): powered true at an Airoha receiver's power-up; false when any receiver leaves ACTIVE/IDLE.
+void kynoplanGnssReceiverPowered(bool powered, uint32_t nowMs);
+// runOnce(), receiver powered: turns GST on once due, blocking up to 2 x 500 ms; an unanswered pair is retried once.
+void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs);
+// The sink's NMEA line in progress is lost: bytes were read past it (receiver answers awaited above).
+using KynoplanGnssLineLostFn = void (*)();
+void kynoplanGnssSetLineLostTap(KynoplanGnssLineLostFn fn);
 
 // Module -> GPS: run the GPS thread now (once wantsAwake turns true) instead of at its next <= 5 s wake check.
 // Main-loop context only. Implemented in GPS.cpp; does nothing while the receiver is already searching.

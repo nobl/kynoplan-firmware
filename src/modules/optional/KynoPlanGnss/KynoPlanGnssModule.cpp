@@ -186,6 +186,7 @@ KynoPlanGnssModule::~KynoPlanGnssModule()
         kynoplanGnssSetLinkTap(nullptr);
         kynoplanGnssSetButtonTap(nullptr);
         kynoplanGnssSetTap(nullptr, nullptr, nullptr);
+        kynoplanGnssSetLineLostTap(nullptr);
         kynoplan::EnrollmentStore::setFactoryResetTarget(nullptr);
         instance = nullptr;
     }
@@ -212,6 +213,7 @@ bool KynoPlanGnssModule::start()
     logFilesystem(); // after the store's load, healthy or not
     instance = this;
     kynoplanGnssSetTap(tapByte, tapWantsAwake, tapDrainEnd);
+    kynoplanGnssSetLineLostTap(tapLineLost);
     kynoplanGnssSetButtonTap(tapButton);
     kynoplanGnssSetLinkTap(tapLink);
     kynoplanGnssSetClientFrameTap(tapClientFrame);
@@ -714,6 +716,12 @@ void KynoPlanGnssModule::tapByte(char c, uint32_t monotonicMs)
 {
     if (instance)
         instance->onNmeaByte(c, monotonicMs);
+}
+
+void KynoPlanGnssModule::tapLineLost()
+{
+    if (instance)
+        instance->assembler.dropPartialLine();
 }
 
 bool KynoPlanGnssModule::tapWantsAwake()

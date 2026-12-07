@@ -37,7 +37,8 @@
 // (cold start: a plausible but wrong fix_utc_ms); an empty or 9 quality reported as a present 0; a parsing change that
 // silently departs from what Meshtastic's own GPS path reads from the same sentences;
 // a stuck parser after an overlong line; decimation choosing the wrong seconds; a GGA-only epoch after a day or more
-// without epochs dated from the stale anchor, a whole day early.
+// without epochs dated from the stale anchor, a whole day early; a line cut by the GST enable's answer wait continued
+// with the middle of a later sentence (dropPartialLine()).
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: NmeaEpochAssembler must not be linked into an unflagged build (probed through a mangled symbol, which
@@ -204,6 +205,26 @@ static void test_gga_then_rmc_emits_one_complete_epoch(void)
     TEST_ASSERT_EQUAL_INT('A', e.rmcStatus);
     TEST_ASSERT_EQUAL_INT('A', e.rmcMode);
     TEST_ASSERT_EQUAL_UINT32(0, a.stats().badSentences);
+}
+
+// GPS.cpp's GST enable reads the receiver's answer (and whatever NMEA arrives with it) past the tap, so the tap's line in
+// progress can be cut anywhere and continue with the middle of a later sentence. dropPartialLine() ends it there: the
+// spliced line is neither parsed nor counted bad, and the parser resyncs at the next '$'.
+static void test_dropped_partial_line_does_not_splice_into_the_next_bytes(void)
+{
+    const std::string head = gga("123519.00"), tail = rmc("123520.00");
+    NmeaEpochAssembler a;
+    feedStr(a, head.substr(0, 20), 1000); // the drain stopped mid-GGA
+    a.dropPartialLine();
+    feedStr(a, tail.substr(20), 1500); // the next drain starts mid-RMC
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, a.stats().badSentences, "the partial line was continued with other bytes");
+    TEST_ASSERT_EQUAL_UINT32(0, a.stats().checksumErrors);
+    feedStr(a, gga("123521.00"), 2000);
+    feedStr(a, rmc("123521.00"), 2020);
+    std::vector<GnssEpoch> v = drain(a);
+    TEST_ASSERT_EQUAL_UINT32(1, v.size());
+    TEST_ASSERT_EQUAL_UINT32(tod(12, 35, 21), v[0].utcTodMs);
+    TEST_ASSERT_TRUE(v[0].valid);
 }
 
 // GSA/GSV/VTG/TXT between the pair belong to the same burst and must neither close the epoch nor count as bad.
@@ -1014,6 +1035,7 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_gga_then_rmc_emits_one_complete_epoch);
+    RUN_TEST(test_dropped_partial_line_does_not_splice_into_the_next_bytes);
     RUN_TEST(test_other_sentences_do_not_close_epoch);
     RUN_TEST(test_any_talker_id_accepted);
     RUN_TEST(test_split_at_every_byte_boundary_yields_identical_records);

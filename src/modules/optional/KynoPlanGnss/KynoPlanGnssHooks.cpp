@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "ReceiverGst.h"
 #include "configuration.h"
 #include "mesh/PhoneAPI.h"
 #include <atomic>
@@ -16,17 +17,58 @@ std::atomic<KynoplanClientFrameFn> tapOnClientFrame{nullptr}; // read from the B
 std::atomic<KynoplanPhonePullFn> tapPhonePull{nullptr};       // read from the BLE task
 KynoplanButtonFn tapOnButton = nullptr;
 std::atomic<int32_t> closesAhead{0}; // in-order closes whose onDisconnect has not run yet
-std::atomic<bool> receiverAccuracy{false};
+kynoplan::ReceiverGstSession gstSession;
+KynoplanGnssLineLostFn tapOnLineLost = nullptr;
+
+void lineLost()
+{
+    if (tapOnLineLost)
+        tapOnLineLost();
+}
 } // namespace
 
 void kynoplanGnssSetReceiverAccuracy(bool accepted)
 {
-    receiverAccuracy = accepted;
+    gstSession.accepted = accepted;
 }
 
 bool kynoplanGnssReceiverAccuracy()
 {
-    return receiverAccuracy.load();
+    return gstSession.accepted;
+}
+
+void kynoplanGnssSetLineLostTap(KynoplanGnssLineLostFn fn)
+{
+    tapOnLineLost = fn;
+}
+
+void kynoplanGnssReceiverConfigured(const KynoplanReceiverIo &io, uint32_t nowMs)
+{
+    kynoplan::saveReceiverConfigWithoutGst(io.write, io.awaitAny);
+    lineLost(); // after the save's answer wait
+    gstSession.arm(nowMs);
+}
+
+void kynoplanGnssReceiverPowered(bool powered, uint32_t nowMs)
+{
+    if (powered)
+        gstSession.arm(nowMs);
+    else
+        gstSession.clear();
+}
+
+void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs)
+{
+    if (!gstSession.due(nowMs))
+        return;
+    const kynoplan::GstAnswer answer = kynoplan::enableReceiverGst(io.write, io.awaitAny);
+    lineLost(); // after the GST answer wait
+    gstSession.answered(answer, nowMs);
+#if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
+    LOG_DEBUG("KynoPlan GNSS: receiver GST %s", answer == kynoplan::GstAnswer::ACCEPTED ? "on (not saved)"
+                                                : answer == kynoplan::GstAnswer::REFUSED ? "refused"
+                                                                                          : "unanswered");
+#endif
 }
 
 void kynoplanGnssSetPhonePullTap(KynoplanPhonePullFn fn)

@@ -108,6 +108,7 @@ class GPS : private concurrency::OSThread
 #endif
 #if defined(KYNOPLAN_GNSS_STREAM)
     friend void kynoplanGnssKick(); // reschedules this (privately inherited) thread
+    friend struct KynoplanGpsReceiverIo; // the receiver GST hooks' write and answer wait
 #endif
   public:
     meshtastic_Position p = meshtastic_Position_init_default;

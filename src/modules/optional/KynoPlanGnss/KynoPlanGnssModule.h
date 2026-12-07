@@ -160,6 +160,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
 
     static KynoPlanGnssModule *instance;
     static void tapByte(char c, uint32_t monotonicMs);
+    static void tapLineLost();
     static bool tapWantsAwake();
     static void tapDrainEnd(uint32_t monotonicMs);
     static bool tapButton(bool pressed, uint32_t nowMs);

@@ -24,7 +24,10 @@
 //    Capabilities response carries 2047 with GST accepted and 511 without, byte for byte;
 //  - SPEC 8.6: the worst-case sample with both fields still fits the size budget rows;
 //  - receiver commands: GST on is $PAIR062,8,1 and only the success answer turns the estimates on, a refusal is not
-//    retried, a missing answer is retried once; a save always turns GST off first and never follows the GST enable.
+//    retried, a missing answer is retried once; a save always turns GST off first and never follows the GST enable;
+//  - ReceiverGstSession (one receiver power session): due RECEIVER_GST_SETTLE_MS after arm(), wrap-safe; a pair left
+//    unanswered is due once more RECEIVER_GST_RETRY_MS later, once per session; a refusal is final; clear() (sleep)
+//    ends the estimates and any pending retry. GPS.cpp's use of it is pinned in test_kynoplan_gps_tap.
 //
 // Regressions guarded: a derivation in floating point or through the 2-decimal parser (0.249 read as a tie); a cap,
 // floor or empty-field rule missing; a GST compared as text, matched to another second, matched a day later, attached
@@ -32,7 +35,8 @@
 // the GST of the same drain, reorders epochs, restamps device_ms, or holds epochs while the receiver does not print GST;
 // a held pre-start epoch counted as the stream's first sample, or pulling the silence clock back (false RECEIVER_SILENT);
 // the fields sent under mask 511 or on NO_FIX; 2047 advertised without an accepted GST; a save sent after the GST
-// enable, a GST enable that trusts a refusal, or a save without GST off before it.
+// enable, a GST enable that trusts a refusal, or a save without GST off before it; a busy receiver left without GST
+// for its whole power session, a retry loop blocking the main loop, a refusal retried, a retry surviving a sleep.
 //
 // Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
 // case instead: gstEstimate() must not be linked into an unflagged build (probed through its mangled name, which the
@@ -204,7 +208,7 @@ bool fakeAwait(FakeReceiver &r, const char *const *acks, size_t n, uint32_t, con
     return true;
 }
 
-bool enableWith(FakeReceiver &r)
+GstAnswer enableWith(FakeReceiver &r)
 {
     return enableReceiverGst(
         [&r](const char *line) { r.writes.push_back(line); },
@@ -807,7 +811,7 @@ static void test_enable_success_answer_turns_estimates_on_and_never_saves(void)
 {
     FakeReceiver r;
     r.answers = {0};
-    TEST_ASSERT_TRUE(enableWith(r));
+    TEST_ASSERT_EQUAL((int)GstAnswer::ACCEPTED, (int)enableWith(r));
     TEST_ASSERT_EQUAL_UINT32(1, r.writes.size());
     TEST_ASSERT_EQUAL_STRING(RECEIVER_GST_ON, r.writes[0].c_str());
     for (const auto &w : r.writes)
@@ -819,7 +823,7 @@ static void test_enable_refusal_turns_estimates_off_without_retry(void)
     for (size_t i = 1; i < RECEIVER_GST_ACK_COUNT; i++) {
         FakeReceiver r;
         r.answers = {(int)i};
-        TEST_ASSERT_FALSE(enableWith(r));
+        TEST_ASSERT_EQUAL((int)GstAnswer::REFUSED, (int)enableWith(r));
         TEST_ASSERT_EQUAL_UINT32(1, r.writes.size());
     }
 }
@@ -828,15 +832,64 @@ static void test_enable_no_answer_retried_once_then_off(void)
 {
     FakeReceiver r;
     r.answers = {-1, -1};
-    TEST_ASSERT_FALSE(enableWith(r));
+    TEST_ASSERT_EQUAL((int)GstAnswer::UNANSWERED, (int)enableWith(r));
     TEST_ASSERT_EQUAL_UINT32(RECEIVER_GST_ATTEMPTS, r.writes.size());
     for (const auto &w : r.writes)
         TEST_ASSERT_EQUAL_STRING(RECEIVER_GST_ON, w.c_str());
 
     FakeReceiver late;
     late.answers = {-1, 0};
-    TEST_ASSERT_TRUE(enableWith(late));
+    TEST_ASSERT_EQUAL((int)GstAnswer::ACCEPTED, (int)enableWith(late));
     TEST_ASSERT_EQUAL_UINT32(2, late.writes.size());
+
+    FakeReceiver lateRefusal;
+    lateRefusal.answers = {-1, 3};
+    TEST_ASSERT_EQUAL((int)GstAnswer::REFUSED, (int)enableWith(lateRefusal));
+}
+
+// ReceiverGstSession: due exactly RECEIVER_GST_SETTLE_MS after arm(), also across the 32-bit wrap; accepted only on
+// the success answer.
+static void test_gst_session_is_due_after_the_settle_across_the_wrap(void)
+{
+    for (uint32_t armAt : {1000u, 0xFFFFFF00u}) {
+        ReceiverGstSession s;
+        TEST_ASSERT_FALSE(s.due(armAt));
+        s.arm(armAt);
+        TEST_ASSERT_FALSE(s.due(armAt + RECEIVER_GST_SETTLE_MS - 1));
+        TEST_ASSERT_TRUE(s.due(armAt + RECEIVER_GST_SETTLE_MS));
+        s.answered(GstAnswer::ACCEPTED, armAt + RECEIVER_GST_SETTLE_MS);
+        TEST_ASSERT_TRUE(s.accepted);
+        TEST_ASSERT_FALSE_MESSAGE(s.due(armAt + 60000), "an accepted session is due again");
+    }
+}
+
+// An unanswered pair is due once more RECEIVER_GST_RETRY_MS after it started, and only once per power session; a
+// refusal is final; arm() (the next power session) brings the retry back and clear() (sleep) cancels a pending one.
+static void test_gst_session_retries_an_unanswered_pair_once_per_power_session(void)
+{
+    ReceiverGstSession s;
+    s.arm(0);
+    s.answered(GstAnswer::UNANSWERED, 500);
+    TEST_ASSERT_FALSE(s.accepted);
+    TEST_ASSERT_FALSE(s.due(500 + RECEIVER_GST_RETRY_MS - 1));
+    TEST_ASSERT_TRUE_MESSAGE(s.due(500 + RECEIVER_GST_RETRY_MS), "no retry after an unanswered pair");
+    s.answered(GstAnswer::UNANSWERED, 500 + RECEIVER_GST_RETRY_MS);
+    TEST_ASSERT_FALSE_MESSAGE(s.due(500 + 10 * RECEIVER_GST_RETRY_MS), "a second retry");
+
+    s.arm(100000);
+    s.answered(GstAnswer::UNANSWERED, 100500);
+    TEST_ASSERT_TRUE_MESSAGE(s.due(100500 + RECEIVER_GST_RETRY_MS), "a new power session gets its retry back");
+    s.clear();
+    TEST_ASSERT_FALSE_MESSAGE(s.due(100500 + RECEIVER_GST_RETRY_MS), "a sleep keeps the retry pending");
+
+    s.arm(200000);
+    s.answered(GstAnswer::REFUSED, 200500);
+    TEST_ASSERT_FALSE_MESSAGE(s.due(200500 + RECEIVER_GST_RETRY_MS), "a refusal was retried");
+
+    s.arm(300000);
+    s.answered(GstAnswer::ACCEPTED, 300500);
+    s.clear();
+    TEST_ASSERT_FALSE_MESSAGE(s.accepted, "accepted outlives the power session");
 }
 
 static void test_save_turns_gst_off_first_and_waits_for_its_answer(void)
@@ -892,6 +945,8 @@ void setup()
     RUN_TEST(test_enable_success_answer_turns_estimates_on_and_never_saves);
     RUN_TEST(test_enable_refusal_turns_estimates_off_without_retry);
     RUN_TEST(test_enable_no_answer_retried_once_then_off);
+    RUN_TEST(test_gst_session_is_due_after_the_settle_across_the_wrap);
+    RUN_TEST(test_gst_session_retries_an_unanswered_pair_once_per_power_session);
     RUN_TEST(test_save_turns_gst_off_first_and_waits_for_its_answer);
     RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     exit(UNITY_END());
