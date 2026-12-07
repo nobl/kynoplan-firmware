@@ -1,10 +1,15 @@
 // KpCrypto backend for the nRF52840 CC310 (Adafruit nRFCrypto CRYS API), every call under cryptLock after begin().
 // Inputs are copied to RAM first: the CC310 DMA cannot read flash.
+
+// Every CRYS and nRFCrypto.Random call goes through KP_CC310_CALL (SchedulerGuard.h); allocation, wipes, micro-ecc stay out.
 #include "KpCryptoBackend.h"
 
 #if defined(KYNOPLAN_GNSS_STREAM) && defined(KP_CRYPTO_BACKEND_CC310)
 
+#include "FreeRTOS.h"
+#include "SchedulerGuard.h"
 #include "concurrency/Lock.h"
+#include "task.h"
 #include <Adafruit_nRFCrypto.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +32,29 @@ namespace
 {
 // Largest length the CRYS AES-CCM and RNG calls used here accept (16-bit length fields).
 constexpr size_t CRYS_MAX_LEN = UINT16_MAX;
+
+struct SchedulerPolicy {
+    static void suspend() { vTaskSuspendAll(); }
+    static void resume() { (void)xTaskResumeAll(); }
+#if KP_SCHED_GUARD_STATS
+    // The cycle counter, not micros(): the tick count is frozen while the scheduler is suspended.
+    static uint32_t stamp()
+    {
+        if (!dwt_enabled())
+            dwt_enable();
+        return DWT->CYCCNT;
+    }
+    static uint32_t usSince(uint32_t start) { return (DWT->CYCCNT - start) / (SystemCoreClock / 1000000U); }
+#endif
+};
+
+template <class F> auto guarded(F &&f) -> decltype(f())
+{
+    return runGuarded<SchedulerPolicy>(f);
+}
+
+// One library call under the guard. The argument must not itself contain a guarded call (the guard cannot nest).
+#define KP_CC310_CALL(...) guarded([&]() { return __VA_ARGS__; })
 
 concurrency::Lock *acquire(concurrency::Lock *l)
 {
@@ -78,7 +106,7 @@ template <typename T> class Scratch
 
 const CRYS_ECPKI_Domain_t *domain()
 {
-    return CRYS_ECPKI_GetEcDomain(CRYS_ECPKI_DomainID_secp256r1);
+    return KP_CC310_CALL(CRYS_ECPKI_GetEcDomain(CRYS_ECPKI_DomainID_secp256r1));
 }
 
 bool buildPublic(const uint8_t *pub, CRYS_ECPKI_UserPublKey_t *out, bool fullCheck)
@@ -86,10 +114,11 @@ bool buildPublic(const uint8_t *pub, CRYS_ECPKI_UserPublKey_t *out, bool fullChe
     Scratch<CRYS_ECPKI_BUILD_TempData_t> temp;
     uint8_t ram[P256_PUBKEY_LEN];
     memcpy(ram, pub, sizeof(ram));
-    if (!temp || !domain())
+    const CRYS_ECPKI_Domain_t *dom = domain();
+    if (!temp || !dom)
         return false;
-    CRYSError_t err = fullCheck ? CRYS_ECPKI_BuildPublKeyFullCheck(domain(), ram, sizeof(ram), out, temp.get())
-                                : CRYS_ECPKI_BuildPublKeyPartlyCheck(domain(), ram, sizeof(ram), out, temp.get());
+    CRYSError_t err = fullCheck ? KP_CC310_CALL(CRYS_ECPKI_BuildPublKeyFullCheck(dom, ram, sizeof(ram), out, temp.get()))
+                                : KP_CC310_CALL(CRYS_ECPKI_BuildPublKeyPartlyCheck(dom, ram, sizeof(ram), out, temp.get()));
     return err == CRYS_OK;
 }
 
@@ -97,7 +126,8 @@ bool buildPrivate(const uint8_t *priv, CRYS_ECPKI_UserPrivKey_t *out)
 {
     uint8_t ram[P256_SCALAR_LEN];
     memcpy(ram, priv, sizeof(ram));
-    bool ok = domain() && CRYS_ECPKI_BuildPrivKey(domain(), ram, sizeof(ram), out) == CRYS_OK;
+    const CRYS_ECPKI_Domain_t *dom = domain();
+    bool ok = dom && KP_CC310_CALL(CRYS_ECPKI_BuildPrivKey(dom, ram, sizeof(ram), out)) == CRYS_OK;
     secureWipe(ram, sizeof(ram));
     return ok;
 }
@@ -114,8 +144,8 @@ bool ccmLocked(SaSiAesEncryptMode_t mode, const uint8_t *key, const uint8_t *non
         memcpy(buf, aad, aadLen);
     if (len)
         memcpy(buf + aadLen, in, len);
-    bool ok = CRYS_AESCCM(mode, k, CRYS_AES_Key128BitSize, n, sizeof(n), buf, (uint32_t)aadLen, buf + aadLen, (uint32_t)len, out,
-                          CCM_TAG_LEN, mac) == CRYS_OK;
+    bool ok = KP_CC310_CALL(CRYS_AESCCM(mode, k, CRYS_AES_Key128BitSize, n, sizeof(n), buf, (uint32_t)aadLen, buf + aadLen,
+                                        (uint32_t)len, out, CCM_TAG_LEN, mac)) == CRYS_OK;
     secureWipe(buf, aadLen + len);
     secureWipe(k, sizeof(k));
     return ok;
@@ -156,7 +186,8 @@ bool publicKeyOnCurve(const uint8_t pub[P256_PUBKEY_LEN])
 bool generateKeyPair(uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN])
 {
     Cc310Session cc;
-    if (!cc.ok() || !domain())
+    const CRYS_ECPKI_Domain_t *dom = cc.ok() ? domain() : nullptr;
+    if (!dom)
         return false; // RNG not initialised: fail closed (SPEC 6.1)
     Scratch<CRYS_ECPKI_KG_TempData_t> temp;
     Scratch<CRYS_ECPKI_UserPrivKey_t> privKey;
@@ -164,10 +195,11 @@ bool generateKeyPair(uint8_t priv[P256_SCALAR_LEN], uint8_t pub[P256_PUBKEY_LEN]
     if (!temp || !privKey)
         return false;
     uint32_t privLen = P256_SCALAR_LEN, pubLen = P256_PUBKEY_LEN;
-    return CRYS_ECPKI_GenKeyPair(nRFCrypto.Random.getContext(), CRYS_RND_GenerateVector, domain(), privKey.get(), &pubKey,
-                                 temp.get(), nullptr) == CRYS_OK &&
-           CRYS_ECPKI_ExportPrivKey(privKey.get(), priv, &privLen) == CRYS_OK && privLen == P256_SCALAR_LEN &&
-           CRYS_ECPKI_ExportPublKey(&pubKey, CRYS_EC_PointUncompressed, pub, &pubLen) == CRYS_OK && pubLen == P256_PUBKEY_LEN;
+    return KP_CC310_CALL(CRYS_ECPKI_GenKeyPair(nRFCrypto.Random.getContext(), CRYS_RND_GenerateVector, dom, privKey.get(),
+                                               &pubKey, temp.get(), nullptr)) == CRYS_OK &&
+           KP_CC310_CALL(CRYS_ECPKI_ExportPrivKey(privKey.get(), priv, &privLen)) == CRYS_OK && privLen == P256_SCALAR_LEN &&
+           KP_CC310_CALL(CRYS_ECPKI_ExportPublKey(&pubKey, CRYS_EC_PointUncompressed, pub, &pubLen)) == CRYS_OK &&
+           pubLen == P256_PUBKEY_LEN;
 }
 
 // Caller holds a Cc310Session.
@@ -179,7 +211,8 @@ static bool verifyDigestLocked(const uint8_t *pub, const uint8_t *digest, const 
     memcpy(d, digest, sizeof(d));
     memcpy(s, sig, sizeof(s));
     return ctx && buildPublic(pub, &key, false) &&
-           CRYS_ECDSA_Verify(ctx.get(), &key, CRYS_ECPKI_AFTER_HASH_SHA256_mode, s, sizeof(s), d, sizeof(d)) == CRYS_OK;
+           KP_CC310_CALL(CRYS_ECDSA_Verify(ctx.get(), &key, CRYS_ECPKI_AFTER_HASH_SHA256_mode, s, sizeof(s), d, sizeof(d))) ==
+               CRYS_OK;
 }
 
 bool verifyDigest(const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA256_LEN], const uint8_t sig[P256_SIG_LEN])
@@ -192,7 +225,7 @@ bool verifyDigest(const uint8_t pub[P256_PUBKEY_LEN], const uint8_t digest[SHA25
 // blinding (signature unchanged). Called inside signDigest's Cc310Session.
 bool blindingRandom(uint8_t *dest, unsigned size)
 {
-    return size <= CRYS_MAX_LEN && nRFCrypto.Random.generate(dest, (uint16_t)size);
+    return size <= CRYS_MAX_LEN && KP_CC310_CALL(nRFCrypto.Random.generate(dest, (uint16_t)size));
 }
 
 // Not HardwareRNG::fill(): its end() would stop the library under Bluefruit LESC.
@@ -222,8 +255,15 @@ bool ecdh(const uint8_t priv[P256_SCALAR_LEN], const uint8_t peerPub[P256_PUBKEY
     CRYS_ECPKI_UserPublKey_t peer;
     uint32_t len = ECDH_SECRET_LEN;
     return temp && privKey && buildPrivate(priv, privKey.get()) && buildPublic(peerPub, &peer, false) &&
-           CRYS_ECDH_SVDP_DH(&peer, privKey.get(), secret, &len, temp.get()) == CRYS_OK && len == ECDH_SECRET_LEN;
+           KP_CC310_CALL(CRYS_ECDH_SVDP_DH(&peer, privKey.get(), secret, &len, temp.get())) == CRYS_OK && len == ECDH_SECRET_LEN;
 }
+
+#if KP_SCHED_GUARD_STATS
+SchedulerGuardStats cc310GuardStats()
+{
+    return SchedulerGuard<SchedulerPolicy>::stats();
+}
+#endif
 
 bool ccmEncrypt(const uint8_t key[AES128_KEY_LEN], const uint8_t nonce[CCM_NONCE_LEN], const uint8_t *aad, size_t aadLen,
                 const uint8_t *pt, size_t ptLen, uint8_t *ct, uint8_t tag[CCM_TAG_LEN], uint8_t *buf, size_t bufLen)

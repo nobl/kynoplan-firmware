@@ -5,6 +5,7 @@
 #include "FSCommon.h"
 #include "HapticProgram.h"
 #include "KpCrypto.h"
+#include "KpCryptoBackend.h"
 #include "KynoPlanGnssPort.h"
 #include "MeshService.h"
 #include "NodeDB.h"
@@ -638,6 +639,9 @@ void KynoPlanGnssModule::logStacks()
     void *ble = bleTask.load();
     LOG_DEBUG("KynoPlan GNSS: stack free words loop %u, BLE %u", (unsigned)uxTaskGetStackHighWaterMark((TaskHandle_t)loopTask),
               ble ? (unsigned)uxTaskGetStackHighWaterMark((TaskHandle_t)ble) : 0u);
+    const kynoplan::crypto::SchedulerGuardStats g = kynoplan::crypto::backend::cc310GuardStats();
+    LOG_DEBUG("KynoPlan GNSS: CC310 scheduler guard: %u calls, longest %u us, nested %u", (unsigned)g.guards, (unsigned)g.maxUs,
+              (unsigned)g.nested);
 #endif
 }
 

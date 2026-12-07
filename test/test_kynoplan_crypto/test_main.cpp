@@ -37,6 +37,14 @@
 //    when signing fails; its refusal vectors (off-curve point, zero ECDH secret, flipped CCM tag with the output
 //    wiped) are what they claim here, and a backend that accepts an off-curve point or ignores the CCM tag fails it.
 //    This host suite runs the OpenSSL backend only: the CC310 backend's refusals run only in that boot self-test;
+//  - SchedulerGuard (SchedulerGuard.h, the RAII scheduler suspension around each CC310 call so the BLE task cannot preempt
+//    the loop while it holds the library's busy-wait lock): one suspend and one resume per guard on every exit path
+//    (early return, exception), an inner guard neither suspends nor resumes and is counted, and the longest suspension
+//    is kept only under KYNOPLAN_GNSS_DIAG. The CC310 calls cannot run on the host, so KpCryptoCc310.cpp is scanned:
+//    every CRYS_/SaSi_ call and nRFCrypto use (begin() and Random.getContext() excepted) is inside KP_CC310_CALL(...),
+//    nothing inside one allocates, logs, locks or wipes, and the scan rejects the real source with any one guard removed
+//    (a regression: a new or edited CC310 call outside a guard, which lets a LESC DHKey request spin on a library lock
+//    the loop holds and the watchdog reset the tracker);
 //  - CcmStream (the 1 Hz path's fixed-buffer CCM) reproduces the envelopes, rejects oversize input and wipes outputs;
 //  - AES-128-CCM (13-byte nonce, 16-byte tag, 33-byte AAD) reproduces every envelope ciphertext||tag, and decryption
 //    rejects any changed tag, ciphertext, AAD, nonce or key and wipes the output buffer;
@@ -70,6 +78,9 @@ extern "C" void kpProbeUeccSignDeterministic() __asm__("uECC_sign_deterministic"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <regex>
+#include <sstream>
 #include <stdint.h>
 // After <stdint.h>: the generated tables use uint8_t.
 #include "KpCryptoVectors.h"
@@ -980,10 +991,250 @@ static void test_unflagged_probe_symbols_resolve_here(void)
     TEST_ASSERT_TRUE(&kpProbeUeccSignDeterministic != nullptr);
 }
 
+// ---- CC310 scheduler guard (SchedulerGuard.h) and the source-level check of KpCryptoCc310.cpp ----
+
+namespace
+{
+struct TestPolicy {
+    static int suspends, resumes;
+    static uint32_t clock;
+    static void suspend() { suspends++; }
+    static void resume() { resumes++; }
+    static uint32_t stamp() { return clock; }
+    static uint32_t usSince(uint32_t s) { return clock - s; }
+    static void reset()
+    {
+        suspends = resumes = 0;
+        clock = 0;
+        SchedulerGuard<TestPolicy>::resetForTest();
+    }
+};
+int TestPolicy::suspends = 0;
+int TestPolicy::resumes = 0;
+uint32_t TestPolicy::clock = 0;
+using TestGuard = SchedulerGuard<TestPolicy>;
+
+int earlyReturn(int path)
+{
+    TestGuard g;
+    if (path == 0)
+        return 10;
+    if (path == 1)
+        return 11;
+    return 12;
+}
+
+// Every KP_CC310_CALL( ... ) argument range of comment-stripped source (source has no #define of it left).
+std::string stripCommentsAndDirectives(const std::string &in)
+{
+    std::string out;
+    size_t i = 0;
+    bool lineStart = true;
+    while (i < in.size()) {
+        if (in.compare(i, 2, "//") == 0) {
+            while (i < in.size() && in[i] != '\n')
+                i++;
+        } else if (in.compare(i, 2, "/*") == 0) {
+            size_t e = in.find("*/", i + 2);
+            i = e == std::string::npos ? in.size() : e + 2;
+        } else if (lineStart && in[i] == '#') {
+            while (i < in.size() && in[i] != '\n')
+                i++;
+        } else {
+            lineStart = in[i] == '\n' || (lineStart && (in[i] == ' ' || in[i] == '\t'));
+            out += in[i++];
+        }
+    }
+    return out;
+}
+
+// Problems found in a CC310 backend source: a CRYS_/SaSi_ call or nRFCrypto use (begin(), Random.getContext() excepted)
+// outside KP_CC310_CALL(...), a nested KP_CC310_CALL, or a forbidden construct inside one.
+std::vector<std::string> cc310GuardProblems(const std::string &raw)
+{
+    const std::string src = stripCommentsAndDirectives(raw);
+    std::vector<std::pair<size_t, size_t>> regions;
+    const std::string marker = "KP_CC310_CALL(";
+    std::vector<std::string> problems;
+    for (size_t p = src.find(marker); p != std::string::npos; p = src.find(marker, p + 1)) {
+        size_t open = p + marker.size() - 1, depth = 0, i = open;
+        for (; i < src.size(); i++) {
+            if (src[i] == '(')
+                depth++;
+            else if (src[i] == ')' && --depth == 0)
+                break;
+        }
+        regions.push_back({open, i});
+    }
+    auto inside = [&](size_t pos, size_t *which) {
+        for (size_t r = 0; r < regions.size(); r++)
+            if (pos > regions[r].first && pos < regions[r].second) {
+                *which = r;
+                return true;
+            }
+        return false;
+    };
+    size_t which = 0;
+    for (size_t r = 0; r < regions.size(); r++) {
+        for (size_t q = 0; q < regions.size(); q++)
+            if (q != r && regions[q].first > regions[r].first && regions[q].first < regions[r].second)
+                problems.push_back("nested KP_CC310_CALL");
+        const std::string body = src.substr(regions[r].first, regions[r].second - regions[r].first);
+        for (const char *bad : {"malloc(", "calloc(", "free(", "LOG_", "lock(", "delay(", "secureWipe(", "Scratch<", "new "})
+            if (body.find(bad) != std::string::npos)
+                problems.push_back(std::string("forbidden inside guard: ") + bad);
+    }
+    const std::regex calls(R"(\b(?:CRYS_\w+|SaSi_\w+)\s*\()");
+    for (auto it = std::sregex_iterator(src.begin(), src.end(), calls); it != std::sregex_iterator(); ++it)
+        if (!inside((size_t)it->position(), &which))
+            problems.push_back("unguarded call " + it->str());
+    const std::regex lib(R"(\bnRFCrypto\s*\.\s*(\w+)(\s*\.\s*(\w+))?)");
+    for (auto it = std::sregex_iterator(src.begin(), src.end(), lib); it != std::sregex_iterator(); ++it) {
+        const std::string a = (*it)[1], b = (*it)[3];
+        const bool allowed = a == "begin" || (a == "Random" && b == "getContext");
+        if (!allowed && !inside((size_t)it->position(), &which))
+            problems.push_back("unguarded nRFCrypto." + a + "." + b);
+    }
+    return problems;
+}
+
+std::string readCc310Source()
+{
+    const std::string rel = "src/modules/optional/KynoPlanGnss/KpCryptoCc310.cpp";
+    std::string here = __FILE__;
+    const size_t cut = here.rfind("test/");
+    const std::string candidates[] = {cut == std::string::npos ? rel : here.substr(0, cut) + rel, rel};
+    for (const std::string &path : candidates) {
+        std::ifstream f(path, std::ios::binary);
+        if (f) {
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            return ss.str();
+        }
+    }
+    return "";
+}
+} // namespace
+
+static void test_scheduler_guard_suspends_once_and_resumes_on_every_path(void)
+{
+    TestPolicy::reset();
+    {
+        TestGuard g;
+        TEST_ASSERT_EQUAL_INT(1, TestPolicy::suspends);
+        TEST_ASSERT_EQUAL_INT(0, TestPolicy::resumes);
+        TEST_ASSERT_TRUE(TestGuard::active());
+    }
+    TEST_ASSERT_EQUAL_INT(1, TestPolicy::resumes);
+    TEST_ASSERT_FALSE(TestGuard::active());
+    for (int path = 0; path < 3; path++)
+        TEST_ASSERT_EQUAL_INT(10 + path, earlyReturn(path));
+    TEST_ASSERT_EQUAL_INT(4, TestPolicy::suspends);
+    TEST_ASSERT_EQUAL_INT(4, TestPolicy::resumes);
+    TEST_ASSERT_EQUAL_INT(7, runGuarded<TestPolicy>([] { return 7; }));
+    TEST_ASSERT_EQUAL_INT(5, TestPolicy::resumes);
+}
+
+static void test_scheduler_guard_resumes_when_the_call_throws(void)
+{
+    TestPolicy::reset();
+    bool caught = false;
+    try {
+        runGuarded<TestPolicy>([]() -> int { throw 1; });
+    } catch (int) {
+        caught = true;
+    }
+    TEST_ASSERT_TRUE(caught);
+    TEST_ASSERT_EQUAL_INT(1, TestPolicy::suspends);
+    TEST_ASSERT_EQUAL_INT(1, TestPolicy::resumes);
+    TEST_ASSERT_FALSE(TestGuard::active());
+}
+
+static void test_scheduler_guard_never_nests_and_counts_the_violation(void)
+{
+    TestPolicy::reset();
+    {
+        TestGuard outer;
+        {
+            TestGuard inner;
+            TEST_ASSERT_EQUAL_INT(1, TestPolicy::suspends);
+        }
+        TEST_ASSERT_EQUAL_INT(0, TestPolicy::resumes); // the inner guard must not resume the outer's suspension
+        TEST_ASSERT_TRUE(TestGuard::active());
+    }
+    TEST_ASSERT_EQUAL_INT(1, TestPolicy::resumes);
+    TEST_ASSERT_EQUAL_UINT32(1, TestGuard::stats().nested);
+    TEST_ASSERT_FALSE(TestGuard::active());
+}
+
+// Counters exist only under KYNOPLAN_GNSS_DIAG (a release build keeps no statistics).
+static void test_scheduler_guard_records_longest_suspension_only_under_diag(void)
+{
+    TestPolicy::reset();
+    const uint32_t spans[] = {5, 12, 7};
+    for (uint32_t span : spans) {
+        TestGuard g;
+        TestPolicy::clock += span;
+    }
+#if KP_SCHED_GUARD_STATS
+    TEST_ASSERT_EQUAL_UINT32(3, TestGuard::stats().guards);
+    TEST_ASSERT_EQUAL_UINT32(12, TestGuard::stats().maxUs);
+#else
+    TEST_ASSERT_EQUAL_UINT32(0, TestGuard::stats().guards);
+    TEST_ASSERT_EQUAL_UINT32(0, TestGuard::stats().maxUs);
+#endif
+}
+
+// SaSi_/CRYS_ calls cannot run on the host, so the CC310 backend source is scanned instead.
+static void test_cc310_backend_every_library_call_is_inside_one_guard(void)
+{
+    const std::string src = readCc310Source();
+    TEST_ASSERT_TRUE_MESSAGE(src.size() > 1000, "KpCryptoCc310.cpp not readable from the test");
+    const std::vector<std::string> problems = cc310GuardProblems(src);
+    for (const std::string &p : problems)
+        TEST_MESSAGE(p.c_str());
+    TEST_ASSERT_TRUE(problems.empty());
+    // The scan is not vacuous: the real guarded calls are present.
+    const std::string stripped = stripCommentsAndDirectives(src);
+    size_t n = 0;
+    for (size_t p = stripped.find("KP_CC310_CALL("); p != std::string::npos; p = stripped.find("KP_CC310_CALL(", p + 1))
+        n++;
+    TEST_ASSERT_TRUE(n >= 11); // one per CRYS call and the RNG call at the time of writing
+}
+
+// Negative controls: the checker rejects the real source with any single guard removed, and the synthetic cases.
+static void test_cc310_guard_check_rejects_each_removed_guard_and_nesting(void)
+{
+    const std::string src = readCc310Source();
+    TEST_ASSERT_TRUE(src.size() > 1000);
+    const std::string marker = "KP_CC310_CALL(";
+    size_t mutants = 0;
+    for (size_t p = src.find(marker); p != std::string::npos; p = src.find(marker, p + 1)) {
+        if (src.rfind('\n', p) != std::string::npos && src.compare(src.rfind('\n', p) + 1, 8, "#define ") == 0)
+            continue; // the macro definition itself
+        std::string mutant = src;
+        mutant.replace(p, marker.size(), "(");
+        TEST_ASSERT_FALSE_MESSAGE(cc310GuardProblems(mutant).empty(), "a guard was removed and the check still passed");
+        mutants++;
+    }
+    TEST_ASSERT_TRUE(mutants >= 11);
+    TEST_ASSERT_FALSE(cc310GuardProblems("void f() { KP_CC310_CALL(g(KP_CC310_CALL(CRYS_X(1)))); }").empty());
+    TEST_ASSERT_FALSE(cc310GuardProblems("void f() { KP_CC310_CALL(CRYS_X(malloc(4))); }").empty());
+    TEST_ASSERT_FALSE(cc310GuardProblems("void f() { nRFCrypto.Random.generate(a, 1); }").empty());
+    TEST_ASSERT_FALSE(cc310GuardProblems("void f() { SaSi_LibInit(); }").empty());
+    TEST_ASSERT_TRUE(cc310GuardProblems("void f() { KP_CC310_CALL(CRYS_X(1)); nRFCrypto.begin(); } // CRYS_Y(2)").empty());
+}
+
 void setup()
 {
     initializeTestEnvironment();
     UNITY_BEGIN();
+    RUN_TEST(test_scheduler_guard_suspends_once_and_resumes_on_every_path);
+    RUN_TEST(test_scheduler_guard_resumes_when_the_call_throws);
+    RUN_TEST(test_scheduler_guard_never_nests_and_counts_the_violation);
+    RUN_TEST(test_scheduler_guard_records_longest_suspension_only_under_diag);
+    RUN_TEST(test_cc310_backend_every_library_call_is_inside_one_guard);
+    RUN_TEST(test_cc310_guard_check_rejects_each_removed_guard_and_nesting);
     RUN_TEST(test_sha256_nist_vectors);
     RUN_TEST(test_sha256_incremental_reproduces_transcript_hash);
     RUN_TEST(test_hmac_sha256_rfc4231_short_and_long_key);

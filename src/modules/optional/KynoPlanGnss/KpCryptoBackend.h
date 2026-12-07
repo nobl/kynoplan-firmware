@@ -3,6 +3,7 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "KpCrypto.h"
+#include "SchedulerGuard.h"
 #include "configuration.h" // ARCH_NRF52 / ARCH_PORTDUINO come from the platform's architecture.h
 
 // Backend selection for KpCrypto. Exactly one of the KP_CRYPTO_BACKEND_* macros is 1.
@@ -46,6 +47,10 @@ bool ccmEncrypt(const uint8_t key[AES128_KEY_LEN], const uint8_t nonce[CCM_NONCE
                 const uint8_t *pt, size_t ptLen, uint8_t *ct, uint8_t tag[CCM_TAG_LEN], uint8_t *buf, size_t bufLen);
 bool ccmDecrypt(const uint8_t key[AES128_KEY_LEN], const uint8_t nonce[CCM_NONCE_LEN], const uint8_t *aad, size_t aadLen,
                 const uint8_t *ct, size_t ctLen, const uint8_t tag[CCM_TAG_LEN], uint8_t *pt, uint8_t *buf, size_t bufLen);
+#if defined(KP_CRYPTO_BACKEND_CC310) && defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
+// Scheduler-suspension counters of the CC310 calls (guard count, nesting violations, longest suspension).
+SchedulerGuardStats cc310GuardStats();
+#endif
 } // namespace backend
 
 // Vendored micro-ecc P-256 helpers (third_party/micro-ecc via KpUecc.cpp), implemented in KpCrypto.cpp; the HMAC uses the
