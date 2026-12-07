@@ -62,6 +62,9 @@
 //     the module has no call path into PositionModule.)
 //   - SPEC 14.7: every session end leaves kynoplanGnssWantsReceiverAwake() false, so GPS.cpp lets the receiver sleep.
 //   - SPEC 9.2 / design 2.4: StartStream wakes a sleeping GPS thread at once (the kick), not at its next 5 s check.
+//   - v1.1 4.3 / 9.3 (review DEF-003, TEST-002): GetCapabilities reads the GPS thread's receiver flag as it is at the
+//     request (2047 or 511), also when no drain end followed the change; a drain end hands the flag to the assembler
+//     (a valid epoch waits for its GST only while it is set) and notes each valid epoch that leaves for the status LED.
 //   - SPEC 6.2 / 3.4 Q2: outside an enrollment transaction the module never owns the user button, so clicks and long
 //     presses keep their normal ButtonThread handling; while one is established at WAITING_FOR_HOLD it owns the button
 //     (a long press reaches no stock handling) and the tick commits through the tap.
@@ -92,7 +95,8 @@
 // that sends unsolicited port-300 frames; a sample sent into an occupied phone queue or displacing a mesh packet;
 // dropped_total off by one; a frame "sent" into a full queue; the link tied to the global api_state; the store not
 // registered as the factory-reset target; any mesh-side effect of a stream; the wantsAwake mirror not cleared on
-// teardown; the kick lost; the module claiming the user button; a rebroadcast mode silencing the module; the side-queue
+// teardown; the kick lost; 2047 advertised after the receiver slept; the GST wait or the LED fix not wired to the drain
+// end; the module claiming the user button; a rebroadcast mode silencing the module; the side-queue
 // pull without its TYPE_BLE check or ahead of getForPhone(); port 300 still sent through toPhoneQueue; no flush at a
 // close or want_config; queueEmpty() ignoring the side queue; no fromNum bump; a drop before the side queue drained or
 // the grace ended, a frame accepted after the request, or a new connection dropped for the old one; a packetPool
@@ -285,6 +289,7 @@ static void stockClientControl(void (*whileConnected)())
 #include "modules/AdminModule.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnss.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
+#include "modules/optional/KynoPlanGnss/LedHeartbeat.h"
 #include "support/FakeGpsSerial.h"
 #include "support/KpProtocolVectorsV1.h"
 #include "support/KynoPlanTestClient.h"
@@ -522,6 +527,8 @@ void tearDown(void)
     KynoPlanGnssModule::disconnectResultForTest_ = nullptr;
     KynoPlanGnssModule::bondAccessForTest_ = nullptr;
     KynoPlanGnssModule::phonePoolDryForTest_ = false;
+    kynoplanGnssSetReceiverAccuracy(false); // process-wide, like the GPS thread's flag
+    kynoplan::ledHeartbeat = kynoplan::LedHeartbeat();
     if (savedUserButton) {
         UserButtonThread = savedUserButton;
         savedUserButton = nullptr;
@@ -1942,6 +1949,63 @@ void test_stream_start_kicks_the_sleeping_gps_thread(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gpsShim->scheduledInterval(), "StartStream must kick the GPS thread");
     gpsShim->tick();
     TEST_ASSERT_EQUAL_MESSAGE(GPS_IDLE, gpsShim->state(), "the kicked run powers the receiver for the stream");
+}
+
+static uint32_t capabilitiesFields(uint32_t requestId)
+{
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    const kptest::Frame caps = client->request(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, requestId));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, caps.which_body);
+    return caps.body.capabilities.available_fields;
+}
+
+// v1.1 4.3 (review DEF-003): available_fields follows the GPS thread's receiver flag at the GetCapabilities, also when
+// the receiver went to sleep after the last drain end (GPS::setPowerState() clears the flag, no drain end follows).
+void test_capabilities_follow_the_receiver_flag_without_a_drain_end(void)
+{
+    kynoplanGnssSetReceiverAccuracy(true);
+    kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
+    TEST_ASSERT_EQUAL_UINT32(AVAILABLE_FIELDS_WITH_ACCURACY, capabilitiesFields(61));
+    kynoplanGnssSetReceiverAccuracy(false); // the receiver sleeps in the same GPS run, after its drain end
+    TEST_ASSERT_EQUAL_UINT32(AVAILABLE_FIELDS, capabilitiesFields(62));
+    kynoplanGnssSetReceiverAccuracy(true);
+    TEST_ASSERT_EQUAL_UINT32(AVAILABLE_FIELDS_WITH_ACCURACY, capabilitiesFields(63));
+}
+
+/// True if the status LED's next heartbeat cycle is the double flash (a valid fix noted in the last 3 s).
+static bool ledShowsFix()
+{
+    kynoplan::ledHeartbeat.restart();
+    kynoplan::ledHeartbeat.step(Time::getMillis());
+    return kynoplan::ledHeartbeat.step(Time::getMillis()).nextInMs == LED_DOUBLE_GAP_MS - LED_FLASH_MS;
+}
+
+static void feedFixWithoutGst(const std::string &hms, uint32_t mono)
+{
+    const std::string burst = nmea("GPGGA," + hms + ",4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,") +
+                              nmea("GPRMC," + hms + ",A,4807.038,N,01131.000,E,000.0,000.0,010130,,,A");
+    for (char c : burst)
+        kynoplanGnssOnNmeaByte(c, mono);
+}
+
+// The drain end hands the GPS thread's flag to the assembler: while the receiver accepted GST a valid epoch waits for
+// its GST (GST_WAIT_MS) before it leaves; without it, the epoch leaves at its drain end. Each valid epoch that leaves
+// notes a fix for the status LED (noteFix), so the LED shows the fix only once the epoch is out.
+void test_drain_end_hands_the_flag_to_the_assembler_and_notes_the_fix(void)
+{
+    for (bool accuracy : {true, false}) {
+        kynoplan::ledHeartbeat = kynoplan::LedHeartbeat();
+        kynoplanGnssSetReceiverAccuracy(accuracy);
+        const uint32_t mono = (uint32_t)Time::getMillisMonotonic();
+        kynoplanGnssOnDrainEnd(mono); // the previous drain end handed the flag over
+        feedFixWithoutGst(accuracy ? "120000.00" : "120002.00", mono);
+        kynoplanGnssOnDrainEnd(mono);
+        TEST_ASSERT_EQUAL_MESSAGE(!accuracy, ledShowsFix(), accuracy ? "no wait for GST" : "a wait without GST");
+        Time::advanceTestMillis(NmeaEpochAssembler::GST_WAIT_MS);
+        kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
+        TEST_ASSERT_TRUE_MESSAGE(ledShowsFix(), "a valid epoch that left noted no fix");
+        Time::advanceTestMillis(1000);
+    }
 }
 
 struct EventCounter {
@@ -3553,6 +3617,8 @@ void setup()
     RUN_TEST(test_mesh_side_effects_identical_with_and_without_a_stream);
     RUN_TEST(test_every_teardown_leaves_the_receiver_free);
     RUN_TEST(test_stream_start_kicks_the_sleeping_gps_thread);
+    RUN_TEST(test_capabilities_follow_the_receiver_flag_without_a_drain_end);
+    RUN_TEST(test_drain_end_hands_the_flag_to_the_assembler_and_notes_the_fix);
     RUN_TEST(test_user_button_is_never_owned);
     RUN_TEST(test_enrollment_glue_hardware_id_and_owned_button);
     RUN_TEST(test_link_event_before_runOnce_ends_transaction_before_the_hold);

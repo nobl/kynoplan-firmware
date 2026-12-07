@@ -429,6 +429,8 @@ int32_t KynoPlanGnssModule::runOnce()
     loopTask = currentTask();
 #endif
     syncLink(); // a CONNECTED is the engine's before any frame of its link
+    // GetCapabilities reads the GPS thread's flag as it is now: the receiver may have slept after the last drain end.
+    engine.setReceiverAccuracy(kynoplanGnssReceiverAccuracy());
     if (frameSpaced && Throttle::deadlinePassedAt(Time::getMillis(), nextFrameAtMs))
         frameSpaced = false; // cleared even with nothing queued: a stale deadline would read as future after the wrap
     if (!frameSpaced)
