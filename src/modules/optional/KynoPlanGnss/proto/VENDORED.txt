@@ -1,24 +1,24 @@
 KynoPlan Enhanced GNSS protocol schema, vendored for the KynoPlan GNSS module (nanopb codec).
 
 Upstream:  kynoplan-protocol (the KynoPlan protocol contract repository)
-Tag:       contract-v1.0.2 (annotated tag 8f42e0a)
-Commit:    0e5f8d11001612027ac1774b596e36154cbe9cae
+Tag:       none (contract-v1.1 draft #47, untagged; re-point Tag, Commit and regen.py to the merged tag before release)
+Commit:    5054f4655856506bffc21196219a20604118ce3d
 License:   Apache-2.0. LICENSE and NOTICE verbatim; byte-identical at contract-v1.0.2 to the copies first vendored from
            contract-v0.1 (LICENSE) and contract-v0.1.1 (NOTICE).
 
-Files (byte-identical to contract-v1.0.2:proto/kynoplan/gnss/v1/<file>, unchanged since contract-v1.0):
-  kynoplan_gnss.proto    sha256 a93f91b8583dbf4ce11a413158db47c6b75009cd9ae0a7f91d28d83f4ec152c3
+Files (byte-identical to 5054f46:proto/kynoplan/gnss/v1/<file>; .options unchanged since contract-v1.0):
+  kynoplan_gnss.proto    sha256 cd4714b85023e1dfefac50562e3db9f8b8c102dffeacfdc2703c058ceaecbe1c
   kynoplan_gnss.options  sha256 821ac32b302b222973ecee653b9e14757c099a8061f6842bf0a696efd401a807
 
-Vectors (test/support/<file>, exported by the tag's tools/export_c_v1_vectors.py; update this pin when re-exporting):
-  KpProtocolVectorsV1.h  sha256 1827b2fd6705c51a5f140545f3b28a8c37e6a5278e986f2584d28285c172c0ad
+Vectors (test/support/<file>, exported by the pinned commit's tools/export_c_v1_vectors.py; update this pin when re-exporting):
+  KpProtocolVectorsV1.h  sha256 be9d439275ba1e7257d35b0b466b7dc24a7c97bcb9bf09fbef0f9bea19e11fbc
 
 Generated: ../generated/kynoplan_gnss.pb.h, ../generated/kynoplan_gnss.pb.c.inc (compiled only through
            ../KpProtoPb.cpp). Do not edit; regenerate.
 Generator: nanopb-0.4.9.3 (.pio/libdeps/*/Nanopb/generator/nanopb_generator.py, the platformio.ini lib_deps pin
            nanopb/archive/0.4.93.zip), grpcio-tools 1.85.4 (protobuf 7.36.2) from the PlatformIO penv.
 Command:   ~/.platformio/penv/bin/python src/modules/optional/KynoPlanGnss/proto/regen.py [--check]
-           which verifies the tag commit and the byte equality above, then runs, in src/modules/optional/KynoPlanGnss:
+           which verifies the pinned commit and the byte equality above, then runs, in src/modules/optional/KynoPlanGnss:
            python nanopb_generator.py --protoc-opt=--experimental_allow_proto3_optional --error-on-unmatched -q
                   -I proto -S .c.inc -D <outdir> kynoplan_gnss.proto
            and rejects output with callback or pointer fields. --check exits 1 if generated/ is stale.

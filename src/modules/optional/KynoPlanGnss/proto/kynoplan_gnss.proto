@@ -6,6 +6,7 @@
 // v1 is a new wire major (SPEC 12): protocol_version = 0x00010000, labels "KPGNSS-v1/...". Messages that v1 keeps
 // from v0 keep their field numbers and meaning. The v0 enrollment surface (HOLD arming, comparison code, radio
 // enrollment) is removed; its field numbers and names are reserved and never reused.
+// Contract v1.1 (draft, additive, protocol_version unchanged): StreamSample.h_accuracy_dm (19), v_accuracy_dm (20).
 //
 // Transport: one Frame per Meshtastic MeshPacket, decoded.portnum = 300, decoded.payload = serialized Frame,
 // exchanged only between the phone and its directly connected node over the BLE PhoneAPI (to = from = the local
@@ -103,9 +104,11 @@ enum SampleField {
   SAMPLE_FIELD_HDOP = 64;
   SAMPLE_FIELD_SATS_USED = 128;
   SAMPLE_FIELD_GGA_QUALITY = 256;
-  // Reserved for receivers that expose them (NOT provided by the X1):
+  // Contract v1.1 (SPEC 4.3, 9.3): receiver estimates h_accuracy_dm / v_accuracy_dm. The X1 sets both bits only
+  // when its receiver accepted GST at the start of the receiver power session; otherwise both are clear.
   SAMPLE_FIELD_H_ACCURACY = 512;
   SAMPLE_FIELD_V_ACCURACY = 1024;
+  // Reserved for receivers that expose them (NOT provided by the X1):
   SAMPLE_FIELD_PDOP = 2048;
   SAMPLE_FIELD_FIX_TYPE = 4096;
 }
@@ -392,6 +395,10 @@ message StreamSample {
   optional fixed32 hdop_x100 = 16;
   optional fixed32 sats_used = 17;
   optional fixed32 gga_quality = 18;         // NMEA GGA fix quality 0..8
+  // Contract v1.1 (SPEC 9.3): receiver estimates from the GST of the same epoch, decimetres, 1..100000 when sent;
+  // NEW_FIX only. Absent or 0 = unknown. Not a confidence interval and not a guaranteed error bound.
+  optional fixed32 h_accuracy_dm = 19;       // sqrt(LatD^2 + LonD^2), 1-sigma horizontal error radius estimate
+  optional fixed32 v_accuracy_dm = 20;       // AltD, 1-sigma vertical error estimate
 }
 
 enum SampleKind {

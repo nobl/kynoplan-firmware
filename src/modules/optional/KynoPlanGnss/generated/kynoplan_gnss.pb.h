@@ -34,9 +34,11 @@ typedef enum _kynoplan_gnss_v1_SampleField {
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_HDOP = 64,
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_SATS_USED = 128,
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_GGA_QUALITY = 256,
-    /* Reserved for receivers that expose them (NOT provided by the X1): */
+    /* Contract v1.1 (SPEC 4.3, 9.3): receiver estimates h_accuracy_dm / v_accuracy_dm. The X1 sets both bits only
+ when its receiver accepted GST at the start of the receiver power session; otherwise both are clear. */
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_H_ACCURACY = 512,
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_V_ACCURACY = 1024,
+    /* Reserved for receivers that expose them (NOT provided by the X1): */
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_PDOP = 2048,
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_FIX_TYPE = 4096
 } kynoplan_gnss_v1_SampleField;
@@ -389,6 +391,12 @@ typedef struct _kynoplan_gnss_v1_StreamSample {
     uint32_t sats_used;
     bool has_gga_quality;
     uint32_t gga_quality; /* NMEA GGA fix quality 0..8 */
+    /* Contract v1.1 (SPEC 9.3): receiver estimates from the GST of the same epoch, decimetres, 1..100000 when sent;
+ NEW_FIX only. Absent or 0 = unknown. Not a confidence interval and not a guaranteed error bound. */
+    bool has_h_accuracy_dm;
+    uint32_t h_accuracy_dm; /* sqrt(LatD^2 + LonD^2), 1-sigma horizontal error radius estimate */
+    bool has_v_accuracy_dm;
+    uint32_t v_accuracy_dm; /* AltD, 1-sigma vertical error estimate */
 } kynoplan_gnss_v1_StreamSample;
 
 /* ---------------------------------------------------------------------------------------------------------
@@ -601,7 +609,7 @@ extern "C" {
 #define kynoplan_gnss_v1_Enrollments_init_default {0, {kynoplan_gnss_v1_EnrollmentInfo_init_default, kynoplan_gnss_v1_EnrollmentInfo_init_default, kynoplan_gnss_v1_EnrollmentInfo_init_default, kynoplan_gnss_v1_EnrollmentInfo_init_default}}
 #define kynoplan_gnss_v1_EnrollmentInfo_init_default {{0, {0}}, "", 0, 0}
 #define kynoplan_gnss_v1_StreamStatus_init_default {_kynoplan_gnss_v1_StreamState_MIN, 0, 0, 0, _kynoplan_gnss_v1_RateEffect_MIN, 0, 0, 0, 0, 0, 0, _kynoplan_gnss_v1_ReceiverState_MIN, _kynoplan_gnss_v1_Availability_MIN}
-#define kynoplan_gnss_v1_StreamSample_init_default {0, 0, 0, _kynoplan_gnss_v1_SampleKind_MIN, 0, 0, 0, _kynoplan_gnss_v1_ReceiverState_MIN, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
+#define kynoplan_gnss_v1_StreamSample_init_default {0, 0, 0, _kynoplan_gnss_v1_SampleKind_MIN, 0, 0, 0, _kynoplan_gnss_v1_ReceiverState_MIN, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
 #define kynoplan_gnss_v1_Error_init_default      {_kynoplan_gnss_v1_ErrorCode_MIN, 0, 0, 0}
 #define kynoplan_gnss_v1_Frame_init_zero         {0, 0, 0, {kynoplan_gnss_v1_GetCapabilities_init_zero}}
 #define kynoplan_gnss_v1_GetCapabilities_init_zero {0}
@@ -633,7 +641,7 @@ extern "C" {
 #define kynoplan_gnss_v1_Enrollments_init_zero   {0, {kynoplan_gnss_v1_EnrollmentInfo_init_zero, kynoplan_gnss_v1_EnrollmentInfo_init_zero, kynoplan_gnss_v1_EnrollmentInfo_init_zero, kynoplan_gnss_v1_EnrollmentInfo_init_zero}}
 #define kynoplan_gnss_v1_EnrollmentInfo_init_zero {{0, {0}}, "", 0, 0}
 #define kynoplan_gnss_v1_StreamStatus_init_zero  {_kynoplan_gnss_v1_StreamState_MIN, 0, 0, 0, _kynoplan_gnss_v1_RateEffect_MIN, 0, 0, 0, 0, 0, 0, _kynoplan_gnss_v1_ReceiverState_MIN, _kynoplan_gnss_v1_Availability_MIN}
-#define kynoplan_gnss_v1_StreamSample_init_zero  {0, 0, 0, _kynoplan_gnss_v1_SampleKind_MIN, 0, 0, 0, _kynoplan_gnss_v1_ReceiverState_MIN, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
+#define kynoplan_gnss_v1_StreamSample_init_zero  {0, 0, 0, _kynoplan_gnss_v1_SampleKind_MIN, 0, 0, 0, _kynoplan_gnss_v1_ReceiverState_MIN, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0, false, 0}
 #define kynoplan_gnss_v1_Error_init_zero         {_kynoplan_gnss_v1_ErrorCode_MIN, 0, 0, 0}
 
 /* Field tags (for use in manual encoding/decoding) */
@@ -737,6 +745,8 @@ extern "C" {
 #define kynoplan_gnss_v1_StreamSample_hdop_x100_tag 16
 #define kynoplan_gnss_v1_StreamSample_sats_used_tag 17
 #define kynoplan_gnss_v1_StreamSample_gga_quality_tag 18
+#define kynoplan_gnss_v1_StreamSample_h_accuracy_dm_tag 19
+#define kynoplan_gnss_v1_StreamSample_v_accuracy_dm_tag 20
 #define kynoplan_gnss_v1_Error_code_tag          1
 #define kynoplan_gnss_v1_Error_retry_after_ms_tag 2
 #define kynoplan_gnss_v1_Error_supported_version_min_tag 3
@@ -1068,7 +1078,9 @@ X(a, STATIC,   OPTIONAL, FIXED32,  speed_mm_s,       14) \
 X(a, STATIC,   OPTIONAL, FIXED32,  course_cdeg,      15) \
 X(a, STATIC,   OPTIONAL, FIXED32,  hdop_x100,        16) \
 X(a, STATIC,   OPTIONAL, FIXED32,  sats_used,        17) \
-X(a, STATIC,   OPTIONAL, FIXED32,  gga_quality,      18)
+X(a, STATIC,   OPTIONAL, FIXED32,  gga_quality,      18) \
+X(a, STATIC,   OPTIONAL, FIXED32,  h_accuracy_dm,    19) \
+X(a, STATIC,   OPTIONAL, FIXED32,  v_accuracy_dm,    20)
 #define kynoplan_gnss_v1_StreamSample_CALLBACK NULL
 #define kynoplan_gnss_v1_StreamSample_DEFAULT NULL
 
@@ -1179,7 +1191,7 @@ extern const pb_msgdesc_t kynoplan_gnss_v1_Error_msg;
 #define kynoplan_gnss_v1_SetStreamRate_size      6
 #define kynoplan_gnss_v1_StartStream_size        6
 #define kynoplan_gnss_v1_StopStream_size         0
-#define kynoplan_gnss_v1_StreamSample_size       91
+#define kynoplan_gnss_v1_StreamSample_size       103
 #define kynoplan_gnss_v1_StreamStatus_size       53
 
 #ifdef __cplusplus
