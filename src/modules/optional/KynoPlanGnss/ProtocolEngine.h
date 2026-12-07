@@ -24,6 +24,8 @@ namespace kynoplan
 
 // 4.3 X1 Capabilities for the given availability.
 void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &out);
+// The same with available_fields = availableFields (4.3 v1.1: 2047 while the receiver accepted GST, else 511).
+void fillCapabilities(Availability availability, uint32_t availableFields, kynoplan_gnss_v1_Capabilities &out);
 
 // SPEC 3.6-3.8, 4-9, 12 on the main loop: pre-session requests, the BLE enrollment with its HOLD, the handshake, one
 // session and its stream. Draws per answered Hello / Begin: id (redrawn while 0), nonce, and the Hello's ephemeral key.
@@ -55,8 +57,11 @@ class ProtocolEngine
     void onEpoch(const GnssEpoch &e)
     {
         applyFactoryReset();
-        stream_.onEpoch(e, availability());
+        stream_.onEpoch(e, availability(), availableFields());
     }
+    // 4.3 (v1.1): the receiver accepted GST at the start of its current power session (glue, every GPS drain).
+    void setReceiverAccuracy(bool accepted) { receiverAccuracy_ = accepted; }
+    uint32_t availableFields() const { return receiverAccuracy_ ? AVAILABLE_FIELDS_WITH_ACCURACY : AVAILABLE_FIELDS; }
     // Timers (to a queued frame's ingress, 10.4), store tick, signals, heartbeat (not judged if !judgeSilence: the loop was
     // just held) and hand-off; ms until next due (at most 10000 idle, 250 streaming, 20 with a sample pending).
     uint32_t poll(uint32_t nowMs, bool frameQueued, uint32_t oldestIngressMs, bool judgeSilence = true);
@@ -214,6 +219,7 @@ class ProtocolEngine
     TxnState fedTxnState_ = TxnState::NONE; // what LinkPolicy last heard of the transaction
     uint32_t fedTxnGeneration_ = 0;
     bool selfTestOk_ = false;
+    bool receiverAccuracy_ = false;
     // A READ_ERROR load or a failed first identity write is retried from poll(): first 1 s after it, each wait doubling
     // up to 10 min.
     static constexpr uint32_t LOAD_RETRY_MIN_MS = 1000;

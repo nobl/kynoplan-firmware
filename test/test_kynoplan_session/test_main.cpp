@@ -24,6 +24,9 @@
 //    length at field_length, a field over its nanopb buffer at decode (request_id 0); a well-formed INITIAL Begin on an
 //    enrolled device is ALREADY_ENROLLED, a Proof for no transaction ERROR_ENROLLMENT_EXPIRED. None of them stores,
 //    counts a failure, or touches a live session or a pending handshake;
+//  - SPEC 4.3 / 9.3 (contract v1.1 draft): available_fields is 2047 while setReceiverAccuracy(true) (the receiver
+//    accepted GST this power session) and 511 otherwise, at every GetCapabilities, and a sample carries an epoch's
+//    h/v_accuracy_dm only under the same state; the derivation and fixture bytes are test_kynoplan_accuracy;
 //  - SPEC 8.4 / negative ciphertext_177: a secure frame too large for the Frame decode is, with a session live,
 //    dropped silently and counted towards the 3-failure limit (the third ends the session); without one it is an
 //    undecodable frame (MALFORMED, request_id 0);
@@ -770,6 +773,63 @@ static void test_getCapabilities_answered_for_any_version_with_x1_values(void)
         expectNothingSent();
     }
     TEST_ASSERT_FALSE(rig->engine.handshakePending());
+}
+
+// SPEC 4.3 (v1.1): available_fields follows the receiver's GST answer of its current power session, at every read.
+static void test_getCapabilities_availableFields_follow_receiver_accuracy(void)
+{
+    const bool accepted[] = {true, false, true};
+    const uint32_t want[] = {2047, 511, 2047};
+    for (size_t i = 0; i < 3; i++) {
+        rig->engine.setReceiverAccuracy(accepted[i]);
+        TEST_ASSERT_EQUAL_UINT32(want[i], rig->engine.availableFields());
+        feed(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 7 + (uint32_t)i)));
+        Frame f = take();
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, f.which_body);
+        TEST_ASSERT_EQUAL_UINT32(want[i], f.body.capabilities.available_fields);
+        expectNothingSent();
+    }
+}
+
+// SPEC 9.3 (v1.1) through the engine: an epoch's receiver estimates reach the sealed sample only while the receiver
+// accepted GST, with the same mask the Capabilities response advertises.
+static void test_stream_sample_carries_estimates_only_while_receiver_accuracy_on(void)
+{
+    PeerClient cl;
+    enroll(cl.key);
+    connect(cl);
+    SecureMessage start = msgOf(kynoplan_gnss_v1_SecureMessage_start_stream_tag, 40);
+    start.body.start_stream.requested_period_ms = 1000;
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, request(cl, start).which_body);
+
+    const bool accepted[] = {true, false};
+    for (size_t i = 0; i < 2; i++) {
+        advance(1000);
+        rig->engine.setReceiverAccuracy(accepted[i]);
+        GnssEpoch e = {};
+        e.valid = e.hasGga = e.hasRmc = e.hasPosition = e.hasDate = true;
+        e.utcTodMs = 36942000 + 1000 * (uint32_t)i;
+        e.fixUtcMs = INT64_C(1780308942000) + 1000 * (int64_t)i;
+        e.epochCounter = 1 + (uint32_t)i;
+        e.deviceMsFirstByte = e.deviceMsComplete = rig->clock.ms;
+        e.latE7 = 473769123;
+        e.lonE7 = -1225012345;
+        e.hasHAccuracy = e.hasVAccuracy = true;
+        e.hAccuracyDm = 67;
+        e.vAccuracyDm = 118;
+        rig->engine.onEpoch(e);
+        rig->engine.poll();
+        SecureMessage m = openResponse(cl);
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_sample_tag, m.which_body);
+        const auto &s = m.body.sample;
+        TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, s.kind);
+        TEST_ASSERT_EQUAL(accepted[i], s.has_h_accuracy_dm);
+        TEST_ASSERT_EQUAL(accepted[i], s.has_v_accuracy_dm);
+        if (accepted[i]) {
+            TEST_ASSERT_EQUAL_UINT32(67, s.h_accuracy_dm);
+            TEST_ASSERT_EQUAL_UINT32(118, s.v_accuracy_dm);
+        }
+    }
 }
 
 static void test_getAuthorizationStatus_reports_slots_device_id_lockout_and_session(void)
@@ -1934,6 +1994,8 @@ void setup()
     initializeTestEnvironment();
     UNITY_BEGIN();
     RUN_TEST(test_getCapabilities_answered_for_any_version_with_x1_values);
+    RUN_TEST(test_getCapabilities_availableFields_follow_receiver_accuracy);
+    RUN_TEST(test_stream_sample_carries_estimates_only_while_receiver_accuracy_on);
     RUN_TEST(test_getAuthorizationStatus_reports_slots_device_id_lockout_and_session);
     RUN_TEST(test_version_rule_every_request_but_getCapabilities_needs_v1_0_and_gets_the_range);
     RUN_TEST(test_undecodable_frame_malformed_with_request_id_0_bad_length_echoes_it);

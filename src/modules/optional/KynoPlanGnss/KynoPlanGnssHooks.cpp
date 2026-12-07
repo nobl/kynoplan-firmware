@@ -16,7 +16,18 @@ std::atomic<KynoplanClientFrameFn> tapOnClientFrame{nullptr}; // read from the B
 std::atomic<KynoplanPhonePullFn> tapPhonePull{nullptr};       // read from the BLE task
 KynoplanButtonFn tapOnButton = nullptr;
 std::atomic<int32_t> closesAhead{0}; // in-order closes whose onDisconnect has not run yet
+std::atomic<bool> receiverAccuracy{false};
 } // namespace
+
+void kynoplanGnssSetReceiverAccuracy(bool accepted)
+{
+    receiverAccuracy = accepted;
+}
+
+bool kynoplanGnssReceiverAccuracy()
+{
+    return receiverAccuracy.load();
+}
 
 void kynoplanGnssSetPhonePullTap(KynoplanPhonePullFn fn)
 {

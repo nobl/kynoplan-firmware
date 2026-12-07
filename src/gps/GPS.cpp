@@ -116,6 +116,11 @@ static constexpr int32_t GPS_WAKE_CHECK_INTERVAL_MS = 5000;
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
+#include "modules/optional/KynoPlanGnss/ReceiverGst.h"
+
+static bool tapGstPending = false; // an Airoha receiver powered up after setup: turn its GST on at the next runOnce()
+static uint32_t tapGstWakeMs = 0;  // its power-up; commands wait TAP_GST_SETTLE_MS after it
+static constexpr uint32_t TAP_GST_SETTLE_MS = 500;
 
 static bool tapWanted = false;         // kynoplanGnssWantsReceiverAwake(), sampled once per runOnce()
 static bool tapHeldAwake = false;      // in GPS_IDLE only because a GNSS stream client wants NMEA
@@ -1223,10 +1228,18 @@ bool GPS::setup()
             _serial_gps->write("$PAIR062,6,0*38\r\n"); // ZDA ON
 #if defined(KYNOPLAN_GNSS_STREAM)
             _serial_gps->write("$PAIR050,1000*12\r\n"); // 1 Hz fix rate: KynoPlan selects epochs by UTC second (SPEC 9.2)
-#endif
+
+            delay(250);
+            kynoplan::saveReceiverConfigWithoutGst([](const char *line) { _serial_gps->write(line); },
+                                                   [this](const char *const *acks, size_t n, uint32_t ms, const char **m) {
+                                                       return getACKAny(acks, n, ms, m) == GNSS_RESPONSE_OK;
+                                                   }); // save configuration, GST off
+            tapGstPending = true;                      // runOnce() turns GST on for this power session, never saved
+#else
 
             delay(250);
             _serial_gps->write("$PAIR513*3D\r\n"); // save configuration
+#endif
         } else if (gnssModel == GNSS_MODEL_UBLOX6) {
             clearBuffer();
             SEND_UBX_PACKET(0x06, 0x02, _message_DISABLE_TXT_INFO, "disable text info messages", 500);
@@ -1407,6 +1420,12 @@ void GPS::setPowerState(GPSPowerState newState, uint32_t sleepTime)
         lastGgaFixMs = 0; // and not before a GGA reports a fix after the wake
     }
 #endif
+#if defined(KYNOPLAN_GNSS_STREAM)
+    if (newState != GPS_ACTIVE && newState != GPS_IDLE) { // its GST ends with this power session
+        tapGstPending = false;
+        kynoplanGnssSetReceiverAccuracy(false);
+    }
+#endif
 
     switch (newState) {
     case GPS_ACTIVE:
@@ -1437,6 +1456,12 @@ void GPS::setPowerState(GPSPowerState newState, uint32_t sleepTime)
 #ifdef HAS_AIROHA_RESET_WAKE
         if (isAiroha(gnssModel))
             airohaPulseReset(); // Airoha: leave backup mode, now that the core is powered
+#endif
+#if defined(KYNOPLAN_GNSS_STREAM)
+        if (didSerialInit && IS_ONE_OF(gnssModel, GNSS_MODEL_AG3335, GNSS_MODEL_AG3352)) {
+            tapGstPending = true; // a new power session: GST is off until runOnce() turns it on again
+            tapGstWakeMs = Time::getMillis();
+        }
 #endif
         setPowerPMU(true);      // Power (PMU): on
         writePinRFEN(true);     // External RF front-end: on
@@ -1887,6 +1912,19 @@ int32_t GPS::runOnce()
         tapResleep = true;
         down();
     }
+    // Before the drain: the PAIR001 answer is read here, and no position output is expected this early in a session
+    if (tapGstPending && (powerState == GPS_ACTIVE || powerState == GPS_IDLE) &&
+        !Throttle::isWithinTimespanMs(tapGstWakeMs, TAP_GST_SETTLE_MS)) {
+        tapGstPending = false;
+        const bool on = kynoplan::enableReceiverGst([](const char *line) { _serial_gps->write(line); },
+                                                    [this](const char *const *acks, size_t n, uint32_t ms, const char **m) {
+                                                        return getACKAny(acks, n, ms, m) == GNSS_RESPONSE_OK;
+                                                    });
+        kynoplanGnssSetReceiverAccuracy(on);
+#if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
+        LOG_DEBUG("KynoPlan GNSS: receiver GST %s", on ? "on (not saved)" : "refused or unanswered");
+#endif
+    }
 #endif
     if (whileActive()) {
         // if we have received valid NMEA claim we are connected
@@ -2127,7 +2165,10 @@ GnssModel_t GPS::probe(int serialSpeed)
         sendAirohaWakeCommand(_serial_gps);
         _serial_gps->write("$PAIR062,2,0*3C\r\n"); // GSA OFF to reduce volume
         _serial_gps->write("$PAIR062,3,0*3D\r\n"); // GSV OFF to reduce volume
-        _serial_gps->write("$PAIR513*3D\r\n");     // save configuration
+#if defined(KYNOPLAN_GNSS_STREAM)
+        _serial_gps->write(kynoplan::RECEIVER_GST_OFF); // a session's GST is never saved
+#endif
+        _serial_gps->write("$PAIR513*3D\r\n"); // save configuration
         std::vector<ChipInfo> airoha = {{"AG3335", "$PAIR021,AG3335", GNSS_MODEL_AG3335},
                                         {"AG3352", "$PAIR021,AG3352", GNSS_MODEL_AG3352},
                                         {"RYS3520", "$PAIR021,REYAX_RYS3520_V2", GNSS_MODEL_AG3352}};

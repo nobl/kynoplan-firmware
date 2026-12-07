@@ -37,7 +37,7 @@ kynoplan_gnss_v1_ReceiverState Stream::receiverState(uint32_t nowMs, Availabilit
                            : kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_ACQUIRING;
 }
 
-void Stream::onEpoch(const GnssEpoch &e, Availability availability)
+void Stream::onEpoch(const GnssEpoch &e, Availability availability, uint32_t availableFields)
 {
     const bool counterBack = haveEpoch_ && e.epochCounter - lastEpochCounter_ - 1 >= 0x80000000u; // not after the last
     if (running() && !baseKnown_) { // no epoch seen before StartStream: this one is the stream's first
@@ -98,6 +98,11 @@ void Stream::onEpoch(const GnssEpoch &e, Availability availability)
         s.speed_mm_s = e.speedMmS;
         s.has_course_cdeg = e.hasCourse;
         s.course_cdeg = e.courseCdeg;
+        // 9.3 (v1.1): from a GST of this epoch's UTC (the assembler's match), never on NO_FIX
+        s.has_h_accuracy_dm = e.hasHAccuracy && (availableFields & kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_H_ACCURACY);
+        s.h_accuracy_dm = s.has_h_accuracy_dm ? e.hAccuracyDm : 0;
+        s.has_v_accuracy_dm = e.hasVAccuracy && (availableFields & kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_V_ACCURACY);
+        s.v_accuracy_dm = s.has_v_accuracy_dm ? e.vAccuracyDm : 0;
     } else {
         s.kind = kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX;
     }

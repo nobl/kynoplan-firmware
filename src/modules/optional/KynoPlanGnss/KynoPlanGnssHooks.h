@@ -24,6 +24,11 @@ void kynoplanGnssOnDrainEnd(uint32_t monotonicMs);
 // True while a stream client needs NMEA, so the receiver must stay powered between position fixes.
 bool kynoplanGnssWantsReceiverAwake();
 
+// GPS -> module: the receiver acknowledged GST output for its current power session (never saved); false while it
+// sleeps or is off, and until it acknowledges again after a wake.
+void kynoplanGnssSetReceiverAccuracy(bool accepted);
+bool kynoplanGnssReceiverAccuracy();
+
 // Module -> GPS: run the GPS thread now (once wantsAwake turns true) instead of at its next <= 5 s wake check.
 // Main-loop context only. Implemented in GPS.cpp; does nothing while the receiver is already searching.
 void kynoplanGnssKick();

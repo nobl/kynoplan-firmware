@@ -108,6 +108,11 @@ bool isClientBody(pb_size_t body)
 
 void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &c)
 {
+    fillCapabilities(availability, AVAILABLE_FIELDS, c);
+}
+
+void fillCapabilities(Availability availability, uint32_t availableFields, kynoplan_gnss_v1_Capabilities &c)
+{
     c = kynoplan_gnss_v1_Capabilities_init_zero;
     c.protocol_version_min = PROTOCOL_VERSION_MIN;
     c.protocol_version_max = PROTOCOL_VERSION_MAX;
@@ -116,7 +121,7 @@ void fillCapabilities(Availability availability, kynoplan_gnss_v1_Capabilities &
     for (uint32_t p : SUPPORTED_PERIODS_MS)
         c.supported_period_ms[c.supported_period_ms_count++] = p;
     c.rate_effect = kynoplan_gnss_v1_RateEffect_RATE_EFFECT_DELIVERY_ONLY;
-    c.available_fields = AVAILABLE_FIELDS;
+    c.available_fields = availableFields;
     c.crypto_suite = kynoplan_gnss_v1_CryptoSuite_CRYPTO_SUITE_P256_HKDF_SHA256_AES128CCM;
     c.max_frame_bytes = MAX_FRAME_BYTES;
     c.enrollment_slots_total = ENROLLMENT_SLOTS;
@@ -667,7 +672,7 @@ void ProtocolEngine::handlePlain(uint32_t now, const uint8_t *data, size_t len)
     switch (body) {
     case kynoplan_gnss_v1_Frame_get_capabilities_tag:
         startPlain(rid, kynoplan_gnss_v1_Frame_capabilities_tag);
-        fillCapabilities(availability(), tx_.body.capabilities);
+        fillCapabilities(availability(), availableFields(), tx_.body.capabilities);
         sendPlain();
         return;
     case kynoplan_gnss_v1_Frame_get_authorization_status_tag:

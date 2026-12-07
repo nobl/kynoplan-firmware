@@ -60,6 +60,8 @@ constexpr size_t ENROLLMENTS_MAX = 4;
 constexpr uint32_t SUPPORTED_PERIODS_MS[] = {1000, 2000, 5000};
 constexpr uint32_t RECEIVER_NATIVE_PERIOD_MS = 1000;
 constexpr uint32_t AVAILABLE_FIELDS = 511;
+constexpr uint32_t ACCURACY_FIELDS = 512 | 1024; // v1.1: only while the receiver accepted GST this power session
+constexpr uint32_t AVAILABLE_FIELDS_WITH_ACCURACY = AVAILABLE_FIELDS | ACCURACY_FIELDS;
 constexpr uint32_t ENROLLMENT_SLOTS = 4;
 
 // Request handling (4.1, 10.1)

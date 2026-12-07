@@ -233,6 +233,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool loggedHandshake = false;
     uint8_t loggedStream = 0;
     uint32_t lastStackLogMs = 0;
+    bool lastReceiverAccuracy = false;
     void *loopTask = nullptr;
     std::atomic<void *> bleTask{nullptr};
 #endif

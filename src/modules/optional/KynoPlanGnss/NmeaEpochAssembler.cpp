@@ -205,7 +205,87 @@ bool isMeasuredMode(char mode)
 {
     return mode != 'E' && mode != 'M' && mode != 'S' && mode != 'N';
 }
+
+constexpr size_t GST_MIN_FIELDS = 9; // address + 8 fields, through AltD
+constexpr size_t GST_LAT_FIELD = 6;
+constexpr unsigned METRE_DECIMALS = 4;              // GST metres held exactly in units of 0.1 mm
+constexpr uint64_t UNITS_PER_M = 10000;             // 10^METRE_DECIMALS
+constexpr uint64_t MAX_EXACT_UNITS = 100000000;     // 10 km: anything above saturates, and 400 * 2 * max^2 fits uint64
+constexpr uint64_t UNITS2_PER_QUARTER_DM2 = 250000; // units^2 per (1/20 m)^2: 400 q m^2 = S / 250000
+
+// A GST metre field: present when it is digits with an optional fraction of at most METRE_DECIMALS digits.
+struct Metres {
+    bool present;
+    bool over; // above 10 km
+    uint64_t units;
+};
+
+Metres parseMetres(const char *p, size_t n)
+{
+    Metres m = {};
+    uint64_t v = 0;
+    size_t i = 0, intDigits = 0, decimals = 0;
+    for (; i < n && isDigit(p[i]); i++, intDigits++)
+        if (v <= MAX_EXACT_UNITS)
+            v = v * 10 + (uint64_t)(p[i] - '0');
+    if (i < n && p[i] == '.') {
+        for (i++; i < n && isDigit(p[i]); i++, decimals++)
+            if (decimals < METRE_DECIMALS && v <= MAX_EXACT_UNITS)
+                v = v * 10 + (uint64_t)(p[i] - '0');
+    }
+    if (i != n || intDigits + decimals == 0 || decimals > METRE_DECIMALS)
+        return m; // empty, signed, malformed, or too fine to round exactly
+    for (; decimals < METRE_DECIMALS && v <= MAX_EXACT_UNITS; decimals++)
+        v *= 10;
+    m.present = true;
+    m.over = v > MAX_EXACT_UNITS;
+    m.units = m.over ? 0 : v;
+    return m;
+}
+
+uint64_t isqrt64(uint64_t x)
+{
+    uint64_t r = 0, bit = (uint64_t)1 << 62;
+    while (bit > x)
+        bit >>= 2;
+    while (bit) {
+        if (x >= r + bit) {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+// floor(10 sqrt(q) + 1/2) for q = S units^2: the largest n with (2n - 1)^2 <= 400 q, then limited to 1..100000.
+uint32_t dmFromSquare(uint64_t sUnits2)
+{
+    const uint64_t t = isqrt64(sUnits2 / UNITS2_PER_QUARTER_DM2);
+    const uint64_t odd = (t % 2) ? t : t - 1; // t == 0 wraps, and n becomes 0
+    const uint64_t n = t == 0 ? 0 : (odd + 1) / 2;
+    if (n < ACCURACY_MIN_DM)
+        return ACCURACY_MIN_DM;
+    return n > ACCURACY_MAX_DM ? ACCURACY_MAX_DM : (uint32_t)n;
+}
 } // namespace
+
+GstEstimate gstEstimate(const char *latD, size_t latN, const char *lonD, size_t lonN, const char *altD, size_t altN)
+{
+    GstEstimate g = {};
+    const Metres lat = parseMetres(latD, latN), lon = parseMetres(lonD, lonN), alt = parseMetres(altD, altN);
+    if (lat.present && lon.present) {
+        g.hasH = true;
+        g.hDm = lat.over || lon.over ? ACCURACY_MAX_DM : dmFromSquare(lat.units * lat.units + lon.units * lon.units);
+    }
+    if (alt.present) {
+        g.hasV = true;
+        g.vDm = alt.over ? ACCURACY_MAX_DM : dmFromSquare(alt.units * alt.units);
+    }
+    return g;
+}
 
 int64_t epochUtcSecond(const GnssEpoch &epoch)
 {
@@ -225,7 +305,9 @@ NmeaEpochAssembler::NmeaEpochAssembler(uint32_t epochTimeoutMs) : timeoutMs(epoc
 void NmeaEpochAssembler::reset()
 {
     const uint32_t keepTimeout = timeoutMs;
+    const bool keepGstExpected = gstExpected;
     *this = NmeaEpochAssembler(keepTimeout);
+    gstExpected = keepGstExpected;
 }
 
 void NmeaEpochAssembler::feed(const char *data, size_t len, uint32_t monotonicMs)
@@ -271,6 +353,52 @@ void NmeaEpochAssembler::feed(char c, uint32_t monotonicMs)
 void NmeaEpochAssembler::poll(uint32_t nowMs)
 {
     checkTimeout(nowMs);
+    if (hasHeld && (!gstExpected || (uint32_t)(nowMs - held.deviceMsComplete) >= GST_WAIT_MS))
+        releaseHeld();
+}
+
+void NmeaEpochAssembler::onGst(uint32_t tod, const GstEstimate &est)
+{
+    hasGst = true;
+    gstTod = tod;
+    gst = est;
+    if (hasHeld && held.utcTodMs == tod && attachGst(held)) {
+        enqueue(held);
+        hasHeld = false;
+    }
+}
+
+// SPEC 9.3: the same UTC time of day, compared as ms of the day (parseTime), not as text.
+bool NmeaEpochAssembler::attachGst(GnssEpoch &e)
+{
+    const uint32_t apart = e.deviceMsFirstByte - gstMs;
+    const bool near = apart <= GST_MATCH_WINDOW_MS || (uint32_t)(gstMs - e.deviceMsFirstByte) <= GST_MATCH_WINDOW_MS;
+    if (!e.valid || !hasGst || gstTod != e.utcTodMs || !near)
+        return false; // a GST never speaks for an epoch without a fix
+    e.hasHAccuracy = gst.hasH;
+    e.hAccuracyDm = gst.hDm;
+    e.hasVAccuracy = gst.hasV;
+    e.vAccuracyDm = gst.vDm;
+    counters.gstMatched++;
+    return true;
+}
+
+void NmeaEpochAssembler::releaseHeld()
+{
+    counters.gstMissed++;
+    enqueue(held);
+    hasHeld = false;
+}
+
+void NmeaEpochAssembler::enqueue(const GnssEpoch &e)
+{
+    if (queueCount == QUEUE_CAPACITY) {
+        queueHead = (queueHead + 1) % QUEUE_CAPACITY;
+        queueCount--;
+        counters.queueOverflows++;
+    }
+    queue[(queueHead + queueCount) % QUEUE_CAPACITY] = e;
+    queueCount++;
 }
 
 bool NmeaEpochAssembler::pop(GnssEpoch &out)
@@ -338,6 +466,19 @@ void NmeaEpochAssembler::processSentence(uint32_t nowMs)
     const char *t = f[0].p + 2;
     const bool isGga = t[0] == 'G' && t[1] == 'G' && t[2] == 'A';
     const bool isRmc = t[0] == 'R' && t[1] == 'M' && t[2] == 'C';
+    if (t[0] == 'G' && t[1] == 'S' && t[2] == 'T') {
+        uint32_t tod = 0;
+        if (nf < GST_MIN_FIELDS || (f[1].n != 0 && !parseTime(f[1].p, f[1].n, tod))) {
+            badLine();
+            return;
+        }
+        if (f[1].n == 0)
+            return; // no time: matches no epoch
+        const Field *d = f + GST_LAT_FIELD;
+        gstMs = lineStartMs;
+        onGst(tod, gstEstimate(d[0].p, d[0].n, d[1].p, d[1].n, d[2].p, d[2].n));
+        return;
+    }
     if (!isGga && !isRmc)
         return;
 
@@ -537,13 +678,14 @@ void NmeaEpochAssembler::emitPending(GnssEpochClose reason, uint32_t nowMs)
     e.deviceMsComplete = nowMs;
     e.closeReason = reason;
 
-    if (queueCount == QUEUE_CAPACITY) {
-        queueHead = (queueHead + 1) % QUEUE_CAPACITY;
-        queueCount--;
-        counters.queueOverflows++;
+    if (hasHeld)
+        releaseHeld(); // an older epoch never queues behind a newer one
+    if (!attachGst(e) && e.valid && gstExpected) {
+        held = e; // its GST may still be on the wire: poll() or the GST releases it
+        hasHeld = true;
+    } else {
+        enqueue(e);
     }
-    queue[(queueHead + queueCount) % QUEUE_CAPACITY] = e;
-    queueCount++;
 
     hasLastEmitted = true;
     lastEmittedTod = tod;

@@ -688,6 +688,15 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
 
 void KynoPlanGnssModule::onDrainEnd(uint32_t monotonicMs)
 {
+    const bool accuracy = kynoplanGnssReceiverAccuracy(); // before poll(): a GST wait ends once the receiver went down
+#if KYNOPLAN_GNSS_DIAG
+    if (accuracy != lastReceiverAccuracy)
+        LOG_DEBUG("KynoPlan GNSS: receiver estimates %s (GST matched %u, missed %u)", accuracy ? "on" : "off",
+                  (unsigned)assembler.stats().gstMatched, (unsigned)assembler.stats().gstMissed);
+    lastReceiverAccuracy = accuracy;
+#endif
+    assembler.setGstExpected(accuracy);
+    engine.setReceiverAccuracy(accuracy);
     assembler.poll(monotonicMs);
     kynoplan::GnssEpoch e;
     while (assembler.pop(e)) {

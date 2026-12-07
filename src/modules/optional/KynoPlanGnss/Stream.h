@@ -30,7 +30,7 @@ class Stream
 
     // Every epoch, with or without a session: receiver_state is known before a stream starts. While a stream runs,
     // every epoch completed after StartStream counts, and a selected one becomes the pending sample.
-    void onEpoch(const GnssEpoch &e, Availability availability);
+    void onEpoch(const GnssEpoch &e, Availability availability, uint32_t availableFields = AVAILABLE_FIELDS);
     // StartStream. ERROR_NONE = answer with fillStatus(). While running it is SetStreamRate (same stream_id, 9.1).
     kynoplan_gnss_v1_ErrorCode start(uint32_t periodMs, Availability availability, uint32_t nowMs, RejectStage &why);
     kynoplan_gnss_v1_ErrorCode setRate(uint32_t periodMs, RejectStage &why);

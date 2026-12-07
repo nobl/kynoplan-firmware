@@ -1,0 +1,799 @@
+// Unit tests for the KynoPlan GNSS contract v1.1 receiver accuracy estimates (h_accuracy_dm = 19, v_accuracy_dm = 20):
+// gstEstimate() and the GST matching and bounded GST wait of NmeaEpochAssembler (NmeaEpochAssembler.cpp), the field
+// gating in Stream::onEpoch() (Stream.cpp), the available_fields overload of fillCapabilities() (ProtocolEngine.cpp)
+// and the receiver command sequence of ReceiverGst.h, against the sample_accuracy.json tables of
+// test/support/KpProtocolVectorsV1.h (V1_ACC_*, exported from the contract v1.1 draft; regenerate, never edit).
+//
+// Contract pinned here:
+//  - SPEC 9.3 derivation, every derivation row: h = round-half-up(10 * sqrt(LatD^2 + LonD^2)), v = round-half-up(10 *
+//    AltD), limited to 1..100000, computed exactly on the decimal text (0.25 m is a tie and rounds up, 0.249 m does
+//    not), an empty field giving no value, and a field that is not plain unsigned decimal metres giving no value;
+//  - SPEC 9.3 matching: a GST supplies the estimates only to a NEW_FIX epoch (GGA quality 1..5, RMC A, measured mode)
+//    with the same UTC time of day, compared as a time (101542.00 and 101542.000 are the same second), from any talker,
+//    whether it arrives before or after the epoch's GGA/RMC. NO_FIX epochs, dead reckoning and RECEIVER_SILENT
+//    heartbeats never carry them, even though the receiver keeps printing GST without a fix;
+//  - the GST wait: while GST is expected, a valid epoch with no GST yet is held and released by the same-UTC GST, by
+//    poll() once GST_WAIT_MS have passed since its completion, by the next epoch (which never overtakes it), or by
+//    setGstExpected(false) at the next poll(). Its device_ms stays the completion stamp, so the wait shows in age_ms.
+//    Without GST expected, epochs leave exactly as before (no hold);
+//  - SPEC 9.3 / 4.3 samples and capabilities, every row: the fields Stream puts on each fixture epoch, under the
+//    fixture mask, encode to exactly the fixture StreamSample bytes, and seal to exactly the fixture frame; the
+//    Capabilities response carries 2047 with GST accepted and 511 without, byte for byte;
+//  - SPEC 8.6: the worst-case sample with both fields still fits the size budget rows;
+//  - receiver commands: GST on is $PAIR062,8,1 and only the success answer turns the estimates on, a refusal is not
+//    retried, a missing answer is retried once; a save always turns GST off first and never follows the GST enable.
+//
+// Regressions guarded: a derivation in floating point or through the 2-decimal parser (0.249 read as a tie); a cap,
+// floor or empty-field rule missing; a GST compared as text, matched to another second, matched a day later, attached
+// to a NO_FIX or dead-reckoning epoch, or dropped when it arrives before GGA/RMC; a wait that never ends, ends before
+// the GST of the same drain, reorders epochs, restamps device_ms, or holds epochs while the receiver does not print GST;
+// the fields sent under mask 511 or on NO_FIX; 2047 advertised without an accepted GST; a save sent after the GST
+// enable, a GST enable that trusts a refusal, or a save without GST off before it.
+//
+// Without KYNOPLAN_GNSS_STREAM (the default coverage env) the module is not compiled at all, so this suite runs one
+// case instead: gstEstimate() must not be linked into an unflagged build (probed through its mangled name, which the
+// flagged suite proves resolves). The full suite runs in [env:coverage-kynoplan].
+#include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
+#include "TestUtil.h"
+
+// Mangled name of kynoplan::gstEstimate(const char *, size_t, const char *, size_t, const char *, size_t).
+extern "C" void kpProbeGstEstimate() __asm__("_ZN8kynoplan11gstEstimateEPKcmS1_mS1_m") __attribute__((weak));
+
+#if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/FrameCodec.h"
+#include "modules/optional/KynoPlanGnss/NmeaEpochAssembler.h"
+#include "modules/optional/KynoPlanGnss/ProtocolConstants.h"
+#include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
+#include "modules/optional/KynoPlanGnss/ReceiverGst.h"
+#include "modules/optional/KynoPlanGnss/SecureChannel.h"
+#include "modules/optional/KynoPlanGnss/Stream.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdint.h>
+#include <string>
+#include <vector>
+// After the generated .pb.h (FrameCodec.h): the vectors fill its structs.
+#include "support/KpProtocolVectorsV1.h"
+#include <unity.h>
+
+using namespace kynoplan;
+
+namespace
+{
+typedef kynoplan_gnss_v1_StreamSample Sample;
+constexpr const char *LATLON = "4722.614738,N,12230.074070,W";
+constexpr uint32_t T0 = 50000; // drain stamp of the first epoch
+
+template <typename T, size_t N> constexpr size_t countOf(const T (&)[N])
+{
+    return N;
+}
+
+std::string nmea(const std::string &body)
+{
+    uint8_t sum = 0;
+    for (char c : body)
+        sum ^= (uint8_t)c;
+    char tail[8];
+    snprintf(tail, sizeof(tail), "*%02X\r\n", sum);
+    return "$" + body + tail;
+}
+
+std::string gga(const char *time, int quality = 1)
+{
+    char b[128];
+    snprintf(b, sizeof(b), "GNGGA,%s,%s,%d,14,0.87,408.20,M,-30.21,M,,", time, LATLON, quality);
+    return nmea(b);
+}
+
+std::string rmc(const char *time, const char *status = "A", const char *mode = "A")
+{
+    char b[128];
+    snprintf(b, sizeof(b), "GNRMC,%s,%s,%s,2.43,275.50,010626,,,%s,V", time, status, LATLON, mode);
+    return nmea(b);
+}
+
+std::string gst(const char *time, const char *latD, const char *lonD, const char *altD, const char *talker = "GN")
+{
+    char b[128];
+    snprintf(b, sizeof(b), "%sGST,%s,2.3,23.4,12.6,153.5,%s,%s,%s", talker, time, latD, lonD, altD);
+    return nmea(b);
+}
+
+void feedStr(NmeaEpochAssembler &a, const std::string &s, uint32_t ms)
+{
+    a.feed(s.data(), s.size(), ms);
+}
+
+std::vector<GnssEpoch> drain(NmeaEpochAssembler &a)
+{
+    std::vector<GnssEpoch> out;
+    GnssEpoch e;
+    while (a.pop(e))
+        out.push_back(e);
+    return out;
+}
+
+// An assembler that expects GST, with one valid GGA+RMC epoch of 10:15:42 completed in the drain stamped T0.
+void fixAt(NmeaEpochAssembler &a, const char *time = "101542.00", uint32_t ms = T0)
+{
+    feedStr(a, gga(time), ms);
+    feedStr(a, rmc(time), ms);
+}
+
+GnssEpoch only(NmeaEpochAssembler &a)
+{
+    std::vector<GnssEpoch> v = drain(a);
+    TEST_ASSERT_EQUAL_UINT32(1, v.size());
+    return v[0];
+}
+
+void expectEstimates(const GnssEpoch &e, bool hasH, uint32_t h, bool hasV, uint32_t v)
+{
+    TEST_ASSERT_EQUAL(hasH, e.hasHAccuracy);
+    TEST_ASSERT_EQUAL(hasV, e.hasVAccuracy);
+    if (hasH)
+        TEST_ASSERT_EQUAL_UINT32(h, e.hAccuracyDm);
+    if (hasV)
+        TEST_ASSERT_EQUAL_UINT32(v, e.vAccuracyDm);
+}
+
+GstEstimate estimate(const char *lat, const char *lon, const char *alt)
+{
+    return gstEstimate(lat, strlen(lat), lon, strlen(lon), alt, strlen(alt));
+}
+
+uint8_t nmeaChecksum(const char *line, size_t &star)
+{
+    uint8_t sum = 0;
+    size_t i = 1;
+    for (; line[i] && line[i] != '*'; i++)
+        sum ^= (uint8_t)line[i];
+    star = i;
+    return sum;
+}
+
+// Stream entropy: every 4-byte draw is the fixture's stream_id.
+struct FixedEntropy : Entropy {
+    uint32_t id = 1369956353;
+    bool random(uint8_t *out, size_t n) override
+    {
+        for (size_t i = 0; i < n; i++)
+            out[i] = (uint8_t)(id >> (8 * (3 - (i % 4))));
+        return true;
+    }
+    bool ephemeralKeyPair(uint8_t *, uint8_t *) override { return false; }
+};
+
+constexpr Availability AVAILABLE = kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE;
+
+// The sample a running 1 s stream produces from e under mask.
+Sample sampleFrom(const GnssEpoch &e, uint32_t mask)
+{
+    FixedEntropy entropy;
+    kynoplan::Stream s(entropy);
+    RejectStage why = RejectStage::NONE;
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_NONE, s.start(1000, AVAILABLE, e.deviceMsComplete - 1, why));
+    s.onEpoch(e, AVAILABLE, mask);
+    Sample out = kynoplan_gnss_v1_StreamSample_init_zero;
+    TEST_ASSERT_EQUAL(kynoplan::Stream::Take::READY, s.takePending(e.deviceMsComplete, out));
+    return out;
+}
+
+// Records what the command sequence writes and answers each wait from a script.
+struct FakeReceiver {
+    std::vector<std::string> writes;
+    std::vector<const char *> waitedFor; // the first ack of each wait
+    std::vector<int> answers;            // per wait: index into its acks, or -1 for no answer
+    size_t next = 0;
+};
+
+bool fakeAwait(FakeReceiver &r, const char *const *acks, size_t n, uint32_t, const char **matched)
+{
+    r.waitedFor.push_back(acks[0]);
+    const int a = r.next < r.answers.size() ? r.answers[r.next] : -1;
+    r.next++;
+    if (a < 0 || (size_t)a >= n)
+        return false;
+    *matched = acks[a];
+    return true;
+}
+
+bool enableWith(FakeReceiver &r)
+{
+    return enableReceiverGst(
+        [&r](const char *line) { r.writes.push_back(line); },
+        [&r](const char *const *acks, size_t n, uint32_t ms, const char **m) { return fakeAwait(r, acks, n, ms, m); });
+}
+
+void saveWith(FakeReceiver &r)
+{
+    saveReceiverConfigWithoutGst(
+        [&r](const char *line) { r.writes.push_back(line); },
+        [&r](const char *const *acks, size_t n, uint32_t ms, const char **m) { return fakeAwait(r, acks, n, ms, m); });
+}
+
+bool sameBytes(const uint8_t *a, size_t an, KpV1Bytes b)
+{
+    return an == b.size && (an == 0 || memcmp(a, b.data, an) == 0);
+}
+} // namespace
+
+void setUp(void) {}
+void tearDown(void) {}
+
+// --- SPEC 9.3 derivation ---
+
+static void test_gstEstimate_every_derivation_row_exact(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(11, countOf(V1_ACC_DERIVATION));
+    for (const auto &r : V1_ACC_DERIVATION) {
+        const GstEstimate g = estimate(r.gstLatD, r.gstLonD, r.gstAltD);
+        TEST_ASSERT_EQUAL_MESSAGE(r.hasHAccuracyDm, g.hasH, r.name);
+        TEST_ASSERT_EQUAL_MESSAGE(r.hasVAccuracyDm, g.hasV, r.name);
+        if (r.hasHAccuracyDm)
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(r.hAccuracyDm, g.hDm, r.name);
+        if (r.hasVAccuracyDm)
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(r.vAccuracyDm, g.vDm, r.name);
+    }
+}
+
+// Exact ties on both sums: sqrt(0.21^2 + 0.28^2) = 0.35 m and 0.35 m = 3.5 dm both round up to 4; one 0.1 mm less
+// rounds down; 0.05 m is the 0.5 dm tie, rounded up to 1 (also the floor).
+static void test_gstEstimate_half_up_ties_exact_on_both_axes(void)
+{
+    GstEstimate g = estimate("0.21", "0.28", "0.35");
+    TEST_ASSERT_TRUE(g.hasH && g.hasV);
+    TEST_ASSERT_EQUAL_UINT32(4, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(4, g.vDm);
+    g = estimate("0.2099", "0.28", "0.3499");
+    TEST_ASSERT_EQUAL_UINT32(3, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(3, g.vDm);
+    g = estimate("0.05", "0", "0.05");
+    TEST_ASSERT_EQUAL_UINT32(1, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(1, g.vDm);
+    g = estimate("0.15", "0", "0.15"); // 1.5 dm
+    TEST_ASSERT_EQUAL_UINT32(2, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(2, g.vDm);
+}
+
+static void test_gstEstimate_limits_floor_1_cap_100000(void)
+{
+    GstEstimate g = estimate("0.0001", "0.0", "0.0001");
+    TEST_ASSERT_EQUAL_UINT32(ACCURACY_MIN_DM, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(ACCURACY_MIN_DM, g.vDm);
+    g = estimate("9999.99", "0", "9999.99"); // 99999.9 dm
+    TEST_ASSERT_EQUAL_UINT32(100000, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(100000, g.vDm);
+    g = estimate("9999.94", "0", "9999.94"); // 99999.4 dm
+    TEST_ASSERT_EQUAL_UINT32(99999, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(99999, g.vDm);
+    g = estimate("7071.07", "7071.07", "10000.01"); // 100000.0 dm (h), just above 10 km (v)
+    TEST_ASSERT_EQUAL_UINT32(100000, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(100000, g.vDm);
+    g = estimate("123456789012345678901234567890", "1", "99999999999999999999.5");
+    TEST_ASSERT_TRUE(g.hasH && g.hasV);
+    TEST_ASSERT_EQUAL_UINT32(100000, g.hDm);
+    TEST_ASSERT_EQUAL_UINT32(100000, g.vDm);
+}
+
+// Only plain unsigned decimal metres with at most 4 decimals are values; anything else is treated like an empty field.
+static void test_gstEstimate_unparsable_or_empty_fields_give_no_value(void)
+{
+    const char *bad[] = {"", "-1.0", "+1.0", "1.0.0", "1,0", "abc", ".", "1e2", "0.00001", " 1.0"};
+    for (const char *b : bad) {
+        GstEstimate g = estimate(b, "1.0", b);
+        TEST_ASSERT_FALSE_MESSAGE(g.hasH, b);
+        TEST_ASSERT_FALSE_MESSAGE(g.hasV, b);
+        g = estimate("1.0", b, "1.0");
+        TEST_ASSERT_FALSE_MESSAGE(g.hasH, b);
+        TEST_ASSERT_TRUE_MESSAGE(g.hasV, b);
+    }
+    GstEstimate g = estimate(".5", "5.", "12");
+    TEST_ASSERT_TRUE(g.hasH && g.hasV);
+    TEST_ASSERT_EQUAL_UINT32(50, g.hDm); // sqrt(0.25 + 25) = 5.0249 m
+    TEST_ASSERT_EQUAL_UINT32(120, g.vDm);
+}
+
+// --- SPEC 9.3 matching ---
+
+// The order on the X1's wire: GGA, RMC, then GST of the same second, all in one drain.
+static void test_gst_after_fix_in_same_drain_attaches_without_wait(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    TEST_ASSERT_EQUAL_UINT32(0, a.available()); // held for its GST
+    feedStr(a, gst("101542.00", "4.1", "5.3", "11.8"), T0);
+    const GnssEpoch e = only(a);
+    expectEstimates(e, true, 67, true, 118);
+    TEST_ASSERT_EQUAL_UINT32(T0, e.deviceMsComplete);
+    TEST_ASSERT_EQUAL_UINT32(1, a.stats().gstMatched);
+    TEST_ASSERT_EQUAL_UINT32(0, a.stats().gstMissed);
+}
+
+static void test_gst_before_fix_attaches_at_completion(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    feedStr(a, gst("101542.00", "4.1", "5.3", "11.8"), T0);
+    fixAt(a);
+    expectEstimates(only(a), true, 67, true, 118);
+}
+
+static void test_gst_any_talker_accepted(void)
+{
+    const char *talkers[] = {"GN", "GP", "GB", "GA", "GL"};
+    for (const char *t : talkers) {
+        NmeaEpochAssembler a;
+        a.setGstExpected(true);
+        fixAt(a);
+        feedStr(a, gst("101542.00", "3.0", "4.0", "12.0", t), T0);
+        std::vector<GnssEpoch> v = drain(a);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, v.size(), t);
+        expectEstimates(v[0], true, 50, true, 120);
+    }
+}
+
+// The draft compares times, not text: 101542.000 is the epoch's second, 101541.00 (the previous one) is not.
+static void test_gst_utc_compared_as_time_not_text(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    feedStr(a, gst("101542.000", "3.0", "4.0", "12.0"), T0);
+    expectEstimates(only(a), true, 50, true, 120);
+
+    NmeaEpochAssembler b;
+    b.setGstExpected(true);
+    feedStr(b, gst("101541.00", "3.0", "4.0", "12.0"), T0);
+    fixAt(b);
+    feedStr(b, gst("101541.00", "3.0", "4.0", "12.0"), T0);
+    TEST_ASSERT_EQUAL_UINT32(0, b.available());
+    b.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS);
+    expectEstimates(only(b), false, 0, false, 0);
+    TEST_ASSERT_EQUAL_UINT32(1, b.stats().gstMissed);
+}
+
+// The receiver keeps printing GST without a fix: NO_FIX and dead reckoning leave at once, without estimates.
+static void test_gst_never_attached_without_a_measured_fix(void)
+{
+    struct Case {
+        int quality;
+        const char *status;
+        const char *mode;
+    } cases[] = {{0, "V", "N"}, {6, "A", "E"}, {1, "V", "A"}, {7, "A", "M"}};
+    for (const auto &c : cases) {
+        NmeaEpochAssembler a;
+        a.setGstExpected(true);
+        feedStr(a, gst("101542.00", "36.0", "40.0", "45.0"), T0);
+        feedStr(a, gga("101542.00", c.quality), T0);
+        feedStr(a, rmc("101542.00", c.status, c.mode), T0);
+        feedStr(a, gst("101542.00", "36.0", "40.0", "45.0"), T0);
+        const GnssEpoch e = only(a);
+        TEST_ASSERT_FALSE(e.valid);
+        expectEstimates(e, false, 0, false, 0);
+        TEST_ASSERT_EQUAL_UINT32(0, a.stats().gstMatched);
+    }
+}
+
+static void test_gst_bad_checksum_ignored_and_counted(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    std::string bad = gst("101542.00", "4.1", "5.3", "11.8");
+    bad[bad.size() - 3] = bad[bad.size() - 3] == '0' ? '1' : '0';
+    feedStr(a, bad, T0);
+    TEST_ASSERT_EQUAL_UINT32(1, a.stats().checksumErrors);
+    TEST_ASSERT_EQUAL_UINT32(0, a.available());
+    a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS);
+    expectEstimates(only(a), false, 0, false, 0);
+}
+
+static void test_gst_empty_fields_give_partial_or_no_estimates(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    feedStr(a, gst("101542.00", "4.1", "5.3", ""), T0);
+    expectEstimates(only(a), true, 67, false, 0);
+
+    NmeaEpochAssembler b;
+    b.setGstExpected(true);
+    fixAt(b);
+    feedStr(b, gst("101542.00", "", "", ""), T0);
+    expectEstimates(only(b), false, 0, false, 0); // the GST of the second came: no reason to wait longer
+
+    NmeaEpochAssembler c; // no time: matches nothing, not a bad sentence
+    c.setGstExpected(true);
+    fixAt(c);
+    feedStr(c, gst("", "4.1", "5.3", "11.8"), T0);
+    TEST_ASSERT_EQUAL_UINT32(0, c.available());
+    TEST_ASSERT_EQUAL_UINT32(0, c.stats().badSentences);
+
+    NmeaEpochAssembler d; // too few fields: a bad sentence
+    d.setGstExpected(true);
+    feedStr(d, nmea("GNGST,101542.00,2.3,23.4,12.6,153.5,4.1,5.3"), T0);
+    TEST_ASSERT_EQUAL_UINT32(1, d.stats().badSentences);
+}
+
+// A GST stamped more than GST_MATCH_WINDOW_MS away never speaks for an epoch, even with the same time of day.
+static void test_gst_a_day_old_does_not_match_the_same_time_of_day(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    feedStr(a, gst("101542.00", "4.1", "5.3", "11.8"), T0);
+    const uint32_t later = T0 + NmeaEpochAssembler::GST_MATCH_WINDOW_MS + 1;
+    fixAt(a, "101542.00", later);
+    TEST_ASSERT_EQUAL_UINT32(0, a.available());
+    a.poll(later + NmeaEpochAssembler::GST_WAIT_MS);
+    expectEstimates(only(a), false, 0, false, 0);
+
+    NmeaEpochAssembler b; // at the window's edge it still matches
+    b.setGstExpected(true);
+    feedStr(b, gst("101542.00", "4.1", "5.3", "11.8"), T0);
+    fixAt(b, "101542.00", T0 + NmeaEpochAssembler::GST_MATCH_WINDOW_MS);
+    expectEstimates(only(b), true, 67, true, 118);
+}
+
+// --- the GST wait ---
+
+// The GST of a burst split across drains arrives with the next drain (about 200 ms later) and is used.
+static void test_wait_gst_in_next_drain_used(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    a.poll(T0 + 5);
+    TEST_ASSERT_EQUAL_UINT32(0, a.available());
+    a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS - 1);
+    TEST_ASSERT_EQUAL_UINT32(0, a.available());
+    feedStr(a, gst("101542.00", "4.1", "5.3", "11.8"), T0 + 210); // the next drain, before its poll()
+    const GnssEpoch e = only(a);
+    expectEstimates(e, true, 67, true, 118);
+    TEST_ASSERT_EQUAL_UINT32(T0, e.deviceMsComplete); // age_ms includes the wait
+    TEST_ASSERT_EQUAL_UINT32(0, a.stats().gstMissed);
+}
+
+// Once the bound has passed at a poll(), the epoch leaves without estimates; its late GST changes nothing.
+static void test_wait_bound_releases_and_late_gst_dropped(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS - 1);
+    TEST_ASSERT_EQUAL_UINT32(0, a.available());
+    a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS);
+    const GnssEpoch e = only(a);
+    expectEstimates(e, false, 0, false, 0);
+    TEST_ASSERT_EQUAL_UINT32(T0, e.deviceMsComplete);
+    TEST_ASSERT_EQUAL_UINT32(1, a.stats().gstMissed);
+    feedStr(a, gst("101542.00", "4.1", "5.3", "11.8"), T0 + 210);
+    a.poll(T0 + 215);
+    TEST_ASSERT_EQUAL_UINT32(0, a.available());
+    TEST_ASSERT_EQUAL_UINT32(0, a.stats().gstMatched);
+}
+
+// The bound is shorter than the GPS drain interval, so a wait never outlasts the next drain.
+static void test_wait_bound_shorter_than_one_drain(void)
+{
+    TEST_ASSERT_TRUE(NmeaEpochAssembler::GST_WAIT_MS > 0);
+    TEST_ASSERT_TRUE(NmeaEpochAssembler::GST_WAIT_MS < 200);
+    TEST_ASSERT_TRUE(NmeaEpochAssembler::GST_WAIT_MS + 200 < SAMPLE_EXPIRY_MS);
+}
+
+static void test_wait_held_epoch_leaves_before_the_next_one(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a, "101542.00", T0);
+    fixAt(a, "101543.00", T0 + 60); // no poll in between
+    feedStr(a, gst("101543.00", "3.0", "4.0", "12.0"), T0 + 60);
+    std::vector<GnssEpoch> v = drain(a);
+    TEST_ASSERT_EQUAL_UINT32(2, v.size());
+    TEST_ASSERT_EQUAL_UINT32(1, v[0].epochCounter);
+    expectEstimates(v[0], false, 0, false, 0);
+    TEST_ASSERT_EQUAL_UINT32(2, v[1].epochCounter);
+    expectEstimates(v[1], true, 50, true, 120);
+}
+
+static void test_wait_ends_when_gst_no_longer_expected(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    a.setGstExpected(false); // the receiver went to sleep
+    TEST_ASSERT_EQUAL_UINT32(0, a.available());
+    a.poll(T0 + 1);
+    expectEstimates(only(a), false, 0, false, 0);
+}
+
+// Without GST (refused, or not an Airoha receiver) every epoch leaves at completion, exactly as before v1.1.
+static void test_no_wait_when_gst_not_expected(void)
+{
+    NmeaEpochAssembler a;
+    fixAt(a);
+    const GnssEpoch e = only(a);
+    TEST_ASSERT_TRUE(e.valid);
+    expectEstimates(e, false, 0, false, 0);
+    TEST_ASSERT_EQUAL_UINT32(0, a.stats().gstMissed);
+
+    NmeaEpochAssembler b; // the expectation survives reset()
+    b.setGstExpected(true);
+    b.reset();
+    fixAt(b);
+    TEST_ASSERT_EQUAL_UINT32(0, b.available());
+}
+
+// --- Stream gating ---
+
+static void test_stream_fields_only_on_new_fix_under_their_bits(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    fixAt(a);
+    feedStr(a, gst("101542.00", "4.1", "5.3", "11.8"), T0);
+    GnssEpoch e = only(a);
+
+    Sample s = sampleFrom(e, AVAILABLE_FIELDS_WITH_ACCURACY);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, s.kind);
+    TEST_ASSERT_TRUE(s.has_h_accuracy_dm && s.has_v_accuracy_dm);
+    TEST_ASSERT_EQUAL_UINT32(67, s.h_accuracy_dm);
+    TEST_ASSERT_EQUAL_UINT32(118, s.v_accuracy_dm);
+
+    s = sampleFrom(e, AVAILABLE_FIELDS);
+    TEST_ASSERT_FALSE(s.has_h_accuracy_dm || s.has_v_accuracy_dm);
+    TEST_ASSERT_EQUAL_UINT32(0, s.h_accuracy_dm);
+    TEST_ASSERT_EQUAL_UINT32(0, s.v_accuracy_dm);
+
+    s = sampleFrom(e, AVAILABLE_FIELDS | kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_H_ACCURACY);
+    TEST_ASSERT_TRUE(s.has_h_accuracy_dm);
+    TEST_ASSERT_FALSE(s.has_v_accuracy_dm);
+
+    e.valid = false; // an epoch that somehow carries them: NO_FIX still never does
+    s = sampleFrom(e, AVAILABLE_FIELDS_WITH_ACCURACY);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NO_FIX, s.kind);
+    TEST_ASSERT_FALSE(s.has_h_accuracy_dm || s.has_v_accuracy_dm);
+}
+
+static void test_stream_receiver_silent_carries_no_estimates(void)
+{
+    FixedEntropy entropy;
+    kynoplan::Stream s(entropy);
+    RejectStage why = RejectStage::NONE;
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ErrorCode_ERROR_NONE, s.start(1000, AVAILABLE, T0, why));
+    s.checkSilence(T0 + RECEIVER_SILENT_MS + 1, AVAILABLE);
+    Sample out;
+    TEST_ASSERT_EQUAL(kynoplan::Stream::Take::READY, s.takePending(T0 + RECEIVER_SILENT_MS + 1, out));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_RECEIVER_SILENT, out.kind);
+    TEST_ASSERT_FALSE(out.has_h_accuracy_dm || out.has_v_accuracy_dm);
+}
+
+// --- fixtures: samples, capabilities, size budget ---
+
+// Each samples row through the assembler (GGA, RMC, then its GST) and Stream under the row's mask; the estimates and
+// kind Stream chose, put on the row's StreamSample, must give exactly its bytes, and the row's SecureMessage seals to
+// exactly its frame.
+static void test_fixture_samples_every_row_byteExact(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(8, countOf(V1_ACC_SAMPLES));
+    size_t replayed = 0;
+    for (const auto &r : V1_ACC_SAMPLES) {
+        NmeaEpochAssembler a;
+        a.setGstExpected(r.availableFields == AVAILABLE_FIELDS_WITH_ACCURACY);
+        feedStr(a, gga(r.epochUtc, (int)r.ggaQuality), T0);
+        feedStr(a, rmc(r.epochUtc, r.rmcStatus, r.rmcMode), T0);
+        if (r.hasGst)
+            feedStr(a, gst(r.gstUtc, r.gstLatD, r.gstLonD, r.gstAltD), T0);
+        a.poll(T0 + NmeaEpochAssembler::GST_WAIT_MS);
+        std::vector<GnssEpoch> v = drain(a);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, v.size(), r.name);
+        const Sample got = sampleFrom(v[0], r.availableFields);
+
+        Sample want;
+        r.sample(want);
+        TEST_ASSERT_EQUAL_MESSAGE(want.kind, got.kind, r.name);
+        TEST_ASSERT_EQUAL_MESSAGE(want.has_h_accuracy_dm, got.has_h_accuracy_dm, r.name);
+        TEST_ASSERT_EQUAL_MESSAGE(want.has_v_accuracy_dm, got.has_v_accuracy_dm, r.name);
+        Sample built = want;
+        built.kind = got.kind;
+        built.has_h_accuracy_dm = got.has_h_accuracy_dm;
+        built.h_accuracy_dm = got.h_accuracy_dm;
+        built.has_v_accuracy_dm = got.has_v_accuracy_dm;
+        built.v_accuracy_dm = got.v_accuracy_dm;
+
+        kynoplan_gnss_v1_SecureMessage m = kynoplan_gnss_v1_SecureMessage_init_zero;
+        m.which_body = kynoplan_gnss_v1_SecureMessage_sample_tag;
+        m.body.sample = built;
+        uint8_t buf[MAX_SECURE_MESSAGE_BYTES];
+        size_t len = 0;
+        TEST_ASSERT_TRUE_MESSAGE(encodeSecureMessage(m, buf, sizeof(buf), len), r.name);
+        TEST_ASSERT_TRUE_MESSAGE(sameBytes(buf, len, r.secureMessage), r.name);
+        TEST_ASSERT_TRUE_MESSAGE(len == r.streamSample.size + 3 && memcmp(buf + 3, r.streamSample.data, len - 3) == 0, r.name);
+
+        SecureChannel ch;
+        TEST_ASSERT_TRUE(ch.begin(V1_ACC_SESSION.sessionId, V1_ACC_SESSION.negotiatedVersion, V1_ACC_SESSION.kC2d.data,
+                                  V1_ACC_SESSION.kD2c.data, SecureChannel::Role::DEVICE));
+        ch.setCountersForTest(r.counter, 0);
+        uint8_t frame[SECURE_FRAME_BYTES];
+        TEST_ASSERT_TRUE_MESSAGE(ch.seal(m, frame), r.name);
+        TEST_ASSERT_TRUE_MESSAGE(sameBytes(frame, sizeof(frame), r.frame), r.name);
+        replayed++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(countOf(V1_ACC_SAMPLES), replayed);
+}
+
+static void test_fixture_capabilities_2047_with_gst_511_without_byteExact(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(2, countOf(V1_ACC_CAPABILITIES));
+    TEST_ASSERT_EQUAL_UINT32(2047, AVAILABLE_FIELDS_WITH_ACCURACY);
+    for (const auto &r : V1_ACC_CAPABILITIES) {
+        kynoplan_gnss_v1_Frame want;
+        r.responseValue(want);
+        kynoplan_gnss_v1_Frame f = want; // header, device_model and firmware_version are the fixture's
+        fillCapabilities(AVAILABLE, r.gstAccepted ? AVAILABLE_FIELDS_WITH_ACCURACY : AVAILABLE_FIELDS, f.body.capabilities);
+        memcpy(f.body.capabilities.device_model, want.body.capabilities.device_model, sizeof(f.body.capabilities.device_model));
+        memcpy(f.body.capabilities.firmware_version, want.body.capabilities.firmware_version,
+               sizeof(f.body.capabilities.firmware_version));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(r.availableFields, f.body.capabilities.available_fields, r.name);
+        uint8_t buf[MAX_FRAME_BYTES];
+        size_t len = 0;
+        TEST_ASSERT_TRUE_MESSAGE(encodeFrame(f, buf, sizeof(buf), len), r.name);
+        TEST_ASSERT_TRUE_MESSAGE(sameBytes(buf, len, r.responseFrame), r.name);
+    }
+    kynoplan_gnss_v1_Capabilities c;
+    fillCapabilities(AVAILABLE, c); // the v1.0 entry point keeps 511
+    TEST_ASSERT_EQUAL_UINT32(511, c.available_fields);
+}
+
+static void test_fixture_size_budget_rows_encode_and_fit(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(2, countOf(V1_ACC_SIZE_BUDGET));
+    for (const auto &r : V1_ACC_SIZE_BUDGET) {
+        kynoplan_gnss_v1_SecureMessage m;
+        r.decrypted(m);
+        uint8_t buf[MAX_SECURE_MESSAGE_BYTES];
+        size_t len = 0;
+        TEST_ASSERT_TRUE_MESSAGE(encodeSecureMessage(m, buf, sizeof(buf), len), r.name);
+        TEST_ASSERT_TRUE_MESSAGE(sameBytes(buf, len, r.secureMessage), r.name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(r.specBytes, len, r.name);
+        TEST_ASSERT_TRUE_MESSAGE(len <= r.limitBytes, r.name);
+        uint8_t padded[PLAINTEXT_BYTES];
+        TEST_ASSERT_TRUE_MESSAGE(padMessage(buf, len, padded), r.name);
+    }
+}
+
+// --- receiver commands (ReceiverGst.h) ---
+
+static void test_receiver_command_literals_have_valid_checksums(void)
+{
+    const char *lines[] = {RECEIVER_GST_ON, RECEIVER_GST_OFF, RECEIVER_SAVE};
+    for (const char *l : lines) {
+        size_t star = 0;
+        const uint8_t sum = nmeaChecksum(l, star);
+        char want[8];
+        snprintf(want, sizeof(want), "*%02X\r\n", sum);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(want, l + star, l);
+    }
+    TEST_ASSERT_EQUAL_STRING("$PAIR062,8,1*37\r\n", RECEIVER_GST_ON);
+    TEST_ASSERT_EQUAL_STRING("$PAIR062,8,0*36\r\n", RECEIVER_GST_OFF);
+    TEST_ASSERT_EQUAL_STRING("$PAIR001,062,0", RECEIVER_GST_ACKS[0]);
+}
+
+static void test_enable_success_answer_turns_estimates_on_and_never_saves(void)
+{
+    FakeReceiver r;
+    r.answers = {0};
+    TEST_ASSERT_TRUE(enableWith(r));
+    TEST_ASSERT_EQUAL_UINT32(1, r.writes.size());
+    TEST_ASSERT_EQUAL_STRING(RECEIVER_GST_ON, r.writes[0].c_str());
+    for (const auto &w : r.writes)
+        TEST_ASSERT_TRUE(w.find("PAIR513") == std::string::npos);
+}
+
+static void test_enable_refusal_turns_estimates_off_without_retry(void)
+{
+    for (size_t i = 1; i < RECEIVER_GST_ACK_COUNT; i++) {
+        FakeReceiver r;
+        r.answers = {(int)i};
+        TEST_ASSERT_FALSE(enableWith(r));
+        TEST_ASSERT_EQUAL_UINT32(1, r.writes.size());
+    }
+}
+
+static void test_enable_no_answer_retried_once_then_off(void)
+{
+    FakeReceiver r;
+    r.answers = {-1, -1};
+    TEST_ASSERT_FALSE(enableWith(r));
+    TEST_ASSERT_EQUAL_UINT32(RECEIVER_GST_ATTEMPTS, r.writes.size());
+    for (const auto &w : r.writes)
+        TEST_ASSERT_EQUAL_STRING(RECEIVER_GST_ON, w.c_str());
+
+    FakeReceiver late;
+    late.answers = {-1, 0};
+    TEST_ASSERT_TRUE(enableWith(late));
+    TEST_ASSERT_EQUAL_UINT32(2, late.writes.size());
+}
+
+static void test_save_turns_gst_off_first_and_waits_for_its_answer(void)
+{
+    FakeReceiver r;
+    r.answers = {0};
+    saveWith(r);
+    TEST_ASSERT_EQUAL_UINT32(2, r.writes.size());
+    TEST_ASSERT_EQUAL_STRING(RECEIVER_GST_OFF, r.writes[0].c_str());
+    TEST_ASSERT_EQUAL_STRING(RECEIVER_SAVE, r.writes[1].c_str());
+    TEST_ASSERT_EQUAL_UINT32(1, r.waitedFor.size());
+    TEST_ASSERT_EQUAL_STRING(RECEIVER_SAVE_ACK, r.waitedFor[0]);
+}
+
+// The mangled name probed by the unflagged case resolves in this build.
+static void test_unflagged_probe_symbol_resolves_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeGstEstimate != nullptr);
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_gstEstimate_every_derivation_row_exact);
+    RUN_TEST(test_gstEstimate_half_up_ties_exact_on_both_axes);
+    RUN_TEST(test_gstEstimate_limits_floor_1_cap_100000);
+    RUN_TEST(test_gstEstimate_unparsable_or_empty_fields_give_no_value);
+    RUN_TEST(test_gst_after_fix_in_same_drain_attaches_without_wait);
+    RUN_TEST(test_gst_before_fix_attaches_at_completion);
+    RUN_TEST(test_gst_any_talker_accepted);
+    RUN_TEST(test_gst_utc_compared_as_time_not_text);
+    RUN_TEST(test_gst_never_attached_without_a_measured_fix);
+    RUN_TEST(test_gst_bad_checksum_ignored_and_counted);
+    RUN_TEST(test_gst_empty_fields_give_partial_or_no_estimates);
+    RUN_TEST(test_gst_a_day_old_does_not_match_the_same_time_of_day);
+    RUN_TEST(test_wait_gst_in_next_drain_used);
+    RUN_TEST(test_wait_bound_releases_and_late_gst_dropped);
+    RUN_TEST(test_wait_bound_shorter_than_one_drain);
+    RUN_TEST(test_wait_held_epoch_leaves_before_the_next_one);
+    RUN_TEST(test_wait_ends_when_gst_no_longer_expected);
+    RUN_TEST(test_no_wait_when_gst_not_expected);
+    RUN_TEST(test_stream_fields_only_on_new_fix_under_their_bits);
+    RUN_TEST(test_stream_receiver_silent_carries_no_estimates);
+    RUN_TEST(test_fixture_samples_every_row_byteExact);
+    RUN_TEST(test_fixture_capabilities_2047_with_gst_511_without_byteExact);
+    RUN_TEST(test_fixture_size_budget_rows_encode_and_fit);
+    RUN_TEST(test_receiver_command_literals_have_valid_checksums);
+    RUN_TEST(test_enable_success_answer_turns_estimates_on_and_never_saves);
+    RUN_TEST(test_enable_refusal_turns_estimates_off_without_retry);
+    RUN_TEST(test_enable_no_answer_retried_once_then_off);
+    RUN_TEST(test_save_turns_gst_off_first_and_waits_for_its_answer);
+    RUN_TEST(test_unflagged_probe_symbol_resolves_here);
+    exit(UNITY_END());
+}
+
+void loop() {}
+
+#else // !KYNOPLAN_GNSS_STREAM
+
+#include <unity.h>
+
+void setUp(void) {}
+void tearDown(void) {}
+
+static void test_accuracy_derivation_not_linked_without_flag(void)
+{
+    TEST_ASSERT_TRUE_MESSAGE(&kpProbeGstEstimate == nullptr, "gstEstimate linked into an unflagged build");
+}
+
+void setup()
+{
+    initializeTestEnvironment();
+    UNITY_BEGIN();
+    RUN_TEST(test_accuracy_derivation_not_linked_without_flag);
+    exit(UNITY_END());
+}
+
+void loop() {}
+
+#endif // KYNOPLAN_GNSS_STREAM

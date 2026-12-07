@@ -33,6 +33,10 @@ static_assert(AVAILABLE_FIELDS ==
                    kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_HDOP | kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_SATS_USED |
                    kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_GGA_QUALITY),
               "4.3: the nine fields the X1 fills");
+static_assert(AVAILABLE_FIELDS_WITH_ACCURACY == (AVAILABLE_FIELDS | kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_H_ACCURACY |
+                                                 kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_V_ACCURACY) &&
+                  AVAILABLE_FIELDS_WITH_ACCURACY == 2047,
+              "4.3 (v1.1): 2047 with the receiver estimates");
 
 namespace
 {
