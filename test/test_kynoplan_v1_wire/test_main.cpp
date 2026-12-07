@@ -2416,7 +2416,7 @@ static void test_stream_epoch_interval_vectors_exact(void)
             e.epochCounter = (uint32_t)i + 1;
             e.utcTodMs = v.epochFixTodMs[i];
             e.deviceMsComplete = 1000 * ((uint32_t)i + 1);
-            s->onEpoch(e, avail);
+            s->onEpoch(e, avail, kynoplan::AVAILABLE_FIELDS);
         }
         // The fixture's own window: the last 15 epochs' deltas.
         const size_t first = v.epochFixTodMsCount > MEDIAN_INTERVAL_EPOCHS ? v.epochFixTodMsCount - MEDIAN_INTERVAL_EPOCHS : 0;
