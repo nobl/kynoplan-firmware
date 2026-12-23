@@ -30,15 +30,17 @@ void lineLost()
 }
 } // namespace
 
-void kynoplanGnssSetReceiverAccuracy(bool accepted)
-{
-    gstSession.accepted = accepted;
-}
-
 bool kynoplanGnssReceiverAccuracy()
 {
     return gstSession.accepted;
 }
+
+#if defined(PIO_UNIT_TESTING)
+void kynoplanGnssSetReceiverAccuracyForTest(bool accepted)
+{
+    gstSession.accepted = accepted;
+}
+#endif
 
 void kynoplanGnssSetLineLostTap(KynoplanGnssLineLostFn fn)
 {
@@ -53,12 +55,17 @@ void kynoplanGnssReceiverSaved(const KynoplanReceiverIo &io)
     lineLost(); // after the save's answer wait
 }
 
-void kynoplanGnssReceiverPowered(bool powered, uint32_t nowMs)
+void kynoplanGnssReceiverPoweredUp(uint32_t nowMs)
 {
-    if (powered)
-        gstSession.arm(nowMs);
-    else
-        gstSession.clear();
+    gstSession.arm(nowMs);
+#if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
+    diagAwaiting = false;
+#endif
+}
+
+void kynoplanGnssReceiverPoweredDown()
+{
+    gstSession.clear();
 #if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
     diagAwaiting = false;
 #endif

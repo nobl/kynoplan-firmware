@@ -432,7 +432,7 @@ int32_t KynoPlanGnssModule::runOnce()
 #endif
     syncLink(); // a CONNECTED is the engine's before any frame of its link
     // GetCapabilities reads the GPS thread's flag as it is now: the receiver may have slept after the last drain end.
-    engine.setReceiverAccuracy(kynoplanGnssReceiverAccuracy());
+    syncReceiverAccuracy();
     if (frameSpaced && Throttle::deadlinePassedAt(Time::getMillis(), nextFrameAtMs))
         frameSpaced = false; // cleared even with nothing queued: a stale deadline would read as future after the wrap
     if (!frameSpaced)
@@ -690,9 +690,9 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
     return owned;
 }
 
-void KynoPlanGnssModule::onDrainEnd(uint32_t monotonicMs)
+void KynoPlanGnssModule::syncReceiverAccuracy()
 {
-    const bool accuracy = kynoplanGnssReceiverAccuracy(); // before poll(): a GST wait ends once the receiver went down
+    const bool accuracy = kynoplanGnssReceiverAccuracy();
 #if KYNOPLAN_GNSS_DIAG
     if (accuracy != lastReceiverAccuracy)
         LOG_DEBUG("KynoPlan GNSS: receiver estimates %s (GST matched %u, missed %u)", accuracy ? "on" : "off",
@@ -701,6 +701,11 @@ void KynoPlanGnssModule::onDrainEnd(uint32_t monotonicMs)
 #endif
     assembler.setGstExpected(accuracy);
     engine.setReceiverAccuracy(accuracy);
+}
+
+void KynoPlanGnssModule::onDrainEnd(uint32_t monotonicMs)
+{
+    syncReceiverAccuracy(); // before poll(): a GST wait ends once the receiver went down
     assembler.poll(monotonicMs);
     kynoplan::GnssEpoch e;
     while (assembler.pop(e)) {

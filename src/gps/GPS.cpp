@@ -1241,7 +1241,7 @@ bool GPS::setup()
             _serial_gps->write("$PAIR513*3D\r\n"); // save configuration
 #if defined(KYNOPLAN_GNSS_STREAM)
             kynoplanGnssReceiverSaved(tapGstIo);
-            kynoplanGnssReceiverPowered(true, Time::getMillis()); // after the save's answer: GST is due a settle later
+            kynoplanGnssReceiverPoweredUp(Time::getMillis()); // after the save's answer: GST is due a settle later
 #endif
         } else if (gnssModel == GNSS_MODEL_UBLOX6) {
             clearBuffer();
@@ -1425,7 +1425,7 @@ void GPS::setPowerState(GPSPowerState newState, uint32_t sleepTime)
 #endif
 #if defined(KYNOPLAN_GNSS_STREAM)
     if (newState != GPS_ACTIVE && newState != GPS_IDLE)
-        kynoplanGnssReceiverPowered(false, 0); // its GST ends with this power session
+        kynoplanGnssReceiverPoweredDown(); // its GST ends with this power session
 #endif
 
     switch (newState) {
@@ -1460,7 +1460,7 @@ void GPS::setPowerState(GPSPowerState newState, uint32_t sleepTime)
 #endif
 #if defined(KYNOPLAN_GNSS_STREAM)
         if (didSerialInit && IS_ONE_OF(gnssModel, GNSS_MODEL_AG3335, GNSS_MODEL_AG3352))
-            kynoplanGnssReceiverPowered(true, Time::getMillis()); // GST is off until runOnce() turns it on again
+            kynoplanGnssReceiverPoweredUp(Time::getMillis()); // GST is off until runOnce() turns it on again
 #endif
         setPowerPMU(true);      // Power (PMU): on
         writePinRFEN(true);     // External RF front-end: on

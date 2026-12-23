@@ -26,9 +26,11 @@ void kynoplanGnssOnDrainEnd(uint32_t monotonicMs);
 bool kynoplanGnssWantsReceiverAwake();
 
 // The receiver acknowledged GST output for its current power session (never saved); false while it sleeps or is off,
-// and until it acknowledges again after a wake. Main loop only; the setter stands in for the GPS thread in tests.
-void kynoplanGnssSetReceiverAccuracy(bool accepted);
+// and until it acknowledges again after a wake. Main loop only; only the GST session below sets it.
 bool kynoplanGnssReceiverAccuracy();
+#if defined(PIO_UNIT_TESTING)
+void kynoplanGnssSetReceiverAccuracyForTest(bool accepted); // stands in for the GPS thread's acknowledgement
+#endif
 
 // GPS.cpp's Airoha receiver GST (ReceiverGst.h), all on the GPS thread. write sends one line; awaitAny (setup only)
 // blocks up to waitMs for one of acks and reads the bytes it waits through, so the tap never sees them.
@@ -38,9 +40,10 @@ struct KynoplanReceiverIo {
 };
 // setup(), after its $PAIR513: waits up to 1 s for the save's answer, so no setup answer is taken for the GST one.
 void kynoplanGnssReceiverSaved(const KynoplanReceiverIo &io);
-// powered true at an Airoha receiver's power-up and after setup's save (GST due RECEIVER_GST_SETTLE_MS later); false
-// when any receiver leaves ACTIVE/IDLE.
-void kynoplanGnssReceiverPowered(bool powered, uint32_t nowMs);
+// At an Airoha receiver's power-up and after setup's save: GST is due RECEIVER_GST_SETTLE_MS after nowMs.
+void kynoplanGnssReceiverPoweredUp(uint32_t nowMs);
+// When any receiver leaves ACTIVE/IDLE: its power session's GST ends, and a waiting command with it.
+void kynoplanGnssReceiverPoweredDown();
 // runOnce(), right after a drain that fed every byte to kynoplanGnssOnNmeaByte(): sends a due GST command or ends an
 // unanswered one, never waiting; an unanswered pair is retried once.
 void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs);

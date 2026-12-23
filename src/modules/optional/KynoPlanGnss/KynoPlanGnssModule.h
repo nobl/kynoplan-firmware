@@ -150,6 +150,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool handleOneFrame();
     void syncLink();
     void syncAwake();
+    // The GPS thread's GST flag, read once and given to the assembler's wait and GetCapabilities alike.
+    void syncReceiverAccuracy();
     // A frame or a link event the main loop has not taken yet (a wake() from another task may have announced it); a
     // frame still spaced after a slow one is not, until nowMs reaches its turn.
     bool workPending(uint32_t nowMs);

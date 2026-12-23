@@ -527,7 +527,7 @@ void tearDown(void)
     KynoPlanGnssModule::disconnectResultForTest_ = nullptr;
     KynoPlanGnssModule::bondAccessForTest_ = nullptr;
     KynoPlanGnssModule::phonePoolDryForTest_ = false;
-    kynoplanGnssSetReceiverAccuracy(false); // process-wide, like the GPS thread's flag
+    kynoplanGnssSetReceiverAccuracyForTest(false); // process-wide, like the GPS thread's flag
     kynoplan::ledHeartbeat = kynoplan::LedHeartbeat();
     if (savedUserButton) {
         UserButtonThread = savedUserButton;
@@ -1963,12 +1963,12 @@ static uint32_t capabilitiesFields(uint32_t requestId)
 // the receiver went to sleep after the last drain end (GPS::setPowerState() clears the flag, no drain end follows).
 void test_capabilities_follow_the_receiver_flag_without_a_drain_end(void)
 {
-    kynoplanGnssSetReceiverAccuracy(true);
+    kynoplanGnssSetReceiverAccuracyForTest(true);
     kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
     TEST_ASSERT_EQUAL_UINT32(AVAILABLE_FIELDS_WITH_ACCURACY, capabilitiesFields(61));
-    kynoplanGnssSetReceiverAccuracy(false); // the receiver sleeps in the same GPS run, after its drain end
+    kynoplanGnssSetReceiverAccuracyForTest(false); // the receiver sleeps in the same GPS run, after its drain end
     TEST_ASSERT_EQUAL_UINT32(AVAILABLE_FIELDS, capabilitiesFields(62));
-    kynoplanGnssSetReceiverAccuracy(true);
+    kynoplanGnssSetReceiverAccuracyForTest(true);
     TEST_ASSERT_EQUAL_UINT32(AVAILABLE_FIELDS_WITH_ACCURACY, capabilitiesFields(63));
 }
 
@@ -1995,7 +1995,7 @@ void test_drain_end_hands_the_flag_to_the_assembler_and_notes_the_fix(void)
 {
     for (bool accuracy : {true, false}) {
         kynoplan::ledHeartbeat = kynoplan::LedHeartbeat();
-        kynoplanGnssSetReceiverAccuracy(accuracy);
+        kynoplanGnssSetReceiverAccuracyForTest(accuracy);
         const uint32_t mono = (uint32_t)Time::getMillisMonotonic();
         kynoplanGnssOnDrainEnd(mono); // the previous drain end handed the flag over
         feedFixWithoutGst(accuracy ? "120000.00" : "120002.00", mono);
@@ -2017,7 +2017,7 @@ void test_held_epoch_keeps_the_silence_heartbeat_away(void)
     enrolledClient();
     startStream();
     const kynoplan::Stream &st = kpModule->engineForTest().stream();
-    kynoplanGnssSetReceiverAccuracy(true);
+    kynoplanGnssSetReceiverAccuracyForTest(true);
     kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic()); // the flag reaches the assembler
     Time::advanceTestMillis(st.msUntilSilence((uint32_t)Time::getMillisMonotonic()) - 50);
     const uint32_t completedMs = (uint32_t)Time::getMillisMonotonic();
@@ -2043,7 +2043,7 @@ void test_held_epoch_keeps_the_silence_heartbeat_away(void)
 // never ends, or ending it also drops 2047 within the session.
 void test_missed_gsts_end_the_wait_but_keep_the_session_fields(void)
 {
-    kynoplanGnssSetReceiverAccuracy(true);
+    kynoplanGnssSetReceiverAccuracyForTest(true);
     kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
     const char *times[] = {"120000.00", "120001.00", "120002.00"};
     for (const char *t : times) {

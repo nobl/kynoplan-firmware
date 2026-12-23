@@ -398,7 +398,7 @@ void tearDown(void)
 #if defined(KYNOPLAN_GNSS_STREAM)
     kynoplanGnssSetTap(nullptr, nullptr);
     kynoplanGnssSetLineLostTap(nullptr);
-    kynoplanGnssSetReceiverAccuracy(false);
+    kynoplanGnssSetReceiverAccuracyForTest(false);
 #endif
     Time::useRealClock();
 }
@@ -657,7 +657,7 @@ GpsTestShim *airohaReceiver(uint32_t saveAnswerDelayMs = 0)
     serial.ticksWhenEmpty = saveAnswerDelayMs != 0;
     Time::resetMonotonicForTests();
     Time::setTestMillis(START_MS);
-    kynoplanGnssSetReceiverAccuracy(false);
+    kynoplanGnssSetReceiverAccuracyForTest(false);
     kynoplanGnssSetLineLostTap(tapOnLineLost);
     linesLost = 0;
     GpsTestShim *shim = new GpsTestShim();
