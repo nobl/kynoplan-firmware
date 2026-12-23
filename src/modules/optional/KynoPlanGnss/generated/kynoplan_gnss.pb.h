@@ -34,8 +34,8 @@ typedef enum _kynoplan_gnss_v1_SampleField {
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_HDOP = 64,
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_SATS_USED = 128,
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_GGA_QUALITY = 256,
-    /* Contract v1.1 (SPEC 4.3, 9.3): receiver estimates h_accuracy_dm / v_accuracy_dm. The X1 sets both bits only
- when its receiver accepted GST at the start of the receiver power session; otherwise both are clear. */
+    /* Contract v1.1 (SPEC 4.3, 9.3): receiver estimates h_accuracy_dm / v_accuracy_dm. The X1 sets both bits from its
+ receiver's GST acknowledgement until that receiver power session ends; otherwise both are clear. */
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_H_ACCURACY = 512,
     kynoplan_gnss_v1_SampleField_SAMPLE_FIELD_V_ACCURACY = 1024,
     /* Reserved for receivers that expose them (NOT provided by the X1): */

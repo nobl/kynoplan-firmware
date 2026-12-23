@@ -28,9 +28,8 @@ MODULE_DIR = os.path.dirname(PROTO_DIR)
 FIRMWARE_ROOT = os.path.abspath(os.path.join(MODULE_DIR, "..", "..", "..", ".."))
 GENERATED_DIR = os.path.join(MODULE_DIR, "generated")
 
-# Contract v1.1 draft (#47), untagged: re-point both to the merged contract tag before this ships.
-CONTRACT_REF = "5054f4655856506bffc21196219a20604118ce3d"
-CONTRACT_COMMIT = "5054f4655856506bffc21196219a20604118ce3d"
+CONTRACT_REF = "contract-v1.1"
+CONTRACT_COMMIT = "864e7cc5ad3ab7142e2b36d7061ad7ff06510544"
 CONTRACT_PATH = "proto/kynoplan/gnss/v1"
 VENDORED = ("kynoplan_gnss.proto", "kynoplan_gnss.options")
 OUTPUTS = ("kynoplan_gnss.pb.h", "kynoplan_gnss.pb.c.inc")
