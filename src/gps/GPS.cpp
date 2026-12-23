@@ -1233,14 +1233,15 @@ bool GPS::setup()
             _serial_gps->write("$PAIR062,5,0*3B\r\n"); // VTG OFF
             _serial_gps->write("$PAIR062,6,0*38\r\n"); // ZDA ON
 #if defined(KYNOPLAN_GNSS_STREAM)
-            _serial_gps->write("$PAIR050,1000*12\r\n"); // 1 Hz fix rate: KynoPlan selects epochs by UTC second (SPEC 9.2)
-
-            delay(250);
-            kynoplanGnssReceiverConfigured(tapGstIo, Time::getMillis()); // save configuration, GST off
-#else
+            _serial_gps->write("$PAIR050,1000*12\r\n");     // 1 Hz fix rate: KynoPlan selects epochs by UTC second (SPEC 9.2)
+            _serial_gps->write(kynoplan::RECEIVER_GST_OFF); // a session's GST is never saved
+#endif
 
             delay(250);
             _serial_gps->write("$PAIR513*3D\r\n"); // save configuration
+#if defined(KYNOPLAN_GNSS_STREAM)
+            kynoplanGnssReceiverSaved(tapGstIo);
+            kynoplanGnssReceiverPowered(true, Time::getMillis()); // after the save's answer: GST is due a settle later
 #endif
         } else if (gnssModel == GNSS_MODEL_UBLOX6) {
             clearBuffer();
@@ -1920,9 +1921,6 @@ int32_t GPS::runOnce()
         tapResleep = true;
         down();
     }
-    // Before the drain: the PAIR001 answer is read here, and no position output is expected this early in a session
-    if (powerState == GPS_ACTIVE || powerState == GPS_IDLE)
-        kynoplanGnssReceiverService(tapGstIo, Time::getMillis());
 #endif
     if (whileActive()) {
         // if we have received valid NMEA claim we are connected
@@ -1931,6 +1929,9 @@ int32_t GPS::runOnce()
 
     bool wakeCheckDue = true;
 #if defined(KYNOPLAN_GNSS_STREAM)
+    // Right after a drain that tapped every byte (the GST answer is seen there); an IDLE drain without a stream does not
+    if (powerState == GPS_ACTIVE || (powerState == GPS_IDLE && tapWanted))
+        kynoplanGnssReceiverService(tapGstIo, Time::getMillis());
     kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic()); // epoch timeouts are judged with the UART emptied
     // Tap drains and kicks run this thread more often; wake checks stay on the 5 s ticks it would otherwise run at
     wakeCheckDue = tapWakeCheckDueMs == 0 || Throttle::deadlinePassed(tapWakeCheckDueMs);

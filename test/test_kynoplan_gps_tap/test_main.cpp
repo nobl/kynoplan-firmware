@@ -29,13 +29,15 @@
 //   - kynoplanGnssKick() does not reschedule the thread (stream start waits up to 5 s), or the kicked run moves
 //     the 5 s wake-check phase and with it the next search.
 //
-// Receiver GST (Airoha $PAIR062,8; the hooks kynoplanGnssReceiverConfigured/Powered/Service and ReceiverGst.h), with
+// Receiver GST (Airoha $PAIR062,8; the hooks kynoplanGnssReceiverSaved/Powered/Service and ReceiverGst.h), with
 // an AG3335 that answers each written line, guarded against: a configuration saved by setup() or the probe with GST
-// still on (it would keep printing without a fix); GST commanded before the 500 ms settle, after setup (where no wake
-// set the time) or after a wake; the accuracy flag outliving a sleep; a busy receiver (no answer) left without GST
-// for the whole power session instead of one retry 5 s later, or retried more than once, or a refusal retried; the
-// tap's line in progress continued past bytes an answer wait read (no drop after the wait). GPS::setup() runs its
-// Airoha branch once per process (a file static), so the setup case is registered first among these.
+// still on (it would keep printing without a fix); GST commanded before the 500 ms settle, after setup's save answer
+// (where no wake set the time) or after a wake; the accuracy flag outliving a sleep; a busy receiver (no answer) left
+// without GST for the whole power session instead of one retry 5 s later, or retried more than once, or a refusal
+// retried; the enable reading NMEA itself (bytes lost to the tap and TinyGPS) or waiting in runOnce() for the answer;
+// an answer sent before the command, or before a sleep, taken as the command's; the tap's line in progress continued
+// past the bytes setup's save wait read. GPS::setup() runs its Airoha branch once per process (a file static), so the
+// setup case is registered first among these.
 //
 // KYNOPLAN_GNSS_STREAM reaches GPS.cpp only in [env:coverage-kynoplan]; a #define here could not, as the
 // src objects are compiled once per env. Under plain coverage only the baseline-harness cases run.
@@ -109,6 +111,10 @@ class ScriptedSerial : public HardwareSerial
     void end() override {}
     int available() override
     {
+        if (!held.empty() && Time::getMillis() - heldAtMs < 0x80000000u) {
+            pending += held;
+            held.clear();
+        }
         const int n = (int)(pending.size() - pos);
         if (n == 0 && ticksWhenEmpty)
             Time::advanceTestMillis(1); // a blocking wait for an answer that never comes still times out
@@ -128,8 +134,12 @@ class ScriptedSerial : public HardwareSerial
         written += (char)c;
         line += (char)c;
         if (c == '\n') {
-            if (answer)
+            if (answer && saveAnswerDelayMs && line.rfind("$PAIR513", 0) == 0) {
+                held = answer(line);
+                heldAtMs = Time::getMillis() + saveAnswerDelayMs;
+            } else if (answer) {
                 pending += answer(line);
+            }
             line.clear();
         }
         return 1;
@@ -143,18 +153,23 @@ class ScriptedSerial : public HardwareSerial
         consumed.clear();
         written.clear();
         line.clear();
+        held.clear();
         pos = 0;
         ticksWhenEmpty = false;
         answer = nullptr;
+        saveAnswerDelayMs = 0;
     }
     std::string consumed;                                     // every byte anything read from the port, in order
     std::string written;                                      // every byte written to the receiver, in order
     bool ticksWhenEmpty = false;                              // available() on an empty port advances the test clock by 1 ms
     std::string (*answer)(const std::string &line) = nullptr; // the receiver's reply to each written line
+    uint32_t saveAnswerDelayMs = 0;                           // the $PAIR513 answer arrives this much later
 
   private:
     std::string pending;
     std::string line;
+    std::string held; // a delayed answer, readable from heldAtMs
+    uint32_t heldAtMs = 0;
     size_t pos = 0;
 };
 
@@ -632,11 +647,14 @@ size_t gstOnWrites()
     return n;
 }
 
-// Clock frozen while the receiver powers and the thread sets up, so the GST settle starts at exactly START_MS.
-GpsTestShim *airohaReceiver()
+// Clock frozen while the receiver powers and the thread sets up, so the GST settle starts at exactly START_MS; with a
+// delayed save answer, setup()'s wait for it advances the clock by that much instead.
+GpsTestShim *airohaReceiver(uint32_t saveAnswerDelayMs = 0)
 {
     serial.reset();
     serial.answer = answerReceiver;
+    serial.saveAnswerDelayMs = saveAnswerDelayMs;
+    serial.ticksWhenEmpty = saveAnswerDelayMs != 0;
     Time::resetMonotonicForTests();
     Time::setTestMillis(START_MS);
     kynoplanGnssSetReceiverAccuracy(false);
@@ -667,6 +685,17 @@ void tickAt(GpsTestShim *shim, uint32_t elapsedMs)
     shim->tick();
 }
 
+// The GST service runs after the drain, whose empty reads advance this port's clock a few ms: a run meant to come
+// just before a deadline is placed this far before it.
+constexpr uint32_t DRAIN_MARGIN_MS = 10;
+
+// The GST command's run at elapsedMs, then the next drain, which reads the answer the command got.
+void enableAt(GpsTestShim *shim, uint32_t elapsedMs)
+{
+    tickAt(shim, elapsedMs);
+    tickAt(shim, elapsedMs + GPS_THREAD_INTERVAL);
+}
+
 void powerAt(GpsTestShim *shim, GPSPowerState s, uint32_t elapsedMs)
 {
     serial.ticksWhenEmpty = false; // the wake's buffer clear must not move the power-up instant
@@ -678,21 +707,25 @@ void powerAt(GpsTestShim *shim, GPSPowerState s, uint32_t elapsedMs)
 // GPS::setup(), Airoha branch: the saved configuration must not carry a GST turned on earlier in the power session
 // (a saved GST keeps printing without a fix), so GST_OFF goes before the save; GST is then turned on for this session
 // only, 500 ms after setup itself. At boot the receiver powers up before setup() has run (no wake arms GST then), so
-// without its own wake time the command would go out at once instead of after the settle.
+// without its own wake time the command would go out at once instead of after the settle. The settle counts from the
+// save's answer (review DEF-005): here the receiver answers the save 300 ms late, and a settle timed from before that
+// wait would command GST 300 ms early, while the receiver may still be saving.
 void test_airoha_setup_saves_without_gst_and_enables_it_after_the_settle(void)
 {
     gstReply = GST_ACCEPTED;
-    GpsTestShim *shim = airohaReceiver();
+    GpsTestShim *shim = airohaReceiver(300);
+    const uint32_t setupEnd = Time::getMillis() - START_MS;
+    TEST_ASSERT_TRUE_MESSAGE(setupEnd >= 300, "test premise: setup() waited for the late save answer");
     const std::string &w = serial.written;
     const size_t rate = w.find("$PAIR050,1000"), off = w.find(kynoplan::RECEIVER_GST_OFF), save = w.find("$PAIR513");
     TEST_ASSERT_TRUE_MESSAGE(rate != std::string::npos, "test premise: the run's first setup() took the Airoha branch");
     TEST_ASSERT_TRUE_MESSAGE(off != std::string::npos && rate < off && off < save, "GST off, then the save");
     TEST_ASSERT_EQUAL_UINT32(0, gstOnWrites());
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, linesLost, "the save's answer wait must drop the tap's line in progress");
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS - 1);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gstOnWrites(), "GST commanded before the settle after setup");
+    tickAt(shim, 300 + kynoplan::RECEIVER_GST_SETTLE_MS - DRAIN_MARGIN_MS);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gstOnWrites(), "GST commanded before the settle after the save's answer");
     TEST_ASSERT_FALSE(kynoplanGnssReceiverAccuracy());
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    enableAt(shim, setupEnd + kynoplan::RECEIVER_GST_SETTLE_MS);
     TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
     TEST_ASSERT_TRUE(kynoplanGnssReceiverAccuracy());
     tickAt(shim, 20000);
@@ -706,16 +739,16 @@ void test_sleep_ends_the_receiver_gst_and_each_wake_enables_it_again(void)
 {
     gstReply = GST_ACCEPTED;
     GpsTestShim *shim = airohaReceiver();
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    enableAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
     TEST_ASSERT_TRUE(kynoplanGnssReceiverAccuracy());
     const size_t before = gstOnWrites();
     powerAt(shim, GPS_HARDSLEEP, 10000);
     TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssReceiverAccuracy(), "GST ends with the power session");
     powerAt(shim, GPS_ACTIVE, 20000);
-    tickAt(shim, 20000 + kynoplan::RECEIVER_GST_SETTLE_MS - 1);
+    tickAt(shim, 20000 + kynoplan::RECEIVER_GST_SETTLE_MS - DRAIN_MARGIN_MS);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(before, gstOnWrites(), "GST commanded before the settle after the wake");
     TEST_ASSERT_FALSE(kynoplanGnssReceiverAccuracy());
-    tickAt(shim, 20000 + kynoplan::RECEIVER_GST_SETTLE_MS);
+    enableAt(shim, 20000 + kynoplan::RECEIVER_GST_SETTLE_MS);
     TEST_ASSERT_EQUAL_UINT32(before + 1, gstOnWrites());
     TEST_ASSERT_TRUE(kynoplanGnssReceiverAccuracy());
     releaseReceiver(shim);
@@ -739,50 +772,68 @@ void test_unanswered_gst_is_retried_once_a_few_seconds_later(void)
 {
     gstReply = "";
     GpsTestShim *shim = airohaReceiver();
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    const uint32_t start = kynoplan::RECEIVER_GST_SETTLE_MS, wait = kynoplan::RECEIVER_GST_ACK_WAIT_MS;
+    tickAt(shim, start);
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    tickAt(shim, start + wait - DRAIN_MARGIN_MS);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gstOnWrites(), "second command before the answer window ended");
+    tickAt(shim, start + wait);
     TEST_ASSERT_EQUAL_UINT32(kynoplan::RECEIVER_GST_ATTEMPTS, gstOnWrites());
+    tickAt(shim, start + 2 * wait);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan::RECEIVER_GST_ATTEMPTS, gstOnWrites(), "a third command in the pair");
     TEST_ASSERT_FALSE(kynoplanGnssReceiverAccuracy());
     gstReply = GST_ACCEPTED;
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_RETRY_MS - 1);
+    tickAt(shim, start + kynoplan::RECEIVER_GST_RETRY_MS - DRAIN_MARGIN_MS);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan::RECEIVER_GST_ATTEMPTS, gstOnWrites(), "retried too early");
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_RETRY_MS);
+    enableAt(shim, start + kynoplan::RECEIVER_GST_RETRY_MS);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan::RECEIVER_GST_ATTEMPTS + 1, gstOnWrites(), "no retry");
     TEST_ASSERT_TRUE(kynoplanGnssReceiverAccuracy());
     releaseReceiver(shim);
 }
 
-// The retry is one pair per power session (each pair blocks the main loop up to 2 x 500 ms); a wake brings it back.
+// Runs an unanswered pair begun at elapsedMs to its end.
+void unansweredPairAt(GpsTestShim *shim, uint32_t elapsedMs)
+{
+    for (unsigned i = 0; i <= kynoplan::RECEIVER_GST_ATTEMPTS; i++)
+        tickAt(shim, elapsedMs + i * kynoplan::RECEIVER_GST_ACK_WAIT_MS);
+}
+
+// The retry is one pair per power session; a wake brings it back.
 void test_unanswered_retry_is_not_repeated_until_the_next_wake(void)
 {
     gstReply = "";
     GpsTestShim *shim = airohaReceiver();
     const uint32_t pair = kynoplan::RECEIVER_GST_ATTEMPTS;
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_RETRY_MS);
+    unansweredPairAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    unansweredPairAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_RETRY_MS);
     TEST_ASSERT_EQUAL_UINT32(2 * pair, gstOnWrites());
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + 3 * kynoplan::RECEIVER_GST_RETRY_MS);
+    unansweredPairAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + 3 * kynoplan::RECEIVER_GST_RETRY_MS);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2 * pair, gstOnWrites(), "more than one retry");
     powerAt(shim, GPS_HARDSLEEP, 30000);
     powerAt(shim, GPS_ACTIVE, 40000);
-    tickAt(shim, 40000 + kynoplan::RECEIVER_GST_SETTLE_MS);
-    tickAt(shim, 40000 + kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_RETRY_MS);
+    unansweredPairAt(shim, 40000 + kynoplan::RECEIVER_GST_SETTLE_MS);
+    unansweredPairAt(shim, 40000 + kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_RETRY_MS);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(4 * pair, gstOnWrites(), "the wake must bring the pair and its retry back");
     releaseReceiver(shim);
 }
 
-// The GST answer wait reads receiver bytes the tap never sees, whatever the answer: the tap's line in progress is
-// dropped after every enable, or it would continue with the middle of a later sentence.
-void test_gst_answer_wait_drops_the_tap_line_in_progress(void)
+// A sleep while a command waits for its answer ends the wait: the answer read after the wake does not count, and the
+// wake's own command goes out after its settle.
+void test_sleep_during_the_answer_wait_drops_the_command(void)
 {
-    for (const char *reply : {GST_ACCEPTED, GST_REFUSED, ""}) {
-        gstReply = reply;
-        GpsTestShim *shim = airohaReceiver();
-        tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS - 1);
-        TEST_ASSERT_EQUAL_UINT32(0, linesLost);
-        tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, linesLost, reply);
-        releaseReceiver(shim);
-    }
+    gstReply = "";
+    GpsTestShim *shim = airohaReceiver();
+    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    powerAt(shim, GPS_HARDSLEEP, kynoplan::RECEIVER_GST_SETTLE_MS + 100);
+    powerAt(shim, GPS_ACTIVE, 10000);
+    serial.append(GST_ACCEPTED); // the late answer to the command before the sleep
+    tickAt(shim, 10000 + kynoplan::RECEIVER_GST_SETTLE_MS - DRAIN_MARGIN_MS);
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssReceiverAccuracy(), "an answer from the last power session counted");
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    tickAt(shim, 10000 + kynoplan::RECEIVER_GST_SETTLE_MS);
+    TEST_ASSERT_EQUAL_UINT32(2, gstOnWrites());
+    releaseReceiver(shim);
 }
 
 // An explicit refusal (PAIR001,062,2..5) is final for the power session: no retry.
@@ -790,11 +841,72 @@ void test_refused_gst_is_not_retried(void)
 {
     gstReply = GST_REFUSED;
     GpsTestShim *shim = airohaReceiver();
-    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    enableAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
     TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_ACK_WAIT_MS);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gstOnWrites(), "a refusal got a second command");
     tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + kynoplan::RECEIVER_GST_RETRY_MS);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gstOnWrites(), "a refusal was retried");
     TEST_ASSERT_FALSE(kynoplanGnssReceiverAccuracy());
+    releaseReceiver(shim);
+}
+
+// Review DEF-001: the GST answer arrives among the receiver's NMEA, with a burst queued before the command and one
+// right after its answer. The enable must read no byte itself: every byte read from the port in the power session
+// reaches both the stream tap and the TinyGPS reader, and the answer still turns GST on. Regression: the answer
+// wait reads (and throws away) whatever NMEA it waits through, so a whole epoch disappears for the stream and for
+// upstream's position logic.
+void test_gst_enable_leaves_every_nmea_byte_to_the_tap_and_the_reader(void)
+{
+    gstReply = std::string(GST_ACCEPTED) + burst(1);
+    GpsTestShim *shim = airohaReceiver();
+    kynoplanGnssSetTap(tapOnByte, tapWantsAwake);
+    streamWanted = false;
+    tapped.clear();
+    serial.consumed.clear();
+    const uint32_t readerBefore = shim->readerChars();
+    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS - DRAIN_MARGIN_MS);
+    TEST_ASSERT_EQUAL_UINT32(0, gstOnWrites());
+    serial.append(burst(0));
+    enableAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    TEST_ASSERT_TRUE(kynoplanGnssReceiverAccuracy());
+    TEST_ASSERT_TRUE_MESSAGE(serial.consumed.find(burst(0)) != std::string::npos, "test premise: the bursts were read");
+    TEST_ASSERT_TRUE(serial.consumed.find(burst(1)) != std::string::npos);
+    TEST_ASSERT_TRUE_MESSAGE(tapped == serial.consumed, "the tap missed bytes the enable read");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(serial.consumed.size(), shim->readerChars() - readerBefore,
+                                     "TinyGPS missed bytes the enable read");
+    releaseReceiver(shim);
+}
+
+// Review DEF-002: a receiver that never answers. No GPS run may wait for the answer: each runOnce() returns with
+// the clock where it found it (the port advances it 1 ms per empty read, so a drain costs a few ms), while the pair and
+// its one retry still go out on time. Regression: a busy wait of up to 2 x 500 ms per pair that stalls the main loop.
+void test_gst_enable_never_blocks_the_gps_thread(void)
+{
+    gstReply = "";
+    GpsTestShim *shim = airohaReceiver();
+    for (uint32_t at = kynoplan::RECEIVER_GST_SETTLE_MS - 100; at < 8000; at += 100) {
+        tickAt(shim, at);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "runOnce() at %u ms waited", (unsigned)at);
+        TEST_ASSERT_LESS_THAN_UINT32_MESSAGE(START_MS + at + 20, Time::getMillis(), msg);
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2 * kynoplan::RECEIVER_GST_ATTEMPTS, gstOnWrites(), "the pair and its retry");
+    releaseReceiver(shim);
+}
+
+// An answer already in the port when GST goes out (a late answer to an earlier PAIR062) is not the command's: it must
+// not turn GST on. Regression: any $PAIR001,062,0 read after the command counted, whenever it was sent.
+void test_gst_answer_read_before_the_command_does_not_count(void)
+{
+    gstReply = "";
+    GpsTestShim *shim = airohaReceiver();
+    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS - DRAIN_MARGIN_MS);
+    TEST_ASSERT_EQUAL_UINT32(0, gstOnWrites());
+    serial.append(GST_ACCEPTED);
+    enableAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssReceiverAccuracy(), "an answer sent before the command turned GST on");
     releaseReceiver(shim);
 }
 
@@ -824,7 +936,10 @@ void setup()
     RUN_TEST(test_unanswered_gst_is_retried_once_a_few_seconds_later);
     RUN_TEST(test_unanswered_retry_is_not_repeated_until_the_next_wake);
     RUN_TEST(test_refused_gst_is_not_retried);
-    RUN_TEST(test_gst_answer_wait_drops_the_tap_line_in_progress);
+    RUN_TEST(test_sleep_during_the_answer_wait_drops_the_command);
+    RUN_TEST(test_gst_enable_leaves_every_nmea_byte_to_the_tap_and_the_reader);
+    RUN_TEST(test_gst_enable_never_blocks_the_gps_thread);
+    RUN_TEST(test_gst_answer_read_before_the_command_does_not_count);
 #endif
     exit(UNITY_END());
 }

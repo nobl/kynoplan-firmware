@@ -11,71 +11,106 @@ namespace kynoplan
 
 constexpr const char RECEIVER_GST_ON[] = "$PAIR062,8,1*37\r\n";
 constexpr const char RECEIVER_GST_OFF[] = "$PAIR062,8,0*36\r\n";
-constexpr const char RECEIVER_SAVE[] = "$PAIR513*3D\r\n";
 constexpr const char RECEIVER_SAVE_ACK[] = "$PAIR001,513,0";
-// PAIR001 results for PAIR062: 0 success, then the final refusals; 1 (still processing) keeps waiting.
-constexpr const char *const RECEIVER_GST_ACKS[] = {"$PAIR001,062,0", "$PAIR001,062,2", "$PAIR001,062,3", "$PAIR001,062,4",
-                                                   "$PAIR001,062,5"};
-constexpr size_t RECEIVER_GST_ACK_COUNT = sizeof(RECEIVER_GST_ACKS) / sizeof(RECEIVER_GST_ACKS[0]);
+// The answer to PAIR062, then its result: 0 success, 1 still processing (keeps waiting), 2..5 final refusals.
+constexpr const char RECEIVER_GST_ACK_PREFIX[] = "$PAIR001,062,";
+constexpr uint8_t RECEIVER_GST_ACK_PREFIX_LEN = sizeof(RECEIVER_GST_ACK_PREFIX) - 1;
 constexpr uint32_t RECEIVER_GST_ACK_WAIT_MS = 500;
-constexpr unsigned RECEIVER_GST_ATTEMPTS = 2; // a second try only when no answer came
+constexpr unsigned RECEIVER_GST_ATTEMPTS = 2; // a second command only when the first got no answer
 constexpr uint32_t RECEIVER_SAVE_ACK_WAIT_MS = 1000;
-constexpr uint32_t RECEIVER_GST_SETTLE_MS = 500; // from the receiver's power-up (or setup) to the GST command
+constexpr uint32_t RECEIVER_GST_SETTLE_MS = 500; // from the receiver's power-up (or setup's save) to the GST command
 constexpr uint32_t RECEIVER_GST_RETRY_MS = 5000; // one more pair after an unanswered one, this long after it
 
 enum class GstAnswer : uint8_t { ACCEPTED, REFUSED, UNANSWERED };
 
-// write(const char *line); awaitAny(const char *const *acks, size_t n, uint32_t waitMs, const char **matched) -> true
-// when one of acks arrived. The first answer decides; a second command only when the first got none.
-template <typename Write, typename AwaitAny> GstAnswer enableReceiverGst(Write &&write, AwaitAny &&awaitAny)
-{
-    for (unsigned attempt = 0; attempt < RECEIVER_GST_ATTEMPTS; attempt++) {
-        write(RECEIVER_GST_ON);
-        const char *matched = nullptr;
-        if (awaitAny(RECEIVER_GST_ACKS, RECEIVER_GST_ACK_COUNT, RECEIVER_GST_ACK_WAIT_MS, &matched))
-            return matched == RECEIVER_GST_ACKS[0] ? GstAnswer::ACCEPTED : GstAnswer::REFUSED;
-    }
-    return GstAnswer::UNANSWERED;
-}
-
-// GST of one receiver power session: due RECEIVER_GST_SETTLE_MS after arm(); an unanswered pair is due once more
-// RECEIVER_GST_RETRY_MS later. Owned by the GPS thread (main loop).
+// GST of one receiver power session, without waiting: service() sends a command, onByte() sees the answer among the
+// bytes the GPS drain reads anyway. Due RECEIVER_GST_SETTLE_MS after arm(); an unanswered pair (RECEIVER_GST_ATTEMPTS
+// commands, RECEIVER_GST_ACK_WAIT_MS each) is due once more RECEIVER_GST_RETRY_MS later. GPS thread (main loop) only.
 struct ReceiverGstSession {
-    bool pending = false;  // an enable is due at dueMs
+    bool pending = false;  // a pair is due at dueMs
+    bool awaiting = false; // a command is out; its answer window ends at dueMs
     bool retried = false;  // this session's one retry is spent
     bool accepted = false; // the receiver acknowledged GST this session
+    GstAnswer last = GstAnswer::UNANSWERED;
+    uint8_t sent = 0;  // commands of the current pair
+    uint8_t ackAt = 0; // characters of the answer line matched; 0 outside one begun after the command
+    char ackResult = 0;
     uint32_t dueMs = 0;
+    uint32_t pairMs = 0; // when the current pair started
 
     // A new power session (wake or setup): GST is off until enabled again.
     void arm(uint32_t nowMs)
     {
+        *this = ReceiverGstSession();
         pending = true;
-        retried = accepted = false;
         dueMs = nowMs + RECEIVER_GST_SETTLE_MS;
     }
-    void clear() { pending = retried = accepted = false; }
+    void clear() { *this = ReceiverGstSession(); }
     bool due(uint32_t nowMs) const { return pending && Throttle::deadlinePassedAt(nowMs, dueMs); }
-    // The answer of the enable started at nowMs.
-    void answered(GstAnswer a, uint32_t nowMs)
+
+    // Right after a drain that read every byte so far: sends a due command, or ends an answer window that ran out.
+    template <typename Write> void service(Write &&write, uint32_t nowMs)
     {
+        if (awaiting) {
+            if (!Throttle::deadlinePassedAt(nowMs, dueMs))
+                return;
+            if (sent < RECEIVER_GST_ATTEMPTS)
+                send(write, nowMs);
+            else
+                answered(GstAnswer::UNANSWERED);
+            return;
+        }
+        if (!due(nowMs))
+            return;
+        pairMs = nowMs;
+        sent = 0;
+        send(write, nowMs);
+    }
+
+    // Every byte read from the receiver: only a line begun after the command can be its answer.
+    void onByte(char c)
+    {
+        if (!awaiting || (ackAt == 0 && c != '$'))
+            return;
+        if (c == '$') {
+            ackAt = 1;
+        } else if (ackAt < RECEIVER_GST_ACK_PREFIX_LEN) {
+            ackAt = c == RECEIVER_GST_ACK_PREFIX[ackAt] ? ackAt + 1 : 0;
+        } else if (ackAt == RECEIVER_GST_ACK_PREFIX_LEN) {
+            ackResult = c;
+            ackAt++;
+        } else {
+            ackAt = 0;
+            const bool ends = c == '*' || c == ',';
+            if (ends && ackResult == '0')
+                answered(GstAnswer::ACCEPTED);
+            else if (ends && ackResult >= '2' && ackResult <= '5')
+                answered(GstAnswer::REFUSED);
+        }
+    }
+
+    // The pair started at pairMs ended with a.
+    void answered(GstAnswer a)
+    {
+        awaiting = false;
+        last = a;
         accepted = a == GstAnswer::ACCEPTED;
         pending = a == GstAnswer::UNANSWERED && !retried;
         if (pending) {
             retried = true;
-            dueMs = nowMs + RECEIVER_GST_RETRY_MS;
+            dueMs = pairMs + RECEIVER_GST_RETRY_MS;
         }
     }
-};
 
-// Saves the receiver's configuration with GST off, so a GST enabled earlier in this power session never persists.
-// The save's own answer is awaited, so later PAIR062 answers are not confused with the setup's.
-template <typename Write, typename AwaitAny> void saveReceiverConfigWithoutGst(Write &&write, AwaitAny &&awaitAny)
-{
-    write(RECEIVER_GST_OFF);
-    write(RECEIVER_SAVE);
-    const char *const saveAck[] = {RECEIVER_SAVE_ACK};
-    const char *matched = nullptr;
-    awaitAny(saveAck, 1, RECEIVER_SAVE_ACK_WAIT_MS, &matched);
-}
+  private:
+    template <typename Write> void send(Write &&write, uint32_t nowMs)
+    {
+        write(RECEIVER_GST_ON);
+        sent++;
+        awaiting = true;
+        ackAt = 0;
+        dueMs = nowMs + RECEIVER_GST_ACK_WAIT_MS;
+    }
+};
 
 } // namespace kynoplan

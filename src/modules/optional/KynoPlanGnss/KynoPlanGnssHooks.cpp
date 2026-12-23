@@ -19,6 +19,9 @@ KynoplanButtonFn tapOnButton = nullptr;
 std::atomic<int32_t> closesAhead{0}; // in-order closes whose onDisconnect has not run yet
 kynoplan::ReceiverGstSession gstSession;
 KynoplanGnssLineLostFn tapOnLineLost = nullptr;
+#if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
+bool diagAwaiting = false; // a GST command was out at the last service: its outcome is logged once
+#endif
 
 void lineLost()
 {
@@ -42,11 +45,12 @@ void kynoplanGnssSetLineLostTap(KynoplanGnssLineLostFn fn)
     tapOnLineLost = fn;
 }
 
-void kynoplanGnssReceiverConfigured(const KynoplanReceiverIo &io, uint32_t nowMs)
+void kynoplanGnssReceiverSaved(const KynoplanReceiverIo &io)
 {
-    kynoplan::saveReceiverConfigWithoutGst(io.write, io.awaitAny);
+    const char *const saveAck[] = {kynoplan::RECEIVER_SAVE_ACK};
+    const char *matched = nullptr;
+    io.awaitAny(saveAck, 1, kynoplan::RECEIVER_SAVE_ACK_WAIT_MS, &matched);
     lineLost(); // after the save's answer wait
-    gstSession.arm(nowMs);
 }
 
 void kynoplanGnssReceiverPowered(bool powered, uint32_t nowMs)
@@ -55,19 +59,21 @@ void kynoplanGnssReceiverPowered(bool powered, uint32_t nowMs)
         gstSession.arm(nowMs);
     else
         gstSession.clear();
+#if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
+    diagAwaiting = false;
+#endif
 }
 
 void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs)
 {
-    if (!gstSession.due(nowMs))
-        return;
-    const kynoplan::GstAnswer answer = kynoplan::enableReceiverGst(io.write, io.awaitAny);
-    lineLost(); // after the GST answer wait
-    gstSession.answered(answer, nowMs);
+    gstSession.service(io.write, nowMs);
 #if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
-    LOG_DEBUG("KynoPlan GNSS: receiver GST %s", answer == kynoplan::GstAnswer::ACCEPTED  ? "on (not saved)"
-                                                : answer == kynoplan::GstAnswer::REFUSED ? "refused"
-                                                                                         : "unanswered");
+    const kynoplan::GstAnswer answer = gstSession.last;
+    if (diagAwaiting && !gstSession.awaiting)
+        LOG_DEBUG("KynoPlan GNSS: receiver GST %s", answer == kynoplan::GstAnswer::ACCEPTED  ? "on (not saved)"
+                                                    : answer == kynoplan::GstAnswer::REFUSED ? "refused"
+                                                                                             : "unanswered");
+    diagAwaiting = gstSession.awaiting;
 #endif
 }
 
@@ -154,6 +160,7 @@ void kynoplanGnssSetTap(KynoplanGnssByteFn onByte, KynoplanGnssAwakeFn wantsAwak
 
 void kynoplanGnssOnNmeaByte(char c, uint32_t monotonicMs)
 {
+    gstSession.onByte(c); // the GST answer, seen among the drained bytes
     if (tapOnByte)
         tapOnByte(c, monotonicMs);
 }

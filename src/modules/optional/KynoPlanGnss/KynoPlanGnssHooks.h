@@ -15,7 +15,8 @@ using KynoplanGnssDrainEndFn = void (*)(uint32_t monotonicMs);
 // Register the sink once, before the GPS thread runs; nullptr restores the default (no-op / false).
 void kynoplanGnssSetTap(KynoplanGnssByteFn onByte, KynoplanGnssAwakeFn wantsAwake, KynoplanGnssDrainEndFn onDrainEnd = nullptr);
 
-// Every byte the GPS drain reads from the receiver UART, stamped with Time::getMillisMonotonic() at drain start.
+// Every byte the GPS drain reads from the receiver UART, stamped with Time::getMillisMonotonic() at drain start; the
+// receiver GST answer is recognised here, so no byte is read for it elsewhere.
 void kynoplanGnssOnNmeaByte(char c, uint32_t monotonicMs);
 
 // After every GPS runOnce() drain, with the UART emptied: where NmeaEpochAssembler::poll() belongs.
@@ -29,19 +30,21 @@ bool kynoplanGnssWantsReceiverAwake();
 void kynoplanGnssSetReceiverAccuracy(bool accepted);
 bool kynoplanGnssReceiverAccuracy();
 
-// GPS.cpp's Airoha receiver GST (ReceiverGst.h), all on the GPS thread. write sends one line; awaitAny blocks up to
-// waitMs for one of acks and reads the bytes it waits through, so the tap never sees them.
+// GPS.cpp's Airoha receiver GST (ReceiverGst.h), all on the GPS thread. write sends one line; awaitAny (setup only)
+// blocks up to waitMs for one of acks and reads the bytes it waits through, so the tap never sees them.
 struct KynoplanReceiverIo {
     void (*write)(const char *line);
     bool (*awaitAny)(const char *const *acks, size_t n, uint32_t waitMs, const char **matched);
 };
-// setup(): saves the receiver configuration with GST off; GST is due for this session RECEIVER_GST_SETTLE_MS later.
-void kynoplanGnssReceiverConfigured(const KynoplanReceiverIo &io, uint32_t nowMs);
-// setPowerState(): powered true at an Airoha receiver's power-up; false when any receiver leaves ACTIVE/IDLE.
+// setup(), after its $PAIR513: waits up to 1 s for the save's answer, so no setup answer is taken for the GST one.
+void kynoplanGnssReceiverSaved(const KynoplanReceiverIo &io);
+// powered true at an Airoha receiver's power-up and after setup's save (GST due RECEIVER_GST_SETTLE_MS later); false
+// when any receiver leaves ACTIVE/IDLE.
 void kynoplanGnssReceiverPowered(bool powered, uint32_t nowMs);
-// runOnce(), receiver powered: turns GST on once due, blocking up to 2 x 500 ms; an unanswered pair is retried once.
+// runOnce(), right after a drain that fed every byte to kynoplanGnssOnNmeaByte(): sends a due GST command or ends an
+// unanswered one, never waiting; an unanswered pair is retried once.
 void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs);
-// The sink's NMEA line in progress is lost: bytes were read past it (receiver answers awaited above).
+// The sink's NMEA line in progress is lost: bytes were read past it (the save's answer awaited above).
 using KynoplanGnssLineLostFn = void (*)();
 void kynoplanGnssSetLineLostTap(KynoplanGnssLineLostFn fn);
 
