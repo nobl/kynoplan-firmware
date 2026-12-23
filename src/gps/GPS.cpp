@@ -131,6 +131,7 @@ static const KynoplanReceiverIo tapGstIo = {KynoplanGpsReceiverIo::write, Kynopl
 static bool tapWanted = false;         // kynoplanGnssWantsReceiverAwake(), sampled once per runOnce()
 static bool tapHeldAwake = false;      // in GPS_IDLE only because a GNSS stream client wants NMEA
 static bool tapResleep = false;        // down() is re-sleeping after a stream ended, not ending a search
+static bool tapGstWatched = false;     // this runOnce()'s IDLE drain, without a stream, read every byte for the GST answer
 static uint32_t tapWakeCheckDueMs = 0; // next wake check on the 5 s non-active cadence; 0 = due now (and GPS_ACTIVE)
 static uint32_t tapSpread = 0;         // own LCG for the drain spread, so random() draws match a build without the tap
 static bool tapHaveColdModel = false;  // tapColdModel holds the lock-time model from before the stream kept it warm
@@ -1921,6 +1922,7 @@ int32_t GPS::runOnce()
         tapResleep = true;
         down();
     }
+    tapGstWatched = false;
 #endif
     if (whileActive()) {
         // if we have received valid NMEA claim we are connected
@@ -1929,8 +1931,8 @@ int32_t GPS::runOnce()
 
     bool wakeCheckDue = true;
 #if defined(KYNOPLAN_GNSS_STREAM)
-    // Right after a drain that tapped every byte (the GST answer is seen there); an IDLE drain without a stream does not
-    if (powerState == GPS_ACTIVE || (powerState == GPS_IDLE && tapWanted))
+    // Right after a drain that read every byte for the GST answer; an IDLE drain without a stream or command does not
+    if (powerState == GPS_ACTIVE || (powerState == GPS_IDLE && (tapWanted || tapGstWatched)))
         kynoplanGnssReceiverService(tapGstIo, Time::getMillis());
     kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic()); // epoch timeouts are judged with the UART emptied
     // Tap drains and kicks run this thread more often; wake checks stay on the 5 s ticks it would otherwise run at
@@ -2865,6 +2867,13 @@ bool GPS::whileActive()
             const uint32_t tapMs = (uint32_t)Time::getMillisMonotonic();
             while (_serial_gps->available() > 0)
                 kynoplanGnssOnNmeaByte((char)_serial_gps->read(), tapMs);
+            return false;
+        }
+        // A search ended right after a GST command: its answer is looked for in the bytes clearBuffer() would drop
+        tapGstWatched = powerState == GPS_IDLE && kynoplanGnssReceiverAwaitsAnswer();
+        if (tapGstWatched) {
+            while (_serial_gps->available() > 0)
+                kynoplanGnssOnReceiverAnswerByte((char)_serial_gps->read());
             return false;
         }
 #endif

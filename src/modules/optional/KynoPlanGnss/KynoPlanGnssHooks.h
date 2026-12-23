@@ -47,6 +47,9 @@ void kynoplanGnssReceiverPoweredDown();
 // runOnce(), right after a drain that fed every byte to kynoplanGnssOnNmeaByte(): sends a due GST command or ends an
 // unanswered one, never waiting; an unanswered pair is retried once.
 void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs);
+// An IDLE drain without a stream, while a GST command waits for its answer: each byte goes only to the answer matcher.
+bool kynoplanGnssReceiverAwaitsAnswer();
+void kynoplanGnssOnReceiverAnswerByte(char c);
 // The sink's NMEA line in progress is lost: bytes were read past it (the save's answer awaited above).
 using KynoplanGnssLineLostFn = void (*)();
 void kynoplanGnssSetLineLostTap(KynoplanGnssLineLostFn fn);

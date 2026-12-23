@@ -84,6 +84,16 @@ void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs)
 #endif
 }
 
+bool kynoplanGnssReceiverAwaitsAnswer()
+{
+    return gstSession.awaiting;
+}
+
+void kynoplanGnssOnReceiverAnswerByte(char c)
+{
+    gstSession.onByte(c);
+}
+
 void kynoplanGnssSetPhonePullTap(KynoplanPhonePullFn fn)
 {
     tapPhonePull = fn;

@@ -910,6 +910,45 @@ void test_gst_answer_read_before_the_command_does_not_count(void)
     releaseReceiver(shim);
 }
 
+// A search that ends right after the GST command: the receiver stays powered in GPS_IDLE without a stream, and its
+// answer is in the port at the next drain. That drain must still see the answer, while TinyGPS gets nothing, as an
+// IDLE drain gives it nothing. Regression: the IDLE drain cleared the port, the answer was lost, and the receiver,
+// kept powered between fixes, ran its power session without estimates.
+void test_gst_answer_after_the_search_ends_still_counts(void)
+{
+    gstReply = std::string(GST_ACCEPTED) + burst(1);
+    GpsTestShim *shim = airohaReceiver();
+    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    TEST_ASSERT_FALSE(kynoplanGnssReceiverAccuracy());
+    powerAt(shim, GPS_IDLE, kynoplan::RECEIVER_GST_SETTLE_MS + 10);
+    const uint32_t readerBefore = shim->readerChars();
+    serial.consumed.clear();
+    tickAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS + GPS_THREAD_INTERVAL);
+    TEST_ASSERT_TRUE_MESSAGE(serial.consumed.find(GST_ACCEPTED) != std::string::npos, "test premise: answer read in IDLE");
+    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssReceiverAccuracy(), "the answer read in GPS_IDLE was lost");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(readerBefore, shim->readerChars(), "an IDLE drain fed TinyGPS");
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    releaseReceiver(shim);
+}
+
+// The same IDLE drain with no answer pending reads the port as upstream's clearBuffer() does: no byte is looked at.
+void test_idle_drain_without_a_pending_answer_clears_the_port(void)
+{
+    gstReply = GST_ACCEPTED;
+    GpsTestShim *shim = airohaReceiver();
+    enableAt(shim, kynoplan::RECEIVER_GST_SETTLE_MS);
+    TEST_ASSERT_TRUE(kynoplanGnssReceiverAccuracy());
+    powerAt(shim, GPS_IDLE, 2000);
+    serial.append(burst(0));
+    const uint32_t readerBefore = shim->readerChars();
+    tickAt(shim, 2000 + GPS_THREAD_INTERVAL);
+    TEST_ASSERT_EQUAL_UINT32(0, serial.available());
+    TEST_ASSERT_EQUAL_UINT32(readerBefore, shim->readerChars());
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    releaseReceiver(shim);
+}
+
 #endif // KYNOPLAN_GNSS_STREAM
 
 void setup()
@@ -940,6 +979,8 @@ void setup()
     RUN_TEST(test_gst_enable_leaves_every_nmea_byte_to_the_tap_and_the_reader);
     RUN_TEST(test_gst_enable_never_blocks_the_gps_thread);
     RUN_TEST(test_gst_answer_read_before_the_command_does_not_count);
+    RUN_TEST(test_gst_answer_after_the_search_ends_still_counts);
+    RUN_TEST(test_idle_drain_without_a_pending_answer_clears_the_port);
 #endif
     exit(UNITY_END());
 }
