@@ -13,6 +13,7 @@
 #if defined(ARCH_NRF54L)
 #include <nRF54Crypto.h>
 #elif defined(ARCH_NRF52)
+#include "modules/optional/KynoPlanGnss/Cc310SchedulerGuard.h"
 #include <Adafruit_nRFCrypto.h>
 extern Adafruit_nRFCrypto nRFCrypto;
 #elif defined(ARCH_ESP32)
@@ -153,7 +154,7 @@ bool fill(uint8_t *buffer, size_t length, bool useRadioEntropy)
 #elif defined(ARCH_NRF52)
     // The Nordic SDK RNG provides cryptographic-quality randomness backed by hardware.
     nRFCrypto.begin();
-    auto result = nRFCrypto.Random.generate(buffer, length);
+    auto result = KP_CC310_GUARDED(nRFCrypto.Random.generate(buffer, length));
     nRFCrypto.end();
     filled = result;
 #elif defined(ARCH_ESP32)

@@ -39,12 +39,15 @@
 //    This host suite runs the OpenSSL backend only: the CC310 backend's refusals run only in that boot self-test;
 //  - SchedulerGuard (SchedulerGuard.h, the RAII scheduler suspension around each CC310 call so the BLE task cannot preempt
 //    the loop while it holds the library's busy-wait lock): one suspend and one resume per guard on every exit path
-//    (early return, exception), an inner guard neither suspends nor resumes and is counted, and the longest suspension
-//    is kept only under KYNOPLAN_GNSS_DIAG. The CC310 calls cannot run on the host, so KpCryptoCc310.cpp is scanned:
-//    every CRYS_/SaSi_ call and nRFCrypto use (begin() and Random.getContext() excepted) is inside KP_CC310_CALL(...),
-//    nothing inside one allocates, logs, locks or wipes, and the scan rejects the real source with any one guard removed
-//    (a regression: a new or edited CC310 call outside a guard, which lets a LESC DHKey request spin on a library lock
-//    the loop holds and the watchdog reset the tracker);
+//    (early return, exception), an inner guard leaves the outer's suspension in place and is counted, nothing is marked
+//    active before the scheduler is suspended (another task would then run unguarded), and the longest suspension is kept
+//    only under KYNOPLAN_GNSS_DIAG. The CC310 calls cannot run on the host, so the sources are scanned: in
+//    KpCryptoCc310.cpp (KP_CC310_CALL), NRF52CryptoEngine.cpp and HardwareRNG.cpp (KP_CC310_GUARDED) every library call
+//    is inside a guard, nothing inside one allocates, logs, locks or wipes, and the scan rejects each real source with
+//    any one guard removed; a new source file that reaches the CC310 fails until it is covered (a regression: a CC310
+//    call outside a guard, which lets a LESC DHKey request spin on a library lock the loop holds until the watchdog
+//    resets the tracker). KP_CC310_GUARDED is the bare call without the flag, and cc310InPlace() hands the verify only
+//    a message the library will not malloc a copy of;
 //  - CcmStream (the 1 Hz path's fixed-buffer CCM) reproduces the envelopes, rejects oversize input and wipes outputs;
 //  - AES-128-CCM (13-byte nonce, 16-byte tag, 33-byte AAD) reproduces every envelope ciphertext||tag, and decryption
 //    rejects any changed tag, ciphertext, AAD, nonce or key and wipes the output buffer;
@@ -73,11 +76,14 @@ extern "C" void kpProbeCryptoSelfTest() __asm__("_ZN8kynoplan6crypto8selfTestEv"
 extern "C" void kpProbeUeccSignDeterministic() __asm__("uECC_sign_deterministic") __attribute__((weak));
 
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/Cc310SchedulerGuard.h" // cc310InPlace(); the guard macro is nRF52 only
 #include "modules/optional/KynoPlanGnss/KpCrypto.h"
 #include "modules/optional/KynoPlanGnss/KpCryptoBackend.h" // test seam, micro-ecc helpers
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -998,7 +1004,15 @@ namespace
 struct TestPolicy {
     static int suspends, resumes;
     static uint32_t clock;
-    static void suspend() { suspends++; }
+    static void (*preempt)(); // runs once inside suspend(), before the suspension takes effect: another task's turn
+    static void suspend()
+    {
+        if (void (*other)() = preempt) {
+            preempt = nullptr;
+            other();
+        }
+        suspends++;
+    }
     static void resume() { resumes++; }
     static uint32_t stamp() { return clock; }
     static uint32_t usSince(uint32_t s) { return clock - s; }
@@ -1006,12 +1020,14 @@ struct TestPolicy {
     {
         suspends = resumes = 0;
         clock = 0;
+        preempt = nullptr;
         SchedulerGuard<TestPolicy>::resetForTest();
     }
 };
 int TestPolicy::suspends = 0;
 int TestPolicy::resumes = 0;
 uint32_t TestPolicy::clock = 0;
+void (*TestPolicy::preempt)() = nullptr;
 using TestGuard = SchedulerGuard<TestPolicy>;
 
 int earlyReturn(int path)
@@ -1024,8 +1040,8 @@ int earlyReturn(int path)
     return 12;
 }
 
-// Every KP_CC310_CALL( ... ) argument range of comment-stripped source (source has no #define of it left).
-std::string stripCommentsAndDirectives(const std::string &in)
+// The source without comments and, unless keepDirectives, without preprocessor lines.
+std::string stripCommentsAndDirectives(const std::string &in, bool keepDirectives = false)
 {
     std::string out;
     size_t i = 0;
@@ -1037,7 +1053,7 @@ std::string stripCommentsAndDirectives(const std::string &in)
         } else if (in.compare(i, 2, "/*") == 0) {
             size_t e = in.find("*/", i + 2);
             i = e == std::string::npos ? in.size() : e + 2;
-        } else if (lineStart && in[i] == '#') {
+        } else if (!keepDirectives && lineStart && in[i] == '#') {
             while (i < in.size() && in[i] != '\n')
                 i++;
         } else {
@@ -1048,13 +1064,14 @@ std::string stripCommentsAndDirectives(const std::string &in)
     return out;
 }
 
-// Problems found in a CC310 backend source: a CRYS_/SaSi_ call or nRFCrypto use (begin(), Random.getContext() excepted)
-// outside KP_CC310_CALL(...), a nested KP_CC310_CALL, or a forbidden construct inside one.
-std::vector<std::string> cc310GuardProblems(const std::string &raw)
+// Problems found in a source that calls the CC310: outside `marker`...), a CRYS_/SaSi_ call, an nRFCrypto use (begin()
+// and Random.getContext() excepted, end() where `endAllowed`) or a method call on an nRFCrypto_* object the source
+// declares (lastError() and blockLen() excepted); a nested guard; a forbidden construct inside one.
+std::vector<std::string> cc310GuardProblems(const std::string &raw, const std::string &marker = "KP_CC310_CALL(",
+                                            bool endAllowed = false)
 {
     const std::string src = stripCommentsAndDirectives(raw);
     std::vector<std::pair<size_t, size_t>> regions;
-    const std::string marker = "KP_CC310_CALL(";
     std::vector<std::string> problems;
     for (size_t p = src.find(marker); p != std::string::npos; p = src.find(marker, p + 1)) {
         size_t open = p + marker.size() - 1, depth = 0, i = open;
@@ -1078,7 +1095,7 @@ std::vector<std::string> cc310GuardProblems(const std::string &raw)
     for (size_t r = 0; r < regions.size(); r++) {
         for (size_t q = 0; q < regions.size(); q++)
             if (q != r && regions[q].first > regions[r].first && regions[q].first < regions[r].second)
-                problems.push_back("nested KP_CC310_CALL");
+                problems.push_back("nested guard");
         const std::string body = src.substr(regions[r].first, regions[r].second - regions[r].first);
         for (const char *bad : {"malloc(", "calloc(", "free(", "LOG_", "lock(", "delay(", "secureWipe(", "Scratch<", "new "})
             if (body.find(bad) != std::string::npos)
@@ -1091,29 +1108,50 @@ std::vector<std::string> cc310GuardProblems(const std::string &raw)
     const std::regex lib(R"(\bnRFCrypto\s*\.\s*(\w+)(\s*\.\s*(\w+))?)");
     for (auto it = std::sregex_iterator(src.begin(), src.end(), lib); it != std::sregex_iterator(); ++it) {
         const std::string a = (*it)[1], b = (*it)[3];
-        const bool allowed = a == "begin" || (a == "Random" && b == "getContext");
+        const bool allowed = a == "begin" || (endAllowed && a == "end") || (a == "Random" && b == "getContext");
         if (!allowed && !inside((size_t)it->position(), &which))
             problems.push_back("unguarded nRFCrypto." + a + "." + b);
+    }
+    const std::regex objects(R"(\bnRFCrypto_\w+\s+(\w+)\s*;)");
+    for (auto obj = std::sregex_iterator(src.begin(), src.end(), objects); obj != std::sregex_iterator(); ++obj) {
+        const std::string name = (*obj)[1];
+        const std::regex methods("\\b" + name + R"(\s*\.\s*(\w+)\s*\()");
+        for (auto it = std::sregex_iterator(src.begin(), src.end(), methods); it != std::sregex_iterator(); ++it) {
+            const std::string method = (*it)[1];
+            if (method != "lastError" && method != "blockLen" && !inside((size_t)it->position(), &which))
+                problems.push_back("unguarded " + name + "." + method);
+        }
     }
     return problems;
 }
 
-std::string readCc310Source()
+// The checkout this suite was built from (PlatformIO runs the tests with the project as the working directory).
+std::string sourceRoot()
 {
-    const std::string rel = "src/modules/optional/KynoPlanGnss/KpCryptoCc310.cpp";
-    std::string here = __FILE__;
+    const std::string here = __FILE__;
     const size_t cut = here.rfind("test/");
-    const std::string candidates[] = {cut == std::string::npos ? rel : here.substr(0, cut) + rel, rel};
-    for (const std::string &path : candidates) {
-        std::ifstream f(path, std::ios::binary);
-        if (f) {
-            std::ostringstream ss;
-            ss << f.rdbuf();
-            return ss.str();
-        }
-    }
+    if (cut != std::string::npos && std::ifstream(here.substr(0, cut) + "platformio.ini"))
+        return here.substr(0, cut);
     return "";
 }
+
+std::string readSource(const std::string &rel)
+{
+    std::ifstream f(sourceRoot() + rel, std::ios::binary);
+    std::ostringstream ss;
+    if (f)
+        ss << f.rdbuf();
+    return ss.str();
+}
+
+std::string readCc310Source()
+{
+    return readSource("src/modules/optional/KynoPlanGnss/KpCryptoCc310.cpp");
+}
+
+const char *const NRF52_ENGINE = "src/platform/nrf52/NRF52CryptoEngine.cpp";
+const char *const HARDWARE_RNG = "src/mesh/HardwareRNG.cpp";
+const std::string PLATFORM_MARKER = "KP_CC310_GUARDED(";
 } // namespace
 
 static void test_scheduler_guard_suspends_once_and_resumes_on_every_path(void)
@@ -1157,14 +1195,143 @@ static void test_scheduler_guard_never_nests_and_counts_the_violation(void)
         TestGuard outer;
         {
             TestGuard inner;
-            TEST_ASSERT_EQUAL_INT(1, TestPolicy::suspends);
         }
-        TEST_ASSERT_EQUAL_INT(0, TestPolicy::resumes); // the inner guard must not resume the outer's suspension
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, TestPolicy::suspends - TestPolicy::resumes, "the outer suspension stays");
         TEST_ASSERT_TRUE(TestGuard::active());
     }
-    TEST_ASSERT_EQUAL_INT(1, TestPolicy::resumes);
+    TEST_ASSERT_EQUAL_INT(TestPolicy::suspends, TestPolicy::resumes);
     TEST_ASSERT_EQUAL_UINT32(1, TestGuard::stats().nested);
     TEST_ASSERT_FALSE(TestGuard::active());
+}
+
+// Another task that runs just before suspend() takes effect must still get its own guard: a guard that had already
+// marked itself active would make that one count as nested and run its call with the scheduler running.
+static void test_scheduler_guard_marks_itself_active_only_once_suspended(void)
+{
+    TestPolicy::reset();
+    TestPolicy::preempt = [] {
+        TEST_ASSERT_FALSE(TestGuard::active());
+        TestGuard other;
+        TEST_ASSERT_EQUAL_INT(1, TestPolicy::suspends);
+    };
+    {
+        TestGuard g;
+        TEST_ASSERT_TRUE(TestGuard::active());
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, TestGuard::stats().nested);
+    TEST_ASSERT_EQUAL_INT(2, TestPolicy::suspends);
+    TEST_ASSERT_EQUAL_INT(2, TestPolicy::resumes);
+}
+
+// NRF52CryptoEngine.cpp and HardwareRNG.cpp cannot be built on the host either: the same scan, on their macro.
+static void test_platform_cc310_calls_are_all_inside_the_guard(void)
+{
+    const struct {
+        const char *file;
+        size_t guards;
+    } files[] = {{NRF52_ENGINE, 6}, {HARDWARE_RNG, 1}};
+    for (const auto &f : files) {
+        const std::string src = readSource(f.file);
+        TEST_ASSERT_TRUE_MESSAGE(src.size() > 1000, f.file);
+        const std::vector<std::string> problems = cc310GuardProblems(src, PLATFORM_MARKER, true);
+        for (const std::string &p : problems)
+            TEST_MESSAGE(p.c_str());
+        TEST_ASSERT_TRUE_MESSAGE(problems.empty(), f.file);
+        // Each guard removed on its own is caught.
+        size_t mutants = 0;
+        for (size_t p = src.find(PLATFORM_MARKER); p != std::string::npos; p = src.find(PLATFORM_MARKER, p + 1)) {
+            std::string mutant = src;
+            mutant.replace(p, PLATFORM_MARKER.size(), "(");
+            TEST_ASSERT_FALSE_MESSAGE(cc310GuardProblems(mutant, PLATFORM_MARKER, true).empty(), f.file);
+            mutants++;
+        }
+        TEST_ASSERT_TRUE_MESSAGE(mutants >= f.guards, f.file);
+    }
+    // A new call, also on a newly declared object.
+    TEST_ASSERT_FALSE(cc310GuardProblems("void f() { nRFCrypto_Hash h; h.begin(1); }", PLATFORM_MARKER, true).empty());
+    TEST_ASSERT_FALSE(cc310GuardProblems("void f() { nRFCrypto.Random.reseed(); }", PLATFORM_MARKER, true).empty());
+    // IMP-003: the verify message goes through the in-place choice before the guarded call.
+    const std::string engine = stripCommentsAndDirectives(readSource(NRF52_ENGINE));
+    const size_t choice = engine.find("cc310InPlace(msg"), use = engine.find("msg = inPlace;");
+    const size_t verify = engine.find("KP_CC310_GUARDED(cc310Ed25519.verify(");
+    TEST_ASSERT_TRUE(choice != std::string::npos && use != std::string::npos && verify != std::string::npos);
+    TEST_ASSERT_TRUE(choice < use && use < verify);
+}
+
+// The macro is the guard with the flag and the bare call without it: the unflagged engine is upstream's.
+static void test_cc310_guard_macro_is_the_plain_call_without_the_flag(void)
+{
+    const std::string header = readSource("src/modules/optional/KynoPlanGnss/Cc310SchedulerGuard.h");
+    const std::string define = "#define KP_CC310_GUARDED(...) ";
+    const size_t guarded = header.find(define), plain = header.find(define, guarded + 1);
+    TEST_ASSERT_TRUE(guarded != std::string::npos && plain != std::string::npos);
+    TEST_ASSERT_EQUAL_STRING(
+        "kynoplan::crypto::runGuarded<kynoplan::crypto::Cc310SchedulerPolicy>([&]() { return __VA_ARGS__; })",
+        header.substr(guarded + define.size(), header.find('\n', guarded) - guarded - define.size()).c_str());
+    TEST_ASSERT_EQUAL_STRING("__VA_ARGS__",
+                             header.substr(plain + define.size(), header.find('\n', plain) - plain - define.size()).c_str());
+}
+
+// A new source file that reaches the CC310 has to be added here, with the scan that covers it or why it needs none.
+static void test_every_source_file_using_the_cc310_is_covered(void)
+{
+    const std::vector<std::string> covered = {
+        HARDWARE_RNG,                                          // scanned above
+        "src/modules/optional/KynoPlanGnss/KpCryptoCc310.cpp", // scanned below
+        NRF52_ENGINE,                                          // scanned above
+        "src/platform/nrf52/main-nrf52.cpp",                   // replaces one domain getter, checked below
+        "src/security/EncryptedStorage.cpp",                   // MESHTASTIC_ENCRYPTED_STORAGE builds only
+    };
+    const std::regex uses(R"(nrf_cc310/|Adafruit_nRFCrypto|\bnRFCrypto\b|\bnRFCrypto_\w|\b(?:CRYS|SaSi)_\w+\s*\()");
+    const std::string root = sourceRoot();
+    std::vector<std::string> found;
+    for (const auto &e : std::filesystem::recursive_directory_iterator(root + "src")) {
+        const std::string ext = e.path().extension().string();
+        if (!e.is_regular_file() || (ext != ".cpp" && ext != ".c" && ext != ".h"))
+            continue;
+        const std::string rel = e.path().string().substr(root.size());
+        if (std::regex_search(stripCommentsAndDirectives(readSource(rel), true), uses))
+            found.push_back(rel);
+    }
+    std::sort(found.begin(), found.end());
+    std::vector<std::string> expected = covered;
+    std::sort(expected.begin(), expected.end());
+    for (const std::string &f : found)
+        TEST_MESSAGE(f.c_str());
+    TEST_ASSERT_TRUE_MESSAGE(found == expected, "the set of CC310 users changed");
+
+    // main-nrf52: no library operation, so no lock to guard.
+    const std::string nrf52Main = stripCommentsAndDirectives(readSource("src/platform/nrf52/main-nrf52.cpp"));
+    const std::regex calls(R"(\b((?:CRYS|SaSi)_\w+)\s*\()");
+    for (auto it = std::sregex_iterator(nrf52Main.begin(), nrf52Main.end(), calls); it != std::sregex_iterator(); ++it) {
+        const std::string name = (*it)[1];
+        TEST_ASSERT_TRUE_MESSAGE(name == "CRYS_ECPKI_GetEcDomain" || name == "SaSi_ECPKI_GetSecp256r1DomainP", name.c_str());
+    }
+    TEST_ASSERT_FALSE(std::regex_search(nrf52Main, std::regex(R"(\bnRFCrypto\s*\.|\bnRFCrypto_)")));
+    // EncryptedStorage's exemption holds only while the KynoPlan tracker does not build it.
+    for (const char *f :
+         {"variants/nrf52840/seeed_mesh_tracker_X1/platformio.ini", "variants/nrf52840/seeed_mesh_tracker_X1/variant.h",
+          "variants/nrf52840/nrf52840.ini", "variants/nrf52840/nrf52.ini"}) {
+        const std::string text = readSource(f);
+        TEST_ASSERT_TRUE_MESSAGE(!text.empty(), f);
+        TEST_ASSERT_TRUE_MESSAGE(text.find("MESHTASTIC_ENCRYPTED_STORAGE") == std::string::npos, f);
+    }
+}
+
+// IMP-003: what the CC310 verify is handed. Only an aligned RAM message is used where it is.
+static void test_cc310_message_is_used_in_place_only_when_aligned_and_in_ram(void)
+{
+    alignas(4) static uint8_t msg[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    alignas(4) uint8_t buf[8] = {};
+    TEST_ASSERT_TRUE((uintptr_t)msg >= CC310_RAM_BASE);
+    TEST_ASSERT_EQUAL_PTR(msg, cc310InPlace(msg, sizeof(msg), buf, sizeof(buf))); // longer than buf: no copy needed
+    TEST_ASSERT_EQUAL_PTR(buf, cc310InPlace(msg + 1, sizeof(buf), buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(msg + 1, buf, sizeof(buf));
+    TEST_ASSERT_NULL(cc310InPlace(msg + 1, sizeof(buf) + 1, buf, sizeof(buf)));
+    // Below RAM (flash on the X1): not usable in place however aligned. Too long for buf, so nothing is read.
+    const uint8_t *flash = reinterpret_cast<const uint8_t *>(CC310_RAM_BASE - 4);
+    TEST_ASSERT_NULL(cc310InPlace(flash, sizeof(buf) + 1, buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_PTR(flash, cc310InPlace(flash, 0, buf, sizeof(buf)));
 }
 
 // Counters exist only under KYNOPLAN_GNSS_DIAG (a release build keeps no statistics).
@@ -1232,6 +1399,11 @@ void setup()
     RUN_TEST(test_scheduler_guard_suspends_once_and_resumes_on_every_path);
     RUN_TEST(test_scheduler_guard_resumes_when_the_call_throws);
     RUN_TEST(test_scheduler_guard_never_nests_and_counts_the_violation);
+    RUN_TEST(test_scheduler_guard_marks_itself_active_only_once_suspended);
+    RUN_TEST(test_platform_cc310_calls_are_all_inside_the_guard);
+    RUN_TEST(test_cc310_guard_macro_is_the_plain_call_without_the_flag);
+    RUN_TEST(test_every_source_file_using_the_cc310_is_covered);
+    RUN_TEST(test_cc310_message_is_used_in_place_only_when_aligned_and_in_ram);
     RUN_TEST(test_scheduler_guard_records_longest_suspension_only_under_diag);
     RUN_TEST(test_cc310_backend_every_library_call_is_inside_one_guard);
     RUN_TEST(test_cc310_guard_check_rejects_each_removed_guard_and_nesting);

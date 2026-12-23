@@ -211,7 +211,7 @@ bool blindingRandom(uint8_t *dest, unsigned size)
     return size <= CRYS_MAX_LEN && KP_CC310_CALL(nRFCrypto.Random.generate(dest, (uint16_t)size));
 }
 
-// Not HardwareRNG::fill(): it calls the CC310 RNG without cryptLock and without the scheduler guard.
+// Not HardwareRNG::fill(): it calls the CC310 RNG without cryptLock.
 bool randomBytes(uint8_t *dest, unsigned size)
 {
     Cc310Session cc;

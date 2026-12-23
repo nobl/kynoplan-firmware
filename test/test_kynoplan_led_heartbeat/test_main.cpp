@@ -1,5 +1,6 @@
 // KynoPlan status-LED heartbeat: kynoplan::LedHeartbeat (src/modules/optional/KynoPlanGnss/LedHeartbeat.cpp), the pattern
-// StatusLEDModule::runOnce() walks for the Mesh-Tracker X1's green LED while the battery is not critical.
+// StatusLEDModule::runOnce() walks for the Mesh-Tracker X1's green LED while the battery is not critical, and that
+// wiring (src/modules/StatusLEDModule.cpp).
 //
 // Without a valid receiver fix the pattern must be the stock heartbeat exactly (1 ms on, 999 ms off, so the LED never
 // looks dead); with one it is two 1 ms flashes 200 ms apart inside the same 1000 ms cycle. The fix decision is taken at
@@ -14,9 +15,12 @@
 // meanwhile (review IMP-001); drive() stepping the pattern on critical (the stock heartbeat's case) or not restarting
 // it while the heartbeat is off.
 //
-// Not reachable here: StatusLEDModule::runOnce() itself (no suite constructs StatusLEDModule): the power_state and
-// led_heartbeat_disabled condition it passes to drive() through chargeLedHeartbeat(), and the LED_STATE_ON mapping.
-// GnssEpoch::valid feeding noteFix() is pinned in test_kynoplan_module.
+// The wiring cases run StatusLEDModule::runOnce() for each power state: the double flash only on battery, the stock
+// heartbeat on critical, neither while charging, charged, disabled or in the critical fast blink (each of which restarts
+// the pattern), and LedStep::on mapped to LED_STATE_ON. Regressions guarded: the pattern overriding one of those states,
+// its step not reaching the charge LED or the thread's interval, or the stock heartbeat running as well as the pattern.
+// Not reachable here: the pin write (no LED pin on the host). GnssEpoch::valid feeding noteFix() is pinned in
+// test_kynoplan_module.
 //
 // Without KYNOPLAN_GNSS_STREAM the pattern is not compiled: one case probes that it is not linked.
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
@@ -26,13 +30,56 @@
 extern "C" void kpProbeLedHeartbeat() __asm__("_ZN8kynoplan12ledHeartbeatE") __attribute__((weak));
 
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "NodeDB.h" // config
+#include "UptimeClock.h"
+#include "modules/StatusLEDModule.h"
 #include "modules/optional/KynoPlanGnss/LedHeartbeat.h"
+#include <memory>
 #include <vector>
 
 using namespace kynoplan;
 
-void setUp(void) {}
-void tearDown(void) {}
+// Drives the module as its thread does and reads the charge LED.
+class StatusLEDModuleTestShim
+{
+  public:
+    StatusLEDModule module;
+
+    void power(bool usb, int percent)
+    {
+        using namespace meshtastic;
+        PowerStatus status(OptTrue, usb ? OptTrue : OptFalse, OptFalse, 3900, (int8_t)percent);
+        meshtastic::PowerStatus *const real = powerStatus;
+        powerStatus = &status;
+        const PowerStatus notice; // only its type is read, and only the default constructor sets it
+        module.handleStatusUpdate(&notice);
+        powerStatus = real;
+    }
+    void critical(bool fastBlink)
+    {
+        power(false, 3);
+        module.POWER_LED_starttime = Time::getMillis(); // the next fast blink is 30 s away
+        module.doing_fast_blink = fastBlink;
+    }
+    bool lit() const { return module.CHARGE_LED_state == LED_STATE_ON; }
+    int32_t run() { return module.runOnce(); }
+};
+
+static std::unique_ptr<StatusLEDModuleTestShim> led;
+
+void setUp(void)
+{
+    Time::setTestMillis(100000);
+    ledHeartbeat = LedHeartbeat();
+    config.device.led_heartbeat_disabled = false;
+    led = std::make_unique<StatusLEDModuleTestShim>();
+}
+void tearDown(void)
+{
+    led.reset();
+    config.device.led_heartbeat_disabled = false;
+    Time::useRealClock();
+}
 
 namespace
 {
@@ -80,7 +127,81 @@ void expectDouble(const std::vector<Beat> &v, size_t at)
     TEST_ASSERT_FALSE(v[at + 3].on);
     TEST_ASSERT_EQUAL_UINT32(799, v[at + 3].nextInMs);
 }
+
+// `steps` runs of the module, the clock advanced by each returned interval as the scheduler does.
+std::vector<Beat> runModule(int steps)
+{
+    std::vector<Beat> out;
+    for (int i = 0; i < steps; i++) {
+        const int32_t next = led->run();
+        out.push_back({led->lit(), (uint32_t)next});
+        Time::advanceTestMillis(next);
+    }
+    return out;
+}
+
+void expectState(bool lit, int32_t nextInMs)
+{
+    TEST_ASSERT_EQUAL_INT32(nextInMs, led->run());
+    TEST_ASSERT_EQUAL(lit, led->lit());
+    Time::advanceTestMillis(nextInMs);
+}
 } // namespace
+
+static void test_module_on_battery_walks_the_pattern_on_the_charge_led(void)
+{
+    led->power(false, 80);
+    expectSingle(runModule(2), 0); // no fix yet
+    ledHeartbeat.noteFix(Time::getMillis());
+    expectDouble(runModule(4), 0);
+}
+
+static void test_module_on_critical_keeps_the_stock_heartbeat_despite_a_fix(void)
+{
+    led->critical(false);
+    ledHeartbeat.noteFix(Time::getMillis());
+    const auto v = runModule(4);
+    expectSingle(v, 0);
+    expectSingle(v, 2);
+}
+
+// Each state that stops the heartbeat keeps its own LED behaviour, and the pattern starts a new cycle afterwards.
+static void test_module_states_without_a_heartbeat_override_and_restart_the_pattern(void)
+{
+    enum Stop { Charging, Charged, Disabled, FastBlink };
+    for (Stop stop : {Charging, Charged, Disabled, FastBlink}) {
+        led->power(false, 80);
+        ledHeartbeat.noteFix(Time::getMillis());
+        expectState(true, LED_FLASH_MS); // first flash of a double cycle: the pattern's next step is the gap
+        switch (stop) {
+        case Charging:
+            led->power(true, 50);
+            expectState(false, 1000); // toggled
+            expectState(true, 1000);
+            break;
+        case Charged:
+            led->power(true, 100);
+            expectState(true, 1000);
+            expectState(true, 1000);
+            break;
+        case Disabled:
+            config.device.led_heartbeat_disabled = true;
+            expectState(false, 1000);
+            expectState(false, 1000);
+            config.device.led_heartbeat_disabled = false;
+            break;
+        case FastBlink:
+            led->critical(true);
+            expectState(false, 250); // toggled from the lit flash
+            expectState(true, 250);
+            led->critical(false); // the blink is over; the module only ends it while critical
+            break;
+        }
+        led->power(false, 80);
+        ledHeartbeat.noteFix(Time::getMillis());
+        expectDouble(runModule(4), 0);
+    }
+}
 
 static void test_no_fix_is_the_stock_single_flash(void)
 {
@@ -329,6 +450,9 @@ void setup()
     RUN_TEST(test_drive_selects_the_pattern_the_stock_heartbeat_or_a_restart);
     RUN_TEST(test_restart_begins_a_new_cycle_with_the_led_off_first);
     RUN_TEST(test_flash_is_never_lit_two_steps_in_a_row);
+    RUN_TEST(test_module_on_battery_walks_the_pattern_on_the_charge_led);
+    RUN_TEST(test_module_on_critical_keeps_the_stock_heartbeat_despite_a_fix);
+    RUN_TEST(test_module_states_without_a_heartbeat_override_and_restart_the_pattern);
     exit(UNITY_END());
 }
 

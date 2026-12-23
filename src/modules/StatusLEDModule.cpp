@@ -112,27 +112,16 @@ int StatusLEDModule::handleLoRaRx(uint32_t)
 }
 #endif
 
-#if !defined(LED_HEARTBEAT)
-// The heartbeat on the charge LED while `running`: 1 ms on, 999 ms off (with KynoPlan GNSS on battery, its fix pattern).
-static void chargeLedHeartbeat(bool running, [[maybe_unused]] bool discharging, bool &ledState, unsigned int &interval)
+#if defined(KYNOPLAN_GNSS_STREAM) && !defined(LED_HEARTBEAT)
+// True when the KynoPlan fix pattern drove the charge LED this run (on battery); false leaves it to the stock heartbeat.
+static bool kynoplanLedHeartbeat(bool running, bool discharging, bool &ledState, unsigned int &interval)
 {
-#if defined(KYNOPLAN_GNSS_STREAM)
     kynoplan::LedStep s;
-    if (kynoplan::ledHeartbeat.drive(running, discharging, Time::getMillis(), s)) {
-        ledState = s.on ? LED_STATE_ON : LED_STATE_OFF;
-        interval = s.nextInMs;
-        return;
-    }
-#endif
-    if (!running)
-        return;
-    if (ledState == LED_STATE_ON) {
-        ledState = LED_STATE_OFF;
-        interval = 999;
-    } else {
-        ledState = LED_STATE_ON;
-        interval = 1;
-    }
+    if (!kynoplan::ledHeartbeat.drive(running, discharging, Time::getMillis(), s))
+        return false;
+    ledState = s.on ? LED_STATE_ON : LED_STATE_OFF;
+    interval = s.nextInMs;
+    return true;
 }
 #endif
 
@@ -183,9 +172,22 @@ int32_t StatusLEDModule::runOnce()
         digitalWrite(LED_HEARTBEAT, HEARTBEAT_LED_state);
     }
 #else
-    chargeLedHeartbeat(power_state != charging && power_state != charged && !doing_fast_blink &&
-                           !config.device.led_heartbeat_disabled,
-                       power_state == discharging, CHARGE_LED_state, my_interval);
+#if defined(KYNOPLAN_GNSS_STREAM)
+    if (kynoplanLedHeartbeat(power_state != charging && power_state != charged && !doing_fast_blink &&
+                                 !config.device.led_heartbeat_disabled,
+                             power_state == discharging, CHARGE_LED_state, my_interval)) {
+        // The fix pattern replaces the stock heartbeat below.
+    } else
+#endif
+        if (power_state != charging && power_state != charged && !doing_fast_blink && !config.device.led_heartbeat_disabled) {
+        if (CHARGE_LED_state == LED_STATE_ON) {
+            CHARGE_LED_state = LED_STATE_OFF;
+            my_interval = 999;
+        } else {
+            CHARGE_LED_state = LED_STATE_ON;
+            my_interval = 1;
+        }
+    }
 #endif
 #ifdef LED_PAIRING
     if (!config.bluetooth.enabled || Throttle::hasElapsed(PAIRING_LED_starttime, 30 * 1000) || doing_fast_blink) {

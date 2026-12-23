@@ -1,12 +1,8 @@
 #include "CryptoEngine.h"
 #include "configuration.h"
+#include "modules/optional/KynoPlanGnss/Cc310SchedulerGuard.h" // KP_CC310_GUARDED: no task switch inside a CC310 call
 #include <Adafruit_nRFCrypto.h>
 #include <nrf_cc310/include/crys_ec_mont_edw_error.h>
-#if defined(KYNOPLAN_GNSS_STREAM)
-#include "modules/optional/KynoPlanGnss/Cc310SchedulerGuard.h"
-// No task switch inside these CC310 calls: Bluefruit LESC on the BLE task would spin on the library lock they hold.
-#define KP_CC310_GUARDED(...) kynoplan::crypto::runGuarded<kynoplan::crypto::Cc310SchedulerPolicy>([&]() { return __VA_ARGS__; })
-#endif
 class NRF52CryptoEngine : public CryptoEngine
 {
   public:
@@ -27,9 +23,10 @@ class NRF52CryptoEngine : public CryptoEngine
             // attacker-controlled bytes onto a zero-length stack buffer.
             size_t myLen = ctx.blockLen(numBytes);
             char encBuf[myLen] = {0};
-            ctx.begin();
-            ctx.Process((char *)bytes, numBytes, _nonce, _key.bytes, _key.length, encBuf, ctx.encryptFlag, ctx.ctrMode);
-            ctx.end();
+            KP_CC310_GUARDED(ctx.begin());
+            KP_CC310_GUARDED(
+                ctx.Process((char *)bytes, numBytes, _nonce, _key.bytes, _key.length, encBuf, ctx.encryptFlag, ctx.ctrMode));
+            KP_CC310_GUARDED(ctx.end());
             nRFCrypto.end();
             memcpy(bytes, encBuf, numBytes);
         }
@@ -47,11 +44,7 @@ class NRF52CryptoEngine : public CryptoEngine
             return false; // matches Curve25519::eval
         if (!nRFCrypto.begin())
             return CryptoEngine::x25519(out, scalar, point);
-#if defined(KYNOPLAN_GNSS_STREAM)
         bool ok = KP_CC310_GUARDED(point ? cc310X25519.agree(out, scalar, point) : cc310X25519.publicKey(out, scalar));
-#else
-        bool ok = point ? cc310X25519.agree(out, scalar, point) : cc310X25519.publicKey(out, scalar);
-#endif
         uint32_t err = cc310X25519.lastError();
         nRFCrypto.end();
         if (ok)
@@ -70,16 +63,17 @@ class NRF52CryptoEngine : public CryptoEngine
     // CC310 is final; any other error falls back to software so a hardware fault can't drop valid packets.
     bool ed25519Verify(const uint8_t *signature, const uint8_t *edPubKey, const uint8_t *msg, size_t msgLen) override
     {
+#if defined(KYNOPLAN_GNSS_STREAM)
+        // Copied here, outside the guard, if the library could not use it in place; too long to copy: software.
+        alignas(4) uint8_t aligned[XEDDSA_SIGN_BUF_LEN];
+        const uint8_t *inPlace = kynoplan::crypto::cc310InPlace(msg, msgLen, aligned, sizeof(aligned));
+        if (!inPlace)
+            return CryptoEngine::ed25519Verify(signature, edPubKey, msg, msgLen);
+        msg = inPlace;
+#endif
         if (!nRFCrypto.begin())
             return CryptoEngine::ed25519Verify(signature, edPubKey, msg, msgLen);
-#if defined(KYNOPLAN_GNSS_STREAM)
-        // Guarded only when the library uses msg in place (aligned, in RAM): otherwise it mallocs a copy.
-        const bool inPlace = ((uintptr_t)msg & 3) == 0 && (uintptr_t)msg >= 0x20000000;
-        bool ok = inPlace ? KP_CC310_GUARDED(cc310Ed25519.verify(signature, msg, msgLen, edPubKey))
-                          : cc310Ed25519.verify(signature, msg, msgLen, edPubKey);
-#else
-        bool ok = cc310Ed25519.verify(signature, msg, msgLen, edPubKey);
-#endif
+        bool ok = KP_CC310_GUARDED(cc310Ed25519.verify(signature, msg, msgLen, edPubKey));
         uint32_t err = cc310Ed25519.lastError();
         nRFCrypto.end();
         if (ok)
@@ -131,11 +125,7 @@ class NRF52CryptoEngine : public CryptoEngine
     {
         if (!nRFCrypto.begin())
             return false;
-#if defined(KYNOPLAN_GNSS_STREAM)
         bool ok = KP_CC310_GUARDED(cc310Ed25519.scalarMultBase(point, scalar));
-#else
-        bool ok = cc310Ed25519.scalarMultBase(point, scalar);
-#endif
         uint32_t err = cc310Ed25519.lastError();
         nRFCrypto.end();
         if (!ok)

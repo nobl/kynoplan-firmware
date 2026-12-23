@@ -5,9 +5,11 @@
 // RAII scheduler suspension around one CC310 call: the BLE task cannot then spin on a library lock the loop holds.
 // Policy supplies static suspend(), resume() and, with KYNOPLAN_GNSS_DIAG, stamp() and usSince(stamp).
 
-// Leaf-only, never nests: an inner guard suspends nothing and is counted. Inside: no blocking, allocation, logging, mutex.
+// Leaf-only: an inner guard is counted and leaves the outer's suspension in place. Inside: no blocking, allocation,
+// logging, mutex.
 
-// Not thread-safe by design: callers hold cryptLock, and the scheduler is suspended while a guard is active.
+// The shared state is read and written only while the scheduler is suspended, so callers on different tasks are safe.
+// Policy::suspend()/resume() must nest, as vTaskSuspendAll()/xTaskResumeAll() do.
 #if defined(KYNOPLAN_GNSS_DIAG) && KYNOPLAN_GNSS_DIAG
 #define KP_SCHED_GUARD_STATS 1
 #else
@@ -25,14 +27,15 @@ struct SchedulerGuardStats {
 template <class Policy> class SchedulerGuard
 {
   public:
-    SchedulerGuard() : owner_(!state().active)
+    SchedulerGuard()
     {
+        Policy::suspend(); // first: no task can then run between reading and writing `active`
+        owner_ = !state().active;
         if (!owner_) {
             state().stats.nested++;
             return;
         }
         state().active = true;
-        Policy::suspend();
 #if KP_SCHED_GUARD_STATS
         start_ = Policy::stamp(); // after suspend: the tick count is frozen while suspended, the policy must not use it
 #endif
@@ -40,16 +43,16 @@ template <class Policy> class SchedulerGuard
 
     ~SchedulerGuard()
     {
-        if (!owner_)
-            return;
+        if (owner_) {
 #if KP_SCHED_GUARD_STATS
-        const uint32_t us = Policy::usSince(start_);
-        SchedulerGuardStats &s = state().stats;
-        s.guards++;
-        if (us > s.maxUs)
-            s.maxUs = us;
+            const uint32_t us = Policy::usSince(start_);
+            SchedulerGuardStats &s = state().stats;
+            s.guards++;
+            if (us > s.maxUs)
+                s.maxUs = us;
 #endif
-        state().active = false;
+            state().active = false;
+        }
         Policy::resume();
     }
 
@@ -71,7 +74,7 @@ template <class Policy> class SchedulerGuard
         return s;
     }
 
-    bool owner_;
+    bool owner_ = false;
 #if KP_SCHED_GUARD_STATS
     uint32_t start_ = 0;
 #endif

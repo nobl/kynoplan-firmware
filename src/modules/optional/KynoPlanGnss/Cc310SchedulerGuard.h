@@ -1,6 +1,31 @@
 #pragma once
 
-// The scheduler guard for CC310 library calls on the nRF52, shared by every guarded caller (one guard state).
+// Scheduler guard for nRF52 CC310 library calls; KP_CC310_GUARDED is the plain call without KYNOPLAN_GNSS_STREAM.
+// No deadlock: the library lock spins, its users (loop and BLE task) differ in priority, and no library call blocks.
+#if defined(KYNOPLAN_GNSS_STREAM)
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+namespace kynoplan::crypto
+{
+// The library uses a message in place only if it is 4-byte aligned and in RAM (from CC310_RAM_BASE up), and otherwise
+// mallocs a copy, which must not happen under the guard. Returns msg, its copy in buf, or nullptr if buf is too small.
+constexpr uintptr_t CC310_RAM_BASE = 0x20000000;
+inline const uint8_t *cc310InPlace(const uint8_t *msg, size_t len, uint8_t *buf, size_t bufLen)
+{
+    if (len == 0 || (((uintptr_t)msg & 3) == 0 && (uintptr_t)msg >= CC310_RAM_BASE))
+        return msg;
+    if (len > bufLen)
+        return nullptr;
+    memcpy(buf, msg, len);
+    return buf;
+}
+} // namespace kynoplan::crypto
+
+#endif
+
 #if defined(KYNOPLAN_GNSS_STREAM) && defined(ARCH_NRF52)
 
 #include "FreeRTOS.h"
@@ -49,5 +74,11 @@ struct Cc310SchedulerPolicy {
 #endif
 };
 } // namespace kynoplan::crypto
+
+#define KP_CC310_GUARDED(...) kynoplan::crypto::runGuarded<kynoplan::crypto::Cc310SchedulerPolicy>([&]() { return __VA_ARGS__; })
+
+#else
+
+#define KP_CC310_GUARDED(...) __VA_ARGS__
 
 #endif

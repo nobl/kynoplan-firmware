@@ -35,6 +35,7 @@
 class StatusLEDModule : private concurrency::OSThread
 {
     bool slowTrack = false;
+    friend class StatusLEDModuleTestShim; // test/test_kynoplan_led_heartbeat drives runOnce() and reads the charge LED
 
   public:
     StatusLEDModule();
