@@ -48,6 +48,8 @@
 //    call outside a guard, which lets a LESC DHKey request spin on a library lock the loop holds until the watchdog
 //    resets the tracker). KP_CC310_GUARDED is the bare call without the flag, and cc310InPlace() hands the verify only
 //    a message the library will not malloc a copy of;
+//  - NRF52CryptoEngine::encryptAESCtr (scanned) hands the CC310 only packets of up to 240 bytes, the most the library's
+//    uint8_t lengths hold, and longer ones to the software CTR (a regression: 241..256 bytes overran a stack buffer);
 //  - CcmStream (the 1 Hz path's fixed-buffer CCM) reproduces the envelopes, rejects oversize input and wipes outputs;
 //  - AES-128-CCM (13-byte nonce, 16-byte tag, 33-byte AAD) reproduces every envelope ciphertext||tag, and decryption
 //    rejects any changed tag, ciphertext, AAD, nonce or key and wipes the output buffer;
@@ -1258,6 +1260,41 @@ static void test_platform_cc310_calls_are_all_inside_the_guard(void)
     TEST_ASSERT_TRUE(choice < use && use < verify);
 }
 
+// nRFCrypto_AES::blockLen() as the library writes it: uint8_t in and out.
+static uint8_t libraryBlockLen(uint8_t msgLen)
+{
+    if (msgLen < 16)
+        return 16;
+    return msgLen % 16 ? (uint8_t)((msgLen / 16 + 1) * 16) : msgLen;
+}
+
+// The CC310 AES path takes only packets the library's uint8_t lengths can hold: 241..256 bytes (BLE ToRadio or an
+// MQTT downlink can carry them) would give a zero-length or 16-byte buffer that Process() and memcpy overrun.
+// They go to the software CTR, whose 256-byte scratch holds every length encryptPacket() lets through.
+static void test_cc310_aes_ctr_takes_only_lengths_the_library_can_hold(void)
+{
+    for (size_t n = 1; n <= 256; n++) {
+        const bool fits = (size_t)libraryBlockLen((uint8_t)n) >= n;
+        TEST_ASSERT_EQUAL_MESSAGE(n <= 240, fits, "240 is the longest packet the library's lengths hold");
+    }
+    TEST_ASSERT_EQUAL_UINT8(0, libraryBlockLen(241));
+    TEST_ASSERT_EQUAL_UINT8(16, libraryBlockLen((uint8_t)256));
+
+    const std::string engine = stripCommentsAndDirectives(readSource(NRF52_ENGINE));
+    TEST_ASSERT_TRUE(engine.find("static constexpr size_t CC310_AES_MAX_BYTES = 240;") != std::string::npos);
+    const size_t method = engine.find("void encryptAESCtr(");
+    const size_t route = engine.find("if (_key.length > 16 || (_key.length > 0 && numBytes > CC310_AES_MAX_BYTES)) {", method);
+    const size_t software = engine.find("CryptoEngine::encryptAESCtr(_key, _nonce, numBytes, bytes);", route);
+    const size_t hardware = engine.find("nRFCrypto_AES ctx;", method);
+    TEST_ASSERT_TRUE(method != std::string::npos && route != std::string::npos);
+    TEST_ASSERT_TRUE(route < software && software < hardware);
+    // The software CTR's scratch is the largest packet encryptPacket() hands it.
+    const std::string generic = stripCommentsAndDirectives(readSource("src/mesh/CryptoEngine.cpp"));
+    TEST_ASSERT_TRUE(generic.find("if (numBytes <= MAX_BLOCKSIZE) {") != std::string::npos);
+    TEST_ASSERT_TRUE(generic.find("static uint8_t scratch[MAX_BLOCKSIZE];") != std::string::npos);
+    TEST_ASSERT_TRUE(readSource("src/mesh/CryptoEngine.h").find("#define MAX_BLOCKSIZE 256") != std::string::npos);
+}
+
 // The macro is the guard with the flag and the bare call without it: the unflagged engine is upstream's.
 static void test_cc310_guard_macro_is_the_plain_call_without_the_flag(void)
 {
@@ -1401,6 +1438,7 @@ void setup()
     RUN_TEST(test_scheduler_guard_never_nests_and_counts_the_violation);
     RUN_TEST(test_scheduler_guard_marks_itself_active_only_once_suspended);
     RUN_TEST(test_platform_cc310_calls_are_all_inside_the_guard);
+    RUN_TEST(test_cc310_aes_ctr_takes_only_lengths_the_library_can_hold);
     RUN_TEST(test_cc310_guard_macro_is_the_plain_call_without_the_flag);
     RUN_TEST(test_every_source_file_using_the_cc310_is_covered);
     RUN_TEST(test_cc310_message_is_used_in_place_only_when_aligned_and_in_ram);

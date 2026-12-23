@@ -10,18 +10,18 @@ class NRF52CryptoEngine : public CryptoEngine
 
     ~NRF52CryptoEngine() {}
 
+    // nRFCrypto_AES takes and returns uint8_t lengths: blockLen() of 241..255 wraps to 0 and 256 reads as 0.
+    static constexpr size_t CC310_AES_MAX_BYTES = 240;
+
     virtual void encryptAESCtr(CryptoKey _key, uint8_t *_nonce, size_t numBytes, uint8_t *bytes) override
     {
-        if (_key.length > 16) {
-            // CryptoCell only accelerates AES-128; AES-256 uses the shared software CTR.
+        if (_key.length > 16 || (_key.length > 0 && numBytes > CC310_AES_MAX_BYTES)) {
+            // CryptoCell only for AES-128 up to 240 bytes; AES-256 and longer packets use the shared software CTR.
             CryptoEngine::encryptAESCtr(_key, _nonce, numBytes, bytes);
         } else if (_key.length > 0) {
             nRFCrypto.begin();
             nRFCrypto_AES ctx;
-            // Must not be uint8_t: blockLen() rounds up to the AES block size, so numBytes in
-            // 241..256 yields 256, which truncates to 0 and leaves Process() writing numBytes
-            // attacker-controlled bytes onto a zero-length stack buffer.
-            size_t myLen = ctx.blockLen(numBytes);
+            size_t myLen = ctx.blockLen(numBytes); // numBytes <= 240: no wrap
             char encBuf[myLen] = {0};
             KP_CC310_GUARDED(ctx.begin());
             KP_CC310_GUARDED(
