@@ -2008,6 +2008,60 @@ void test_drain_end_hands_the_flag_to_the_assembler_and_notes_the_fix(void)
     }
 }
 
+// Review DEF-003, SPEC 9.3: a valid epoch completed 50 ms before the 3 s silence and held for its GST is an epoch
+// for the RECEIVER_SILENT clock. A module pass that runs while it waits must not produce a heartbeat; once released,
+// the epoch is the stream's next sample with its completion stamp. Regressions: a heartbeat from the waiting window
+// (a false SILENT that breaks the cadence), followed by a NEW_FIX whose device_ms lies before the heartbeat's.
+void test_held_epoch_keeps_the_silence_heartbeat_away(void)
+{
+    enrolledClient();
+    startStream();
+    const kynoplan::Stream &st = kpModule->engineForTest().stream();
+    kynoplanGnssSetReceiverAccuracy(true);
+    kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic()); // the flag reaches the assembler
+    Time::advanceTestMillis(st.msUntilSilence((uint32_t)Time::getMillisMonotonic()) - 50);
+    const uint32_t completedMs = (uint32_t)Time::getMillisMonotonic();
+    feedFixWithoutGst("120000.00", completedMs);
+    kynoplanGnssOnDrainEnd(completedMs);
+    TEST_ASSERT_FALSE_MESSAGE(st.hasPending(), "test premise: the epoch waits for its GST");
+
+    Time::advanceTestMillis(60); // past the silence due time, inside GST_WAIT_MS
+    kpModule->runOnceForTest();
+    expectNoKynoFrame("a RECEIVER_SILENT heartbeat while an epoch waited for its GST");
+
+    Time::advanceTestMillis(NmeaEpochAssembler::GST_WAIT_MS);
+    kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
+    kpModule->runOnceForTest();
+    const Sample s = expectSample(client->open(deviceRecv()));
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_SampleKind_SAMPLE_KIND_NEW_FIX, s.kind);
+    TEST_ASSERT_EQUAL_UINT32(completedMs, s.device_ms);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, s.seq, "a heartbeat came first");
+}
+
+// Review RISK-002, SPEC 4.3 / 14 item 12: once missed GSTs end the wait mid-session, valid epochs leave at their
+// drain end, while available_fields keeps the bits accepted at the start of the power session. Regressions: the wait
+// never ends, or ending it also drops 2047 within the session.
+void test_missed_gsts_end_the_wait_but_keep_the_session_fields(void)
+{
+    kynoplanGnssSetReceiverAccuracy(true);
+    kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
+    const char *times[] = {"120000.00", "120001.00", "120002.00"};
+    for (const char *t : times) {
+        const uint32_t mono = (uint32_t)Time::getMillisMonotonic();
+        feedFixWithoutGst(t, mono);
+        kynoplanGnssOnDrainEnd(mono);
+        Time::advanceTestMillis(NmeaEpochAssembler::GST_WAIT_MS);
+        kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
+        Time::advanceTestMillis(1000 - NmeaEpochAssembler::GST_WAIT_MS);
+    }
+    kynoplan::ledHeartbeat = kynoplan::LedHeartbeat();
+    const uint32_t mono = (uint32_t)Time::getMillisMonotonic();
+    feedFixWithoutGst("120003.00", mono);
+    kynoplanGnssOnDrainEnd(mono);
+    TEST_ASSERT_TRUE_MESSAGE(ledShowsFix(), "the 4th epoch without GST still waited for it");
+    TEST_ASSERT_EQUAL_UINT32(AVAILABLE_FIELDS_WITH_ACCURACY, kpModule->engineForTest().availableFields());
+}
+
 struct EventCounter {
     int events = 0;
     input_broker_event last = INPUT_BROKER_NONE;
@@ -3619,6 +3673,8 @@ void setup()
     RUN_TEST(test_stream_start_kicks_the_sleeping_gps_thread);
     RUN_TEST(test_capabilities_follow_the_receiver_flag_without_a_drain_end);
     RUN_TEST(test_drain_end_hands_the_flag_to_the_assembler_and_notes_the_fix);
+    RUN_TEST(test_held_epoch_keeps_the_silence_heartbeat_away);
+    RUN_TEST(test_missed_gsts_end_the_wait_but_keep_the_session_fields);
     RUN_TEST(test_user_button_is_never_owned);
     RUN_TEST(test_enrollment_glue_hardware_id_and_owned_button);
     RUN_TEST(test_link_event_before_runOnce_ends_transaction_before_the_hold);

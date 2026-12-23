@@ -60,7 +60,7 @@ struct GstEstimate {
 };
 constexpr uint32_t ACCURACY_MIN_DM = 1;
 constexpr uint32_t ACCURACY_MAX_DM = 100000;
-// LatD, LonD, AltD as NMEA text (metres, up to 4 decimals); exact round half up, then limited to 1..100000.
+// LatD, LonD, AltD as NMEA text (metres, any number of decimals); exact round half up, then limited to 1..100000.
 GstEstimate gstEstimate(const char *latD, size_t latN, const char *lonD, size_t lonN, const char *altD, size_t altN);
 
 struct NmeaEpochStats {
@@ -92,6 +92,8 @@ class NmeaEpochAssembler
     static constexpr uint32_t GST_WAIT_MS = 100;
     // A stored GST matches an epoch only if stamped this close to the epoch's first byte (one UTC day apart never).
     static constexpr uint32_t GST_MATCH_WINDOW_MS = 2000;
+    // After this many valid epochs in a row left without their GST, epochs stop waiting until a timed GST line returns.
+    static constexpr uint8_t GST_MISSES_BEFORE_NO_WAIT = 3;
     static constexpr uint8_t MAX_GGA_QUALITY = 8;
     static constexpr int32_t MIN_DATE_YEAR = 2024; // RMC dates outside this window are receiver defaults, not dates
     static constexpr int32_t MAX_DATE_YEAR = 2079;
@@ -107,8 +109,19 @@ class NmeaEpochAssembler
     // drain, once the UART has been emptied.
     void poll(uint32_t nowMs);
     // True while the receiver prints GST (accepted this power session): valid epochs then wait up to GST_WAIT_MS for it.
-    // False releases a waiting epoch at the next poll(). Kept across reset().
-    void setGstExpected(bool expected) { gstExpected = expected; }
+    // False releases a waiting epoch at the next poll(). Kept across reset(); true after false waits again.
+    void setGstExpected(bool expected)
+    {
+        if (expected && !gstExpected)
+            gstMissStreak = 0;
+        gstExpected = expected;
+    }
+    // A valid epoch is waiting for its GST: its deviceMsComplete in completeMs.
+    bool heldEpochComplete(uint32_t &completeMs) const
+    {
+        completeMs = held.deviceMsComplete;
+        return hasHeld;
+    }
 
     size_t available() const { return queueCount; }
     bool pop(GnssEpoch &out);
@@ -136,6 +149,7 @@ class NmeaEpochAssembler
 
     uint32_t timeoutMs;
     bool gstExpected = false;
+    uint8_t gstMissStreak = 0; // valid epochs in a row released without their GST
 
     bool hasGst = false; // the last GST sentence with a time
     uint32_t gstTod = 0;

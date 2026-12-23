@@ -708,6 +708,9 @@ void KynoPlanGnssModule::onDrainEnd(uint32_t monotonicMs)
             kynoplan::ledHeartbeat.noteFix(Time::getMillis()); // the status LED's double flash
         engine.onEpoch(e);
     }
+    uint32_t heldMs = 0;
+    if (assembler.heldEpochComplete(heldMs))
+        engine.onEpochHeld(heldMs);
     if (engine.stream().hasPending())
         wake();
 }

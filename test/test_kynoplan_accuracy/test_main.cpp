@@ -6,8 +6,11 @@
 //
 // Contract pinned here:
 //  - SPEC 9.3 derivation, every derivation row: h = round-half-up(10 * sqrt(LatD^2 + LonD^2)), v = round-half-up(10 *
-//    AltD), limited to 1..100000, computed exactly on the decimal text (0.25 m is a tie and rounds up, 0.249 m does
-//    not), an empty field giving no value, and a field that is not plain unsigned decimal metres giving no value;
+//    AltD), limited to 1..100000, computed exactly on the whole decimal text, whatever its number of decimals (0.25 m
+//    is a tie and rounds up, 0.249 m does not), an empty field giving no value, and a field that is not plain unsigned
+//    decimal metres giving no value;
+//  - the GST wait ends for the rest of a power session's GST silence after GST_MISSES_BEFORE_NO_WAIT missed GSTs in a
+//    row, and comes back with a timed GST line or the next power session;
 //  - SPEC 9.3 matching: a GST supplies the estimates only to a NEW_FIX epoch (GGA quality 1..5, RMC A, measured mode)
 //    with the same UTC time of day, compared as a time (101542.00 and 101542.000 are the same second), from any talker,
 //    whether it arrives before or after the epoch's GGA/RMC. NO_FIX epochs, dead reckoning and RECEIVER_SILENT
@@ -286,10 +289,10 @@ static void test_gstEstimate_limits_floor_1_cap_100000(void)
     TEST_ASSERT_EQUAL_UINT32(100000, g.vDm);
 }
 
-// Only plain unsigned decimal metres with at most 4 decimals are values; anything else is treated like an empty field.
+// Only plain unsigned decimal metres are values; anything else is treated like an empty field.
 static void test_gstEstimate_unparsable_or_empty_fields_give_no_value(void)
 {
-    const char *bad[] = {"", "-1.0", "+1.0", "1.0.0", "1,0", "abc", ".", "1e2", "0.00001", " 1.0"};
+    const char *bad[] = {"", "-1.0", "+1.0", "1.0.0", "1,0", "abc", ".", "1e2", " 1.0", "1.0 "};
     for (const char *b : bad) {
         GstEstimate g = estimate(b, "1.0", b);
         TEST_ASSERT_FALSE_MESSAGE(g.hasH, b);
@@ -302,6 +305,47 @@ static void test_gstEstimate_unparsable_or_empty_fields_give_no_value(void)
     TEST_ASSERT_TRUE(g.hasH && g.hasV);
     TEST_ASSERT_EQUAL_UINT32(50, g.hDm); // sqrt(0.25 + 25) = 5.0249 m
     TEST_ASSERT_EQUAL_UINT32(120, g.vDm);
+}
+
+// Review DEF-004: a metre field with more than 4 decimals is a value, derived exactly on all its digits, as the
+// reference kpgnss.py (_metres: Fraction of the whole text) derives it. Expected values are the reference's. The
+// pairs straddle h ties that only digits past the 4th (up to the 60th) decide: sqrt(0.0525) = 0.2291287847477920003...
+// with LonD 0.1 is the 2.5 dm tie. Regressions: more than 4 decimals read as no value (the old behaviour), or digits
+// past some precision truncated or rounded (2 instead of 3, or 3 instead of 2, on these rows).
+static void test_gstEstimate_any_fraction_length_exact_like_the_reference(void)
+{
+    struct Row {
+        const char *lat, *lon, *alt;
+        uint32_t h, v;
+    } rows[] = {
+        {"0.22913", "0.1", "0.14999999", 3, 1},
+        {"0.1767767", "0.1767767", "0.15", 3, 2},
+        {"0.17677669", "0.17677669", "0.0499999999999", 2, 1},
+        {"0.00001", "0", "0.00001", 1, 1},
+        {"0.2291287847477920", "0.1", "0.25", 2, 3},
+        {"0.2291287847477921", "0.1", "12.3456789", 3, 123},
+        {"0.229128784747792000329402359686400424449222828838398595130362", "0.1", "1", 2, 10},
+        {"0.229128784747792000329402359686400424449222828838398595130363", "0.1", "1", 3, 10},
+        {"4.10000000", "5.30000000", "11.80000000", 67, 118},
+        {"9999.99999999", "0", "10000.0000001", 100000, 100000},
+        {"0.0000000001", "0", "0.0000000001", 1, 1},
+    };
+    for (const Row &r : rows) {
+        const GstEstimate g = estimate(r.lat, r.lon, r.alt);
+        TEST_ASSERT_TRUE_MESSAGE(g.hasH && g.hasV, r.lat);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(r.h, g.hDm, r.lat);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(r.v, g.vDm, r.alt);
+    }
+    // The same through a whole GST sentence, at a length the assembler's line still carries
+    for (bool above : {false, true}) {
+        NmeaEpochAssembler a;
+        a.setGstExpected(true);
+        fixAt(a);
+        feedStr(a, gst("101542.00", above ? "0.2291287847477920003294023596864004244493" : "0.2291287847477920003294023596864004244492",
+                       "0.1", "1.0"),
+                T0);
+        expectEstimates(only(a), true, above ? 3 : 2, true, 10);
+    }
 }
 
 // --- SPEC 9.3 matching ---
@@ -533,6 +577,59 @@ static void test_no_wait_when_gst_not_expected(void)
     b.reset();
     fixAt(b);
     TEST_ASSERT_EQUAL_UINT32(0, b.available());
+}
+
+// Review RISK-002: GST accepted at the start of the power session, then the receiver stops printing it. After
+// GST_MISSES_BEFORE_NO_WAIT consecutive valid epochs released without their GST, valid epochs leave at completion (each
+// still counted as missed) instead of each waiting out GST_WAIT_MS; a timed GST line brings the wait back.
+// Regressions: every epoch of the rest of the session delayed by the wait (no stop), a stop after fewer misses, or a
+// stop that a reappearing GST never lifts.
+static void miss(NmeaEpochAssembler &a, const char *time, uint32_t ms)
+{
+    fixAt(a, time, ms);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, a.available(), time); // held for its GST
+    a.poll(ms + NmeaEpochAssembler::GST_WAIT_MS);
+    expectEstimates(only(a), false, 0, false, 0);
+}
+
+static void test_wait_stops_after_consecutive_missed_gsts_and_a_gst_line_resumes_it(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    miss(a, "101540.00", T0);
+    fixAt(a, "101541.00", T0 + 1000); // a match resets the count
+    feedStr(a, gst("101541.00", "4.1", "5.3", "11.8"), T0 + 1000);
+    expectEstimates(only(a), true, 67, true, 118);
+    miss(a, "101542.00", T0 + 2000);
+    miss(a, "101543.00", T0 + 3000);
+    miss(a, "101544.00", T0 + 4000);
+    fixAt(a, "101545.00", T0 + 5000);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, a.available(), "still waiting after 3 missed GSTs");
+    expectEstimates(only(a), false, 0, false, 0);
+    TEST_ASSERT_EQUAL_UINT32(5, a.stats().gstMissed);
+
+    feedStr(a, gst("101545.00", "4.1", "5.3", "11.8"), T0 + 5000); // GST is back, after its epoch left
+    fixAt(a, "101546.00", T0 + 6000);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, a.available(), "a GST line did not bring the wait back");
+    feedStr(a, gst("101546.00", "4.1", "5.3", "11.8"), T0 + 6000);
+    expectEstimates(only(a), true, 67, true, 118);
+}
+
+// The next power session (GST expected again after a false) waits again, whatever the last one missed.
+static void test_wait_stopped_by_misses_returns_with_the_next_power_session(void)
+{
+    NmeaEpochAssembler a;
+    a.setGstExpected(true);
+    miss(a, "101540.00", T0);
+    miss(a, "101541.00", T0 + 1000);
+    miss(a, "101542.00", T0 + 2000);
+    fixAt(a, "101543.00", T0 + 3000);
+    TEST_ASSERT_EQUAL_UINT32(1, drain(a).size()); // test premise: stopped
+    a.setGstExpected(false);
+    a.poll(T0 + 3500);
+    a.setGstExpected(true);
+    fixAt(a, "101550.00", T0 + 10000);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, a.available(), "a new power session did not wait for its GST");
 }
 
 // --- Stream gating ---
@@ -918,6 +1015,7 @@ void setup()
     RUN_TEST(test_gstEstimate_half_up_ties_exact_on_both_axes);
     RUN_TEST(test_gstEstimate_limits_floor_1_cap_100000);
     RUN_TEST(test_gstEstimate_unparsable_or_empty_fields_give_no_value);
+    RUN_TEST(test_gstEstimate_any_fraction_length_exact_like_the_reference);
     RUN_TEST(test_gst_after_fix_in_same_drain_attaches_without_wait);
     RUN_TEST(test_gst_before_fix_attaches_at_completion);
     RUN_TEST(test_gst_any_talker_accepted);
@@ -932,6 +1030,8 @@ void setup()
     RUN_TEST(test_wait_held_epoch_leaves_before_the_next_one);
     RUN_TEST(test_wait_ends_when_gst_no_longer_expected);
     RUN_TEST(test_no_wait_when_gst_not_expected);
+    RUN_TEST(test_wait_stops_after_consecutive_missed_gsts_and_a_gst_line_resumes_it);
+    RUN_TEST(test_wait_stopped_by_misses_returns_with_the_next_power_session);
     RUN_TEST(test_stream_fields_only_on_new_fix_under_their_bits);
     RUN_TEST(test_stream_receiver_silent_carries_no_estimates);
     RUN_TEST(test_held_epoch_released_after_start_is_not_a_stream_sample);

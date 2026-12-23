@@ -143,6 +143,12 @@ void Stream::checkSilence(uint32_t nowMs, Availability availability)
     produce(s);
 }
 
+void Stream::onEpochHeld(uint32_t completeMs)
+{
+    if (running() && Throttle::deadlinePassedAt(completeMs, silenceRefMs_))
+        silenceRefMs_ = completeMs; // as onEpoch(): never back to before StartStream or a heartbeat
+}
+
 uint32_t Stream::msUntilSilence(uint32_t nowMs) const
 {
     const uint32_t elapsed = nowMs - silenceRefMs_;

@@ -36,6 +36,8 @@ class Stream
     kynoplan_gnss_v1_ErrorCode setRate(uint32_t periodMs, RejectStage &why);
     // RECEIVER_SILENT heartbeat (9.3): produced when more than 3 s pass without an epoch or a heartbeat.
     void checkSilence(uint32_t nowMs, Availability availability);
+    // An epoch completed at completeMs and still waiting for its GST: an epoch for the silence clock already.
+    void onEpochHeld(uint32_t completeMs);
     // Hand-off: fills `out` (age_ms and dropped_total at this moment) or drops an expired sample.
     Take takePending(uint32_t nowMs, kynoplan_gnss_v1_StreamSample &out);
     void sampleSent();

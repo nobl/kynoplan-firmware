@@ -208,39 +208,79 @@ bool isMeasuredMode(char mode)
 
 constexpr size_t GST_MIN_FIELDS = 9; // address + 8 fields, through AltD
 constexpr size_t GST_LAT_FIELD = 6;
-constexpr unsigned METRE_DECIMALS = 4;              // GST metres held exactly in units of 0.1 mm
-constexpr uint64_t UNITS_PER_M = 10000;             // 10^METRE_DECIMALS
-constexpr uint64_t MAX_EXACT_UNITS = 100000000;     // 10 km: anything above saturates, and 400 * 2 * max^2 fits uint64
-constexpr uint64_t UNITS2_PER_QUARTER_DM2 = 250000; // units^2 per (1/20 m)^2: 400 q m^2 = S / 250000
+constexpr size_t OVER_INT_DIGITS = 5; // an integer part of 5 significant digits is >= 10 km: the estimate saturates
+constexpr size_t MIN_FRAC_DIGITS = 2; // floor400Squares() drops 2F - 4 digits
 
-// A GST metre field: present when it is digits with an optional fraction of at most METRE_DECIMALS digits.
+// A GST metre field: present when it is digits with an optional fraction of any length. Kept as its digit text, with
+// leading integer and trailing fraction zeros stripped, so the square is exact.
 struct Metres {
     bool present;
-    bool over; // above 10 km
-    uint64_t units;
+    bool over; // 10 km or more
+    const char *intP;
+    size_t intN;
+    const char *fracP;
+    size_t fracN;
 };
 
 Metres parseMetres(const char *p, size_t n)
 {
     Metres m = {};
-    uint64_t v = 0;
-    size_t i = 0, intDigits = 0, decimals = 0;
-    for (; i < n && isDigit(p[i]); i++, intDigits++)
-        if (v <= MAX_EXACT_UNITS)
-            v = v * 10 + (uint64_t)(p[i] - '0');
+    size_t i = 0;
+    while (i < n && isDigit(p[i]))
+        i++;
+    size_t intEnd = i, fracStart = i;
     if (i < n && p[i] == '.') {
-        for (i++; i < n && isDigit(p[i]); i++, decimals++)
-            if (decimals < METRE_DECIMALS && v <= MAX_EXACT_UNITS)
-                v = v * 10 + (uint64_t)(p[i] - '0');
+        fracStart = ++i;
+        while (i < n && isDigit(p[i]))
+            i++;
     }
-    if (i != n || intDigits + decimals == 0 || decimals > METRE_DECIMALS)
-        return m; // empty, signed, malformed, or too fine to round exactly
-    for (; decimals < METRE_DECIMALS && v <= MAX_EXACT_UNITS; decimals++)
-        v *= 10;
+    if (i != n || intEnd + (i - fracStart) == 0)
+        return m; // empty, signed, malformed
+    size_t lead = 0;
+    while (lead < intEnd && p[lead] == '0')
+        lead++;
+    size_t fracEnd = i;
+    while (fracEnd > fracStart && p[fracEnd - 1] == '0')
+        fracEnd--;
     m.present = true;
-    m.over = v > MAX_EXACT_UNITS;
-    m.units = m.over ? 0 : v;
+    m.intP = p + lead;
+    m.intN = intEnd - lead;
+    m.over = m.intN >= OVER_INT_DIGITS;
+    m.fracP = p + fracStart;
+    m.fracN = fracEnd - fracStart;
     return m;
+}
+
+// Digit i (0 = last) of the field's value times 10^f, f >= its fraction length.
+unsigned digitAt(const Metres &m, size_t i, size_t f)
+{
+    if (i < f) {
+        const size_t j = f - 1 - i;
+        return j < m.fracN ? (unsigned)(m.fracP[j] - '0') : 0;
+    }
+    const size_t k = i - f;
+    return k < m.intN ? (unsigned)(m.intP[m.intN - 1 - k] - '0') : 0;
+}
+
+// floor(400 (a^2 + b^2)) for a and b below 10 km, exact on every digit (b may be absent: zero). With A, B the values
+// times 10^F, it is floor(N / 10^(2F - 4) / 25) for N = A^2 + B^2, the square taken column by column.
+uint64_t floor400Squares(const Metres &a, const Metres &b)
+{
+    size_t f = a.fracN > b.fracN ? a.fracN : b.fracN;
+    f = f < MIN_FRAC_DIGITS ? MIN_FRAC_DIGITS : f;
+    const size_t len = f + OVER_INT_DIGITS - 1, drop = 2 * f - 4;
+    uint64_t m = 0, place = 1, carry = 0;
+    for (size_t k = 0; k + 1 < 2 * len || carry; k++) {
+        uint64_t s = carry;
+        for (size_t i = k + 1 > len ? k + 1 - len : 0; i <= k && i < len; i++)
+            s += digitAt(a, i, f) * digitAt(a, k - i, f) + (b.present ? digitAt(b, i, f) * digitAt(b, k - i, f) : 0);
+        carry = s / 10;
+        if (k >= drop) {
+            m += (s % 10) * place;
+            place *= 10;
+        }
+    }
+    return m / 25;
 }
 
 uint64_t isqrt64(uint64_t x)
@@ -260,10 +300,10 @@ uint64_t isqrt64(uint64_t x)
     return r;
 }
 
-// floor(10 sqrt(q) + 1/2) for q = S units^2: the largest n with (2n - 1)^2 <= 400 q, then limited to 1..100000.
-uint32_t dmFromSquare(uint64_t sUnits2)
+// floor(10 sqrt(q) + 1/2) from floor(400 q): the largest n with (2n - 1)^2 <= 400 q, then limited to 1..100000.
+uint32_t dmFromSquare(uint64_t floor400q)
 {
-    const uint64_t t = isqrt64(sUnits2 / UNITS2_PER_QUARTER_DM2);
+    const uint64_t t = isqrt64(floor400q);
     const uint64_t odd = (t % 2) ? t : t - 1; // t == 0 wraps, and n becomes 0
     const uint64_t n = t == 0 ? 0 : (odd + 1) / 2;
     if (n < ACCURACY_MIN_DM)
@@ -278,11 +318,11 @@ GstEstimate gstEstimate(const char *latD, size_t latN, const char *lonD, size_t 
     const Metres lat = parseMetres(latD, latN), lon = parseMetres(lonD, lonN), alt = parseMetres(altD, altN);
     if (lat.present && lon.present) {
         g.hasH = true;
-        g.hDm = lat.over || lon.over ? ACCURACY_MAX_DM : dmFromSquare(lat.units * lat.units + lon.units * lon.units);
+        g.hDm = lat.over || lon.over ? ACCURACY_MAX_DM : dmFromSquare(floor400Squares(lat, lon));
     }
     if (alt.present) {
         g.hasV = true;
-        g.vDm = alt.over ? ACCURACY_MAX_DM : dmFromSquare(alt.units * alt.units);
+        g.vDm = alt.over ? ACCURACY_MAX_DM : dmFromSquare(floor400Squares(alt, Metres{}));
     }
     return g;
 }
@@ -362,6 +402,7 @@ void NmeaEpochAssembler::onGst(uint32_t tod, const GstEstimate &est)
     hasGst = true;
     gstTod = tod;
     gst = est;
+    gstMissStreak = 0; // the receiver prints GST again: wait for it
     if (hasHeld && held.utcTodMs == tod && attachGst(held)) {
         enqueue(held);
         hasHeld = false;
@@ -386,6 +427,8 @@ bool NmeaEpochAssembler::attachGst(GnssEpoch &e)
 void NmeaEpochAssembler::releaseHeld()
 {
     counters.gstMissed++;
+    if (gstMissStreak < GST_MISSES_BEFORE_NO_WAIT)
+        gstMissStreak++;
     enqueue(held);
     hasHeld = false;
 }
@@ -680,10 +723,12 @@ void NmeaEpochAssembler::emitPending(GnssEpochClose reason, uint32_t nowMs)
 
     if (hasHeld)
         releaseHeld(); // an older epoch never queues behind a newer one
-    if (!attachGst(e) && e.valid && gstExpected) {
+    const bool waits = !attachGst(e) && e.valid && gstExpected;
+    if (waits && gstMissStreak < GST_MISSES_BEFORE_NO_WAIT) {
         held = e; // its GST may still be on the wire: poll() or the GST releases it
         hasHeld = true;
     } else {
+        counters.gstMissed += waits;
         enqueue(e);
     }
 
