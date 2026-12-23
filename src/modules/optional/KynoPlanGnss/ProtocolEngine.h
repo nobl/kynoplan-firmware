@@ -59,7 +59,7 @@ class ProtocolEngine
     }
     // An epoch completed at completeMs waits for its GST (GPS drain end): no RECEIVER_SILENT for that time.
     void onEpochHeld(uint32_t completeMs) { stream_.onEpochHeld(completeMs); }
-    // 4.3 (v1.1): the receiver accepted GST at the start of its current power session (glue, every GPS drain).
+    // 4.3 (v1.1): true from the receiver's GST acknowledgement until its power session ends (glue, each run and drain).
     void setReceiverAccuracy(bool accepted) { receiverAccuracy_ = accepted; }
     uint32_t availableFields() const { return receiverAccuracy_ ? AVAILABLE_FIELDS_WITH_ACCURACY : AVAILABLE_FIELDS; }
     // Timers (to a queued frame's ingress, 10.4), store tick, signals, heartbeat (not judged if !judgeSilence: the loop was
