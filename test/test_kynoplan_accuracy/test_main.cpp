@@ -227,7 +227,7 @@ void tearDown(void) {}
 
 static void test_gstEstimate_every_derivation_row_exact(void)
 {
-    TEST_ASSERT_EQUAL_UINT32(11, countOf(V1_ACC_DERIVATION));
+    TEST_ASSERT_EQUAL_UINT32(12, countOf(V1_ACC_DERIVATION));
     for (const auto &r : V1_ACC_DERIVATION) {
         const GstEstimate g = estimate(r.gstLatD, r.gstLonD, r.gstAltD);
         TEST_ASSERT_EQUAL_MESSAGE(r.hasHAccuracyDm, g.hasH, r.name);
