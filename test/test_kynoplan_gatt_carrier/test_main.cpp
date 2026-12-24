@@ -1,0 +1,762 @@
+// KynoPlan GNSS v1.2 GATT carrier (kynoplan-protocol contract v1.2 draft, #50: SPEC 3.1a, 3.4, 3.11, 6.4.2 step 5, 9.6,
+// acceptance item 13), end to end through the module glue with the real engine and crypto.
+//
+// Under test:
+//   - kynoplan::ProtocolEngine (src/modules/optional/KynoPlanGnss/ProtocolEngine.cpp): the per-connection path latch
+//     in onFrame() (the first frame that decodes latches its carrier; a malformed one latches nothing), ERROR_TRANSPORT
+//     for a frame on the other path, right after decode and before every other check, sent on the latched path with
+//     no state change (request id echoed, 0 for a secure envelope); onLinkEvent() ignoring CONFIG_RESTART and CLOSED
+//     on a GATT-latched connection and acting on KPTX_UNSUBSCRIBED only there; StopStream's hand-off on GATT only with
+//     nothing in flight.
+//   - KynoPlanGnssModule (KynoPlanGnssModule.cpp): onGattWrite() (the kpRx ingress: MTU >= 236, kpTx enabled, at most
+//     244 bytes, no want_config needed, stamped with the GATT generation that a want_config does not bump), the
+//     KPTX_UNSUBSCRIBED link event, the Adapters on the GATT carrier (linkUp: kpTx on and fewer than 2 in flight;
+//     queueEmpty: none in flight; sendFrame: one GattLink::notify, never the side queue), useCarrier()'s side-queue
+//     flush at a GATT latch, onGattTxComplete(), and drain-then-drop waiting for the notifications in flight.
+//   - kynoplan::GattInFlight, gattWriteAdmitted(), gattNotifyFits() and the 3.1a UUID bytes (GattCarrier.h), and
+//     IngressMailbox's oversize marker for a kpRx write over 233 bytes.
+//
+// Why: the GATT service exists so that a KynoPlan client no longer shares the FromRadio queue with the Meshtastic app
+// on the same phone (Android shares one BLE connection between apps). That only holds if, once a connection is on
+// the GATT path, nothing KynoPlan ever leaves on FromRadio again (late answers included), if the Meshtastic app's
+// want_config / ToRadio.disconnect, which on port 300 end the session by contract, cannot touch a GATT session, and if
+// the client's only session-ending act on GATT (unsubscribing kpTx) ends it as a want_config does on port 300 (Hello
+// spacing kept, so the CPU bound of DEF-101 holds). ERROR_TRANSPORT must cost nothing (no counter, no envelope
+// failure), or a client that probes the wrong path would lock itself out. The device keeps at most 2 notifications in
+// flight and never queues KynoPlan frames elsewhere (9.6); a sample waits for an idle carrier, and StopStream drops a
+// pending sample instead of taking STOPPED's slot. An MTU below 236 would make the stack split a frame, so such a link
+// must stay on port 300.
+//
+// Regressions guarded: a frame on the other path answered, processed, or answered on its own path; the latch set by a
+// malformed frame or not set by the first decodable one; a secure envelope's ERROR_TRANSPORT counted as an envelope
+// failure or consuming its counter; an unread port-300 answer read from FromRadio after the GATT latch; a want_config
+// or ToRadio.disconnect ending a GATT session or staling a queued kpRx frame; an unsubscribe that leaves the session
+// up, resets the Hello spacing, does not arm the idle release, or ends the latch; a third notification in flight; a
+// sample notified while one is in flight; STOPPED lost to a hand-off; a kpRx write at MTU 235 or with kpTx off
+// reaching the engine, or one at MTU 236 refused; an oversized kpRx write silently dropped or decoded from its first
+// 233 bytes; a drop on GATT before its notifications left; a UUID byte off.
+//
+// Hardware-only (not reachable natively): the Bluefruit attribute table (begin() results, security mode, the refused
+// kpTx read, no advertising), the real MTU exchange, sd_ble_gatts_hvx(), and HVN_TX_COMPLETE, which counts every
+// notification of the connection, so a fromNum completion can free a kpTx slot early (GattInFlight states it).
+//
+// Without KYNOPLAN_GNSS_STREAM the module is not compiled: the suite checks that the GATT ingress is not linked.
+#include "MeshTypes.h" // BEFORE TestUtil.h
+#include "TestUtil.h"
+#include <unity.h>
+
+// Mangled name of kynoplanGnssOnGattWrite(const uint8_t *, size_t, uint16_t, bool).
+extern "C" void kpProbeGattWrite() __asm__("_Z23kynoplanGnssOnGattWritePKhmtb") __attribute__((weak));
+
+#if defined(KYNOPLAN_GNSS_STREAM) && !(MESHTASTIC_EXCLUDE_PKI) && !(MESHTASTIC_EXCLUDE_XEDDSA) && defined(ARCH_PORTDUINO)
+#define KYNOPLAN_GATT_TESTS 1
+#include "GpioLogic.h"
+#include "PhoneAPI.h"
+#include "gps/GPS.h"
+#include "modules/optional/KynoPlanGnss/GattCarrier.h"
+#include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
+#include "platform/portduino/PortduinoGlue.h"
+#include "support/AuthPipelineHarness.h"
+#include "support/FakeGpsSerial.h"
+#include "support/KynoPlanTestClient.h"
+#include <deque>
+#include <memory>
+#include <string>
+
+using namespace kynoplan;
+typedef kptest::Client KpClient;
+using kptest::decode;
+using kptest::encode;
+using kptest::frameOf;
+typedef std::vector<uint8_t> Bytes;
+typedef kynoplan_gnss_v1_SecureMessage SecureMessage;
+
+static constexpr int PHONE_QUEUE_SLOTS = 8;
+static constexpr uint32_t T0 = 1000000;
+static constexpr uint16_t MTU = 247;
+
+class TestPhone : public PhoneAPI
+{
+  public:
+    TestPhone() { api_type = TYPE_BLE; }
+
+  protected:
+    bool checkIsConnected() override { return true; }
+};
+
+/// GPS.h befriends this name: a real GPS object, so availability is AVAILABLE and the tap feeds epochs.
+class GpsTestShim : public GPS
+{
+  public:
+    static void setSerial(HardwareSerial *serial) { _serial_gps = serial; }
+    void prime()
+    {
+        gnssModel = GNSS_MODEL_MTK;
+        GPSInitFinished = true;
+    }
+};
+
+class MemStorage : public EnrollmentStorage
+{
+  public:
+    Bytes data;
+    bool exists = false;
+    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
+    {
+        n = 0;
+        if (!exists)
+            return ReadStatus::MISSING;
+        n = data.size() < cap ? data.size() : cap;
+        memcpy(buf, data.data(), n);
+        return ReadStatus::OK;
+    }
+    bool write(const uint8_t *buf, size_t len) override
+    {
+        data.assign(buf, buf + len);
+        exists = true;
+        return true;
+    }
+    bool remove() override
+    {
+        data.clear();
+        exists = false;
+        return true;
+    }
+};
+
+/// kpTx as the BLE stack offers it: every notification recorded, the CCCD and the stack's acceptance scripted.
+struct FakeKpTx : GattLink {
+    bool enabled = true;
+    bool accepts = true;
+    std::deque<Bytes> sent;
+    size_t notifies = 0;
+    bool notifyEnabled(uint16_t) override { return enabled; }
+    bool notify(uint16_t, const uint8_t *frame, size_t len) override
+    {
+        notifies++;
+        if (!accepts)
+            return false;
+        sent.emplace_back(frame, frame + len);
+        return true;
+    }
+};
+
+static TestPhone *ble = nullptr;
+static MemStorage *storage = nullptr;
+static KynoPlanGnssModule *kpModule = nullptr;
+static GpsTestShim *gpsShim = nullptr;
+static FakeGpsSerial gpsSerial;
+static GpioVirtPin gpsEnablePin;
+static FakeKpTx kpTx;
+static std::unique_ptr<KpClient> client;
+static std::deque<Bytes> kynoFrames; // port-300 payloads read from FromRadio
+static bool autoComplete = true;     // gattRecv() reports each notification transmitted
+static uint32_t utcSecond = 0;
+
+static void writeToRadio(PhoneAPI &api, const meshtastic_ToRadio &tr)
+{
+    uint8_t buf[meshtastic_ToRadio_size];
+    const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_ToRadio_msg, &tr);
+    TEST_ASSERT_GREATER_THAN(0, len);
+    api.handleToRadio(buf, len);
+}
+
+static void wantConfig()
+{
+    meshtastic_ToRadio tr = meshtastic_ToRadio_init_zero;
+    tr.which_payload_variant = meshtastic_ToRadio_want_config_id_tag;
+    tr.want_config_id = SPECIAL_NONCE_ONLY_CONFIG;
+    writeToRadio(*ble, tr);
+}
+
+static void toRadioDisconnect()
+{
+    meshtastic_ToRadio tr = meshtastic_ToRadio_init_zero;
+    tr.which_payload_variant = meshtastic_ToRadio_disconnect_tag;
+    tr.disconnect = true;
+    writeToRadio(*ble, tr);
+}
+
+/// Everything FromRadio holds now; port-300 payloads into kynoFrames.
+static void pump()
+{
+    for (int i = 0; i < 2000; i++) {
+        uint8_t buf[meshtastic_FromRadio_size];
+        const size_t n = ble->getFromRadio(buf);
+        if (n == 0)
+            return;
+        meshtastic_FromRadio fr = meshtastic_FromRadio_init_zero;
+        TEST_ASSERT_TRUE(pb_decode_from_bytes(buf, n, &meshtastic_FromRadio_msg, &fr));
+        const meshtastic_MeshPacket &p = fr.packet;
+        if (fr.which_payload_variant == meshtastic_FromRadio_packet_tag &&
+            p.which_payload_variant == meshtastic_MeshPacket_decoded_tag && (uint32_t)p.decoded.portnum == 300)
+            kynoFrames.emplace_back(p.decoded.payload.bytes, p.decoded.payload.bytes + p.decoded.payload.size);
+    }
+    TEST_FAIL_MESSAGE("FromRadio never ran dry");
+}
+
+/// The Meshtastic app on the same phone: want_config and its whole download.
+static void meshtasticAppConfig()
+{
+    wantConfig();
+    pump();
+    kynoFrames.clear();
+}
+
+static void runModule()
+{
+    for (int i = 0; i < 8; i++) {
+        kpModule->runOnceForTest();
+        if (kpModule->mailboxDepthForTest() == 0)
+            return;
+    }
+    TEST_FAIL_MESSAGE("mailbox never drained");
+}
+
+static void port300Write(const Bytes &frame)
+{
+    meshtastic_MeshPacket p = meshtastic_MeshPacket_init_zero;
+    p.to = LOCAL_NODE;
+    p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p.decoded.portnum = (meshtastic_PortNum)300;
+    p.decoded.payload.size = frame.size();
+    memcpy(p.decoded.payload.bytes, frame.data(), frame.size());
+    meshtastic_ToRadio tr = meshtastic_ToRadio_init_zero;
+    tr.which_payload_variant = meshtastic_ToRadio_packet_tag;
+    tr.packet = p;
+    writeToRadio(*ble, tr);
+}
+
+static void port300Send(const Bytes &frame)
+{
+    port300Write(frame);
+    runModule();
+}
+
+/// A kpRx write as KynoPlanGatt.cpp reports it from the BLE task, then the main loop.
+static void gattSend(const Bytes &frame, uint16_t mtu = MTU)
+{
+    kynoplanGnssOnGattWrite(frame.data(), frame.size(), mtu, kpTx.enabled);
+    runModule();
+}
+
+static Bytes gattRecv()
+{
+    TEST_ASSERT_FALSE_MESSAGE(kpTx.sent.empty(), "the device sent no kpTx notification");
+    Bytes b = kpTx.sent.front();
+    kpTx.sent.pop_front();
+    if (autoComplete)
+        kynoplanGnssOnGattTxComplete(1);
+    return b;
+}
+
+static Bytes caps(uint32_t rid)
+{
+    return encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, rid));
+}
+
+static void expectError(const Bytes &b, kynoplan_gnss_v1_ErrorCode code, uint32_t rid, const char *why)
+{
+    const kptest::Frame f = decode(b);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_error_tag, f.which_body, why);
+    TEST_ASSERT_EQUAL_MESSAGE(code, f.body.error.code, why);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(rid, f.request_id, why);
+}
+
+static void expectNothingOnFromRadio(const char *why)
+{
+    pump();
+    TEST_ASSERT_EQUAL_MESSAGE(0, kynoFrames.size(), why);
+}
+
+static void expectLatch(bool latched, Carrier carrier, const char *why)
+{
+    Carrier c = Carrier::PORT300;
+    TEST_ASSERT_EQUAL_MESSAGE(latched, kpModule->engineForTest().latchedForTest(c), why);
+    if (latched)
+        TEST_ASSERT_TRUE_MESSAGE(c == carrier, why);
+}
+
+/// An enrolled client with a live session over GATT (no want_config on the link).
+static void gattSession()
+{
+    client.reset(new KpClient([](const Bytes &b) { gattSend(b); }, gattRecv));
+    EnrollmentSlot s = {};
+    memcpy(s.clientPublicKey, client->key.pub, 65);
+    memcpy(s.keyId, client->key.keyId, 8);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(s, false));
+    client->connect(kpModule->storeForTest().identityPublic());
+    TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
+}
+
+static std::string nmea(const std::string &body)
+{
+    uint8_t cs = 0;
+    for (char c : body)
+        cs ^= (uint8_t)c;
+    char tail[8];
+    snprintf(tail, sizeof(tail), "*%02X\r\n", cs);
+    return "$" + body + tail;
+}
+
+/// One receiver epoch through the GPS tap (1 s of clock), then the module's run.
+static void feedEpoch()
+{
+    const uint32_t s = utcSecond++;
+    char hms[16];
+    snprintf(hms, sizeof(hms), "12%02u%02u.00", s / 60 % 60, s % 60);
+    const std::string t = hms;
+    const std::string burst = nmea("GPGGA," + t + ",4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,") +
+                              nmea("GPRMC," + t + ",A,4807.038,N,01131.000,E,000.0,000.0,010130,,,A");
+    const uint32_t mono = (uint32_t)Time::getMillisMonotonic();
+    for (char c : burst)
+        kynoplanGnssOnNmeaByte(c, mono);
+    kynoplanGnssOnDrainEnd(mono);
+    Time::advanceTestMillis(800);
+    kynoplanGnssOnDrainEnd((uint32_t)Time::getMillisMonotonic());
+    Time::advanceTestMillis(200);
+    kpModule->runOnceForTest();
+}
+
+void setUp(void)
+{
+    pipelineHarnessSetUp();
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->markHasUser(LOCAL_NODE);
+    Time::setTestMillis(T0);
+    config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    config.position.gps_update_interval = 30;
+    gpsShim = new GpsTestShim();
+    GpsTestShim::setSerial(&gpsSerial);
+    gpsShim->enablePin = &gpsEnablePin;
+    gpsShim->prime();
+    gpsShim->enable();
+    gps.reset(gpsShim);
+    utcSecond = 0;
+    kpTx = FakeKpTx();
+    autoComplete = true;
+    kynoFrames.clear();
+    KynoPlanGnssModule::gattLinkForTest_ = &kpTx;
+    storage = new MemStorage();
+    kpModule = new KynoPlanGnssModule(*storage);
+    TEST_ASSERT_TRUE(kpModule->start());
+    delete pipelineRouting;
+    routingModule = pipelineRouting = new AuthPipelineRoutingModule();
+    kynoplanGnssResetBleClosesForTest();
+    ble = new TestPhone();
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED); // the physical link only: no want_config yet
+    KynoPlanGnssModule::physicalDropsForTest_ = 0;
+}
+
+void tearDown(void)
+{
+    client.reset();
+    KynoPlanGnssModule::gattLinkForTest_ = nullptr;
+    delete ble;
+    ble = nullptr;
+    delete kpModule;
+    kpModule = nullptr;
+    delete storage;
+    storage = nullptr;
+    gps.release();
+    gpsShim->disable();
+    delete gpsShim;
+    gpsShim = nullptr;
+    pipelineHarnessTearDown();
+}
+
+// The flagged half of the unflagged stub: the mangled name it checks is the real symbol.
+void test_gatt_ingress_probe_symbol_resolves_here(void)
+{
+    TEST_ASSERT_TRUE(&kpProbeGattWrite != nullptr);
+}
+
+// ---- pure rules
+
+// 3.1a: the three UUIDs are the contract's strings, little-endian, and differ only in bytes 12-13 (one vendor base).
+// Kills a byte typo or a big-endian table.
+void test_gatt_uuids_are_the_contract_strings_little_endian(void)
+{
+    const char *strings[] = {"ad2f0001-1699-4ce6-b633-6de3076fec4c", "ad2f0002-1699-4ce6-b633-6de3076fec4c",
+                             "ad2f0003-1699-4ce6-b633-6de3076fec4c"};
+    const uint8_t *tables[] = {GATT_SERVICE_UUID, GATT_KPRX_UUID, GATT_KPTX_UUID};
+    for (int u = 0; u < 3; u++) {
+        uint8_t be[16];
+        size_t n = 0;
+        for (const char *p = strings[u]; *p && n < 16; p++) {
+            if (*p == '-')
+                continue;
+            unsigned v = 0;
+            sscanf(p, "%2x", &v);
+            be[n++] = (uint8_t)v;
+            p++;
+        }
+        TEST_ASSERT_EQUAL(16, n);
+        for (int i = 0; i < 16; i++)
+            TEST_ASSERT_EQUAL_HEX8_MESSAGE(be[15 - i], tables[u][i], strings[u]);
+    }
+    for (int i = 0; i < 16; i++)
+        if (i != 12)
+            TEST_ASSERT_EQUAL_HEX8(GATT_SERVICE_UUID[i], GATT_KPTX_UUID[i]);
+}
+
+// 3.1a / 9.6 boundaries: MTU 236 is the first admitted and the first that fits a 233-byte notification; at most 2 in
+// flight; a completion count above the count in flight clamps at 0. Kills >= <-> > at either bound.
+void test_gatt_rules_at_their_boundaries(void)
+{
+    TEST_ASSERT_FALSE(gattWriteAdmitted(235, true, 10));
+    TEST_ASSERT_TRUE(gattWriteAdmitted(236, true, 10));
+    TEST_ASSERT_FALSE(gattWriteAdmitted(247, false, 10));
+    TEST_ASSERT_TRUE(gattWriteAdmitted(247, true, 244));
+    TEST_ASSERT_FALSE(gattWriteAdmitted(247, true, 245));
+    TEST_ASSERT_TRUE(gattNotifyFits(236, 233));
+    TEST_ASSERT_FALSE(gattNotifyFits(235, 232));
+    TEST_ASSERT_FALSE(gattNotifyFits(247, 234));
+    GattInFlight f;
+    TEST_ASSERT_TRUE(f.tryAcquire());
+    TEST_ASSERT_TRUE(f.tryAcquire());
+    TEST_ASSERT_FALSE_MESSAGE(f.tryAcquire(), "at most 2 in flight");
+    f.completed(5);
+    TEST_ASSERT_EQUAL_UINT8(0, f.count());
+    TEST_ASSERT_TRUE(f.tryAcquire());
+    f.release();
+    TEST_ASSERT_TRUE(f.idle());
+}
+
+// ---- path latch
+
+// 3.11: a connection whose first decodable frame came on kpRx is GATT-latched without any want_config; the Meshtastic
+// app's config on the same link changes nothing, and its port-300 frame gets ERROR_TRANSPORT (its request id) on kpTx
+// while FromRadio carries nothing KynoPlan. Kills: no latch check (answered on FromRadio), the error on the frame's
+// own path, or GATT ingress gated on want_config.
+void test_first_kprx_frame_latches_gatt_and_port300_gets_error_transport_on_kptx(void)
+{
+    gattSend(caps(7));
+    const kptest::Frame c = decode(gattRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, c.which_body);
+    TEST_ASSERT_EQUAL_UINT32(7, c.request_id);
+    expectLatch(true, Carrier::GATT, "the first kpRx frame latches GATT");
+    meshtasticAppConfig();
+    port300Send(caps(8));
+    expectNothingOnFromRadio("nothing KynoPlan on FromRadio after a GATT latch");
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT, 8, "the other path's frame, answered on kpTx");
+    TEST_ASSERT_TRUE(kpTx.sent.empty());
+}
+
+// 3.11 mirrored: a port-300 latch answers a kpRx frame with ERROR_TRANSPORT on FromRadio, and nothing goes to kpTx.
+// Kills a GATT frame processed (it would be answered with AuthorizationStatus) or answered on kpTx.
+void test_port300_latch_answers_a_kprx_frame_with_error_transport_on_fromradio(void)
+{
+    meshtasticAppConfig();
+    port300Send(caps(3));
+    pump();
+    TEST_ASSERT_EQUAL(1, kynoFrames.size());
+    kynoFrames.clear();
+    gattSend(encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 9)));
+    TEST_ASSERT_EQUAL_MESSAGE(0, kpTx.notifies, "nothing KynoPlan on kpTx after a port-300 latch");
+    pump();
+    TEST_ASSERT_EQUAL(1, kynoFrames.size());
+    expectError(kynoFrames.front(), kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT, 9, "answered on the latched path");
+    expectLatch(true, Carrier::PORT300, "the latch stays");
+}
+
+// 6.4.2 step 5 / 8.4: a sealed envelope sent on port 300 to a GATT session gets a plaintext ERROR_TRANSPORT with
+// request id 0 (even with a bogus one in the frame), counts no envelope failure and consumes nothing: the very same
+// envelope is then accepted on kpRx. Kills the frame's request id echoed, or the envelope processed after the error.
+void test_error_transport_for_a_secure_envelope_changes_no_session_state(void)
+{
+    gattSession();
+    meshtasticAppConfig();
+    SecureMessage m = client->msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag);
+    const Bytes env = client->seal(m);
+    kptest::Frame withRid = decode(env);
+    withRid.request_id = 5; // never valid on an envelope; the device cannot know which request id it carries
+    port300Send(encode(withRid));
+    expectNothingOnFromRadio("the error goes out on the latched path");
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT, 0, "request id 0, not the frame's");
+    port300Send(env);
+    expectNothingOnFromRadio("the error goes out on the latched path");
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT, 0, "plaintext, request id 0");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->engineForTest().channelForTest().consecutiveFailures());
+    gattSend(env);
+    const SecureMessage r = client->open(gattRecv());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_SecureMessage_stream_status_tag, r.which_body, "counter not consumed");
+    TEST_ASSERT_EQUAL_UINT32(m.request_id, r.request_id);
+}
+
+// 3.11 "no state change": a cut-off secure envelope on port 300 is no failure of the GATT session, so 3 of them (the
+// 8.4 limit) leave it up; each is answered ERROR_MALFORMED on kpTx. Kills countUndecodable() for the other path.
+void test_undecodable_envelopes_on_port300_do_not_end_a_gatt_session(void)
+{
+    gattSession();
+    meshtasticAppConfig();
+    const Bytes cut = {0xf2, 0x01, 0x0a, 0x08, 0x01}; // field 30 (secure), length 10, 2 bytes present
+    for (int i = 0; i < 3; i++) {
+        port300Send(cut);
+        expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0, "answered on the latched path");
+    }
+    expectNothingOnFromRadio("nothing on FromRadio");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().sessionLive(), "the GATT session survives");
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->engineForTest().channelForTest().consecutiveFailures());
+}
+
+// 3.11: a malformed first frame is answered on its own path and latches nothing; the next decodable frame decides.
+// Kills a latch taken before the decode.
+void test_malformed_first_kprx_frame_is_answered_on_kptx_and_latches_nothing(void)
+{
+    gattSend(Bytes{0xff, 0xff, 0xff});
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0, "malformed, answered on kpRx's path");
+    expectLatch(false, Carrier::PORT300, "a malformed frame latches nothing");
+    meshtasticAppConfig();
+    port300Send(caps(4));
+    pump();
+    TEST_ASSERT_EQUAL(1, kynoFrames.size());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, decode(kynoFrames.front()).which_body);
+    expectLatch(true, Carrier::PORT300, "the first decodable frame latches");
+}
+
+// 3.11 "late responses included": an unread port-300 answer (to a malformed, non-latching frame) never reaches
+// FromRadio once the connection latched to GATT. Kills useCarrier() without the side-queue flush.
+void test_gatt_latch_flushes_an_unread_port300_answer(void)
+{
+    meshtasticAppConfig();
+    port300Send(Bytes{0xff, 0xff});
+    TEST_ASSERT_EQUAL_MESSAGE(1, kpModule->sideQueueDepthForTest(), "control: the answer waits unread");
+    gattSend(caps(5));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag, decode(gattRecv()).which_body);
+    expectNothingOnFromRadio("the late port-300 answer is gone");
+}
+
+// ---- Meshtastic restarts and the unsubscribe
+
+// 3.11: on a GATT-latched connection a want_config and a ToRadio.disconnect change no KynoPlan state: the session,
+// its counters and a kpRx frame queued before them survive. Kills the engine filter (session ended) or GATT frames
+// stamped with the port-300 link generation (the queued frame dropped as stale).
+void test_want_config_and_toradio_disconnect_leave_a_gatt_session_alone(void)
+{
+    gattSession();
+    SecureMessage m = client->msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag);
+    const Bytes env = client->seal(m);
+    kynoplanGnssOnGattWrite(env.data(), env.size(), MTU, true); // queued, not yet taken by the main loop
+    wantConfig();
+    pump();
+    toRadioDisconnect();
+    runModule();
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().sessionLive(), "the session survives both");
+    const SecureMessage r = client->open(gattRecv());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(m.request_id, r.request_id, "the queued frame was answered");
+    wantConfig();
+    runModule();
+    const SecureMessage r2 = client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag));
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, r2.which_body);
+}
+
+// 3.11 / 3.4 (a): unsubscribing kpTx ends the session and the handshake failure count like a port-300 want_config,
+// keeps the 2 s Hello spacing and arms the idle release; re-enabling opens nothing and the latch stays. Kills an
+// ignored unsubscribe, a spacing reset, no idle release, or a latch ended by it.
+void test_kptx_unsubscribe_ends_the_session_and_resubscribing_opens_nothing(void)
+{
+    gattSession();
+    kpTx.enabled = false;
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::KPTX_UNSUBSCRIBED);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "the unsubscribe ends the session");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().linkPolicyForTest().idleReleaseArmed(), "idle release armed");
+    TEST_ASSERT_TRUE_MESSAGE(kpTx.sent.empty(), "no SessionEnded can be sent");
+    kpTx.enabled = true;
+    kpModule->runOnceForTest();
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "re-enabling opens nothing");
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_get_stream_status_tag));
+    TEST_ASSERT_TRUE_MESSAGE(kpTx.sent.empty(), "a frame of the ended session is dropped silently");
+    const kptest::Frame h = client->hello();
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_error_tag, h.which_body);
+    TEST_ASSERT_EQUAL_MESSAGE(kynoplan_gnss_v1_ErrorCode_ERROR_RATE_LIMITED, h.body.error.code, "the spacing is kept");
+    expectLatch(true, Carrier::GATT, "the latch ends only with the link");
+}
+
+// 3.11: before any latch and on a port-300 latch an unsubscribe changes nothing (it is not a want_config there).
+// Kills the unsubscribe acting regardless of the latch.
+void test_kptx_unsubscribe_on_a_port300_session_does_nothing(void)
+{
+    meshtasticAppConfig();
+    client.reset(new KpClient(port300Send, []() {
+        pump();
+        TEST_ASSERT_FALSE_MESSAGE(kynoFrames.empty(), "no port-300 answer");
+        Bytes b = kynoFrames.front();
+        kynoFrames.pop_front();
+        return b;
+    }));
+    EnrollmentSlot s = {};
+    memcpy(s.clientPublicKey, client->key.pub, 65);
+    memcpy(s.keyId, client->key.keyId, 8);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(s, false));
+    client->connect(kpModule->storeForTest().identityPublic());
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::KPTX_UNSUBSCRIBED);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
+}
+
+// ---- notifications in flight (9.6)
+
+// Three pipelined requests with nothing reported transmitted: exactly 2 notifications reach the stack and the third
+// answer is lost, not queued elsewhere (no FromRadio either). Kills linkUp() without the in-flight bound.
+void test_at_most_two_notifications_in_flight(void)
+{
+    autoComplete = false;
+    for (uint32_t rid = 1; rid <= 3; rid++)
+        kynoplanGnssOnGattWrite(caps(rid).data(), caps(rid).size(), MTU, true);
+    runModule();
+    TEST_ASSERT_EQUAL_MESSAGE(2, kpTx.sent.size(), "two in flight");
+    TEST_ASSERT_EQUAL_UINT8(2, kpModule->gattInFlightForTest());
+    kynoplanGnssOnGattTxComplete(2);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_MESSAGE(2, kpTx.sent.size(), "the third answer was lost, not queued");
+    meshtasticAppConfig();
+    TEST_ASSERT_EQUAL(0, kynoFrames.size());
+}
+
+// 9.6 on GATT: a sample waits while any notification is in flight and goes out after the completion. Kills
+// queueEmpty() ignoring the in-flight count.
+void test_sample_waits_for_an_idle_kptx(void)
+{
+    gattSession();
+    autoComplete = false;
+    client->startStream(1000); // its StreamStatus stays in flight
+    feedEpoch();
+    TEST_ASSERT_EQUAL_MESSAGE(0, kpTx.sent.size(), "no sample while the StreamStatus is in flight");
+    kynoplanGnssOnGattTxComplete(1);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL(1, kpTx.sent.size());
+    const SecureMessage s = client->open(gattRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_sample_tag, s.which_body);
+}
+
+// 9.6 on GATT: StopStream with a notification in flight drops and counts the pending sample instead of handing it
+// off, so STOPPED keeps its slot and its totals are final. Kills the port-300 hand-off on GATT (STOPPED lost).
+void test_stopstream_with_a_notification_in_flight_drops_the_pending_sample(void)
+{
+    gattSession();
+    client->startStream(1000);
+    autoComplete = false;
+    feedEpoch(); // sample 1 in flight
+    TEST_ASSERT_EQUAL(1, kpTx.sent.size());
+    client->open(gattRecv());
+    feedEpoch(); // sample 2 pending behind it
+    TEST_ASSERT_TRUE(kpModule->engineForTest().stream().hasPending());
+    client->sendSecure(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
+    TEST_ASSERT_EQUAL_MESSAGE(1, kpTx.sent.size(), "STOPPED, and no sample before it");
+    const SecureMessage st = client->open(gattRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, st.which_body);
+    TEST_ASSERT_EQUAL(kynoplan_gnss_v1_StreamState_STREAM_STATE_STOPPED, st.body.stream_status.state);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, st.body.stream_status.dropped_total, "the pending sample counted");
+}
+
+// Drain-then-drop on GATT: the physical drop waits until the notifications in flight were transmitted (or the grace).
+// Kills delivered() reading the (empty) side queue on GATT.
+void test_drop_on_gatt_waits_for_the_notifications_in_flight(void)
+{
+    autoComplete = false;
+    gattSend(caps(1));
+    TEST_ASSERT_EQUAL_UINT8(1, kpModule->gattInFlightForTest());
+    kpModule->linkControl().requestDrop();
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, KynoPlanGnssModule::physicalDropsForTest_, "not while one is in flight");
+    kynoplanGnssOnGattTxComplete(1);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32(1, KynoPlanGnssModule::physicalDropsForTest_);
+}
+
+// ---- kpRx admission (3.1a)
+
+// Below MTU 236 or with kpTx notifications off a kpRx write is dropped with no answer and no latch; MTU 236 is
+// admitted. Kills the MTU bound off by one in either direction, or the CCCD check missing.
+void test_kprx_below_mtu_236_or_without_kptx_is_dropped_and_latches_nothing(void)
+{
+    gattSend(caps(1), GATT_MIN_MTU - 1);
+    kpTx.enabled = false;
+    gattSend(caps(2));
+    kpTx.enabled = true;
+    TEST_ASSERT_EQUAL(0, kpTx.notifies);
+    TEST_ASSERT_EQUAL_UINT32(2, kpModule->gattRefusedForTest());
+    expectLatch(false, Carrier::PORT300, "a refused write latches nothing");
+    gattSend(caps(3), GATT_MIN_MTU);
+    TEST_ASSERT_EQUAL_UINT32(3, decode(gattRecv()).request_id);
+}
+
+// A kpRx write over 233 bytes is ERROR_MALFORMED on kpTx even when its first 233 bytes are a valid frame, and one over
+// the 244-byte ATT bound never reaches the engine. Kills the mailbox truncating to 233 (the prefix would be answered as
+// GetCapabilities) or refusing GATT writes over 233 (no answer).
+void test_kprx_over_233_bytes_is_malformed_on_kptx(void)
+{
+    Bytes f = caps(6);
+    const size_t pad = MAX_FRAME_BYTES - f.size() - 4; // an unknown field 1000: 2-byte tag, 2-byte length, pad bytes
+    TEST_ASSERT_GREATER_OR_EQUAL(128, pad);
+    f.push_back(0xc2);
+    f.push_back(0x3e);
+    f.push_back((uint8_t)(0x80 | (pad & 0x7f)));
+    f.push_back((uint8_t)(pad >> 7));
+    f.insert(f.end(), pad, 0x00);
+    TEST_ASSERT_EQUAL(MAX_FRAME_BYTES, f.size());
+    gattSend(f);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kynoplan_gnss_v1_Frame_capabilities_tag, decode(gattRecv()).which_body,
+                                     "control: the 233-byte prefix is a valid frame");
+    f.push_back(0x78); // field 15 varint 1: 235 bytes
+    f.push_back(0x01);
+    gattSend(f);
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0, "over 233 bytes");
+    f.resize(GATT_WRITE_MAX_BYTES + 1, 0);
+    gattSend(f);
+    TEST_ASSERT_TRUE(kpTx.sent.empty());
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->gattRefusedForTest());
+}
+#endif // KYNOPLAN_GATT_TESTS
+
+#if !defined(KYNOPLAN_GNSS_STREAM)
+void test_gatt_ingress_not_linked_without_flag(void)
+{
+    TEST_ASSERT_NULL(kpProbeGattWrite);
+}
+#endif
+
+void setup()
+{
+#if defined(KYNOPLAN_GATT_TESTS)
+    portduino_config.maxtophone = PHONE_QUEUE_SLOTS;
+    pipelineHarnessCreate();
+#else
+    initializeTestEnvironment();
+#endif
+    UNITY_BEGIN();
+#if !defined(KYNOPLAN_GNSS_STREAM)
+    RUN_TEST(test_gatt_ingress_not_linked_without_flag);
+#endif
+#if defined(KYNOPLAN_GATT_TESTS)
+    RUN_TEST(test_gatt_ingress_probe_symbol_resolves_here);
+    RUN_TEST(test_gatt_uuids_are_the_contract_strings_little_endian);
+    RUN_TEST(test_gatt_rules_at_their_boundaries);
+    RUN_TEST(test_first_kprx_frame_latches_gatt_and_port300_gets_error_transport_on_kptx);
+    RUN_TEST(test_port300_latch_answers_a_kprx_frame_with_error_transport_on_fromradio);
+    RUN_TEST(test_error_transport_for_a_secure_envelope_changes_no_session_state);
+    RUN_TEST(test_undecodable_envelopes_on_port300_do_not_end_a_gatt_session);
+    RUN_TEST(test_malformed_first_kprx_frame_is_answered_on_kptx_and_latches_nothing);
+    RUN_TEST(test_gatt_latch_flushes_an_unread_port300_answer);
+    RUN_TEST(test_want_config_and_toradio_disconnect_leave_a_gatt_session_alone);
+    RUN_TEST(test_kptx_unsubscribe_ends_the_session_and_resubscribing_opens_nothing);
+    RUN_TEST(test_kptx_unsubscribe_on_a_port300_session_does_nothing);
+    RUN_TEST(test_at_most_two_notifications_in_flight);
+    RUN_TEST(test_sample_waits_for_an_idle_kptx);
+    RUN_TEST(test_stopstream_with_a_notification_in_flight_drops_the_pending_sample);
+    RUN_TEST(test_drop_on_gatt_waits_for_the_notifications_in_flight);
+    RUN_TEST(test_kprx_below_mtu_236_or_without_kptx_is_dropped_and_latches_nothing);
+    RUN_TEST(test_kprx_over_233_bytes_is_malformed_on_kptx);
+#endif
+#if defined(KYNOPLAN_GATT_TESTS)
+    const int result = UNITY_END();
+    pipelineHarnessDestroy();
+    exit(result);
+#else
+    exit(UNITY_END());
+#endif
+}
+
+void loop() {}
