@@ -330,8 +330,10 @@ static void test_gstEstimate_any_fraction_length_exact_like_the_reference(void)
         NmeaEpochAssembler a;
         a.setGstExpected(true);
         fixAt(a);
-        feedStr(a, gst("101542.00", above ? "0.2291287847477920003294023596864004244493" : "0.2291287847477920003294023596864004244492",
-                       "0.1", "1.0"),
+        feedStr(a,
+                gst("101542.00",
+                    above ? "0.2291287847477920003294023596864004244493" : "0.2291287847477920003294023596864004244492", "0.1",
+                    "1.0"),
                 T0);
         expectEstimates(only(a), true, above ? 3 : 2, true, 10);
     }

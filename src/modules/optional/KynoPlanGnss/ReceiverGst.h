@@ -23,9 +23,8 @@ constexpr uint32_t RECEIVER_GST_RETRY_MS = 5000; // one more pair after an unans
 
 enum class GstAnswer : uint8_t { ACCEPTED, REFUSED, UNANSWERED };
 
-// GST of one receiver power session, without waiting: service() sends a command, onByte() sees the answer among the
-// bytes the GPS drain reads anyway. Due RECEIVER_GST_SETTLE_MS after arm(); an unanswered pair (RECEIVER_GST_ATTEMPTS
-// commands, RECEIVER_GST_ACK_WAIT_MS each) is due once more RECEIVER_GST_RETRY_MS later. GPS thread (main loop) only.
+// One power session's GST, non-blocking: service() sends, onByte() reads the answer from the GPS drain. Due
+// RECEIVER_GST_SETTLE_MS after arm(), an unanswered pair once more RECEIVER_GST_RETRY_MS later. GPS thread only.
 struct ReceiverGstSession {
     bool pending = false;  // a pair is due at dueMs
     bool awaiting = false; // a command is out; its answer window ends at dueMs
