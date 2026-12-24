@@ -4,6 +4,7 @@
 
 #include "BondIdentity.h"
 #include "EnrollmentStore.h"
+#include "GattCarrier.h"
 #include "Gesture.h"
 #include "IngressMailbox.h"
 #include "KynoPlanGnssHooks.h"
@@ -46,6 +47,10 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     static bool linkPeerAddress(kynoplan::BleAddress &out);
     // BLE ingress (MeshService::handleToRadio()): a copy stamped with the current link, or dropped while the link is down.
     void onClientFrame(const uint8_t *data, size_t len);
+    // BLE task, kpRx (v1.2 3.1a): a copy stamped with the connection's GATT generation, needing no want_config.
+    void onGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled);
+    // BLE task: notifications of the link left the stack; a sample or a drop may wait for that.
+    void onGattTxComplete(uint8_t count);
     // ButtonThread, main loop: true = the engine owns the button.
     bool onButton(bool pressed, uint32_t nowMs);
     // GPS thread (main loop): every drained byte, then the end of the drain.
@@ -87,6 +92,10 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     static kynoplan::BleBondAccess *bondAccessForTest_;
     // packetPool exhausted for the side-queue packets sendFrame() allocates.
     static bool phonePoolDryForTest_;
+    // kpTx on the BLE stack (null: kynoplanGattLink(), none natively).
+    static kynoplan::GattLink *gattLinkForTest_;
+    uint8_t gattInFlightForTest() const { return gattInFlight.count(); }
+    uint32_t gattRefusedForTest() const { return gattRefused.load(); }
     size_t phonePacketsHeldForTest() const { return phonePackets.held(); }
     bool dropPendingForTest() const { return dropPending.load(); }
     bool linkDroppedForTest() const { return linkDropped(); }
@@ -111,6 +120,8 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
                       kynoplan::DeviceStatus,
                       kynoplan::SignalOutput {
         explicit Adapters(KynoPlanGnssModule &m) : module(m) {}
+        void useCarrier(kynoplan::Carrier c, bool latched) override;
+        bool gattUp();
         uint32_t nowMs() override;
         uint32_t monotonicMs() override;
         uint32_t unixTimeS() override;
@@ -168,7 +179,10 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     static bool tapButton(bool pressed, uint32_t nowMs);
     static void tapLink(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer);
     static void tapClientFrame(const uint8_t *data, size_t len);
+    static void tapGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled);
+    static void tapGattTxComplete(uint8_t count);
     static meshtastic_MeshPacket *tapPhonePull();
+    static kynoplan::GattLink *gattLink();
 
     kynoplan::EnrollmentStore store;
     Adapters adapters;
@@ -189,10 +203,11 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool frameSpaced = false;
     uint32_t nextFrameAtMs = 0;
     void noteHeld(uint32_t startMs, bool spaceFrames);
-    // The link events not yet given to the engine, oldest first, under linkLock. Consecutive CONFIG_START / CLOSED
-    // merge; when full, the oldest connection that came and went unseen is removed.
+    // The link events not yet given to the engine, oldest first, under linkLock. Consecutive CONFIG_START / CLOSED /
+    // KPTX_UNSUBSCRIBED merge; when full, the oldest connection that came and went unseen is removed.
     struct LinkEventRecord {
         KynoplanBleLinkEvent kind;
+        bool unsubscribed; // a merged run with a KPTX_UNSUBSCRIBED (kind: its strongest port-300 event, if any)
         uint32_t atMs;
         uint32_t conn;             // the connection generation it belongs to
         kynoplan::BleAddress peer; // CONNECTED: its over-the-air address
@@ -202,10 +217,17 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     concurrency::Lock linkLock;
     LinkEventRecord linkEvents[LINK_EVENT_SLOTS] = {};
     size_t linkEventCount = 0;
-    uint16_t liveHandle = 0;          // under linkLock: the live connection's handle (valid while physUp)
-    uint32_t closesOwed = 0;          // under linkLock: DISCONNECTEDs whose close() has not arrived
-    std::atomic<bool> physUp{false};  // between CONNECTED and DISCONNECTED
-    std::atomic<uint32_t> linkGen{0}; // bumped on every link event: ends sessions (SPEC 5)
+    std::atomic<uint16_t> liveHandle{0}; // written under linkLock: the live connection's handle (valid while physUp)
+    uint32_t closesOwed = 0;             // under linkLock: DISCONNECTEDs whose close() has not arrived
+    std::atomic<bool> physUp{false};     // between CONNECTED and DISCONNECTED
+    std::atomic<uint32_t> linkGen{0};    // bumped on every port-300 link event: ends sessions (SPEC 5)
+    // GATT frames' generation (v1.2 3.11): CONNECTED, DISCONNECTED and KPTX_UNSUBSCRIBED only, never want_config
+    std::atomic<uint32_t> gattGen{0};
+    uint32_t processedGattGen = 0;
+    std::atomic<uint16_t> gattMtu{0}; // the connection's MTU at its last admitted kpRx write; 0 after CONNECTED
+    kynoplan::GattInFlight gattInFlight;
+    std::atomic<uint32_t> gattRefused{0};
+    kynoplan::Carrier carrier = kynoplan::Carrier::PORT300; // main loop: the engine's useCarrier()
     std::atomic<uint32_t> connGen{0}; // bumped on CONNECTED only: keys the per-connection Hello throttles (7.4)
     uint32_t processedLinkGen = 0;    // main loop: what the engine has been told about
     bool lastOwned = false;           // the engine's answer to the previous button sample
@@ -222,7 +244,9 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     std::atomic<uint32_t> droppedConnGen{NO_DROP};
     bool linkDropped() const { return droppedConnGen.load() == connGen.load(); }
     std::atomic<bool> dropPending{false}; // the physical drop has not happened yet (read by takeForPhone())
-    bool dropDelivered() { return dropPending.load() && sideQueue.delivered(); }
+    // Delivered: the side queue read, or on GATT every notification transmitted.
+    bool delivered() { return carrier == kynoplan::Carrier::GATT ? gattInFlight.idle() : sideQueue.delivered(); }
+    bool dropDelivered() { return dropPending.load() && delivered(); }
     uint32_t dropDeadlineMs = 0; // main loop: the request's instant + DROP_GRACE_MS
     std::atomic<uint32_t> fullDrops{0};
     std::atomic<uint32_t> linkDownDrops{0};

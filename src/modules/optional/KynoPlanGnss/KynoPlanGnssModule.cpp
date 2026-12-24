@@ -43,7 +43,24 @@ void (*KynoPlanGnssModule::physicalDropForTest_)() = nullptr;
 uint32_t (*KynoPlanGnssModule::disconnectResultForTest_)() = nullptr;
 kynoplan::BleBondAccess *KynoPlanGnssModule::bondAccessForTest_ = nullptr;
 bool KynoPlanGnssModule::phonePoolDryForTest_ = false;
+kynoplan::GattLink *KynoPlanGnssModule::gattLinkForTest_ = nullptr;
 #endif
+
+#ifndef ARCH_NRF52
+kynoplan::GattLink *kynoplanGattLink()
+{
+    return nullptr; // KynoPlanGatt.cpp is the nRF52 service
+}
+#endif
+
+kynoplan::GattLink *KynoPlanGnssModule::gattLink()
+{
+#if defined(PIO_UNIT_TESTING)
+    if (gattLinkForTest_)
+        return gattLinkForTest_;
+#endif
+    return kynoplanGattLink();
+}
 
 namespace
 {
@@ -182,6 +199,7 @@ KynoPlanGnssModule::~KynoPlanGnssModule()
 {
     if (instance == this) {
         kynoplanGnssSetPhonePullTap(nullptr);
+        kynoplanGnssSetGattTap(nullptr, nullptr);
         kynoplanGnssSetClientFrameTap(nullptr);
         kynoplanGnssSetLinkTap(nullptr);
         kynoplanGnssSetButtonTap(nullptr);
@@ -217,6 +235,7 @@ bool KynoPlanGnssModule::start()
     kynoplanGnssSetButtonTap(tapButton);
     kynoplanGnssSetLinkTap(tapLink);
     kynoplanGnssSetClientFrameTap(tapClientFrame);
+    kynoplanGnssSetGattTap(tapGattWrite, tapGattTxComplete);
     kynoplanGnssSetPhonePullTap(tapPhonePull);
     LOG_INFO("KynoPlan GNSS module started, availability %d", (int)engine.availability());
     return healthy;
@@ -251,10 +270,36 @@ void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 #endif
 }
 
+// BLE task: as onClientFrame(), on the GATT generation, which a want_config leaves alone (3.11).
+void KynoPlanGnssModule::onGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled)
+{
+    if (!kynoplan::gattWriteAdmitted(mtu, kpTxEnabled, len)) {
+        gattRefused++; // 3.1a, 3.11: no response, no latch
+        return;
+    }
+    const uint32_t gen = gattGen.load(); // before physUp and conn: see onBleLinkEvent()
+    if (!physUp.load() || linkDropped()) {
+        linkDownDrops++;
+        return;
+    }
+    gattMtu = mtu;
+    if (mailbox.push(data, len, gen, connGen.load(), kynoplan::Carrier::GATT))
+        wake();
+    else
+        fullDrops++;
+}
+
+void KynoPlanGnssModule::onGattTxComplete(uint8_t count)
+{
+    gattInFlight.completed(count);
+    wake();
+}
+
 void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer)
 {
     LinkEventRecord e = {};
     e.kind = ev;
+    e.unsubscribed = ev == KynoplanBleLinkEvent::KPTX_UNSUBSCRIBED;
     e.atMs = Time::getMillis();
     {
         concurrency::LockGuard g(&linkLock);
@@ -263,12 +308,17 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanB
             if (physUp.load())
                 return; // the late close of an earlier connection: a newer one is up and keeps its session
         }
+        if (e.unsubscribed && !physUp.load())
+            return; // a CCCD write of no live connection
         // bleUp, physUp and conn before link, so a reader that sees the new link generation also sees them
-        bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
+        if (!e.unsubscribed)
+            bleUp = ev == KynoplanBleLinkEvent::CONFIG_START;
         if (ev == KynoplanBleLinkEvent::CONNECTED) {
             liveHandle = peer ? peer->handle : 0;
             physUp = true;
             connGen++; // a new physical link: no longer the dropped one, never muted or dropped for it
+            gattMtu = 0;
+            gattInFlight.reset();
             if (peer) {
                 e.peer.type = peer->addrType;
                 memcpy(e.peer.addr, peer->addr, sizeof(e.peer.addr));
@@ -279,7 +329,14 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanB
         }
         e.conn = connGen.load();
         queueLinkEvent(e);
-        linkGen++;
+        if (ev == KynoplanBleLinkEvent::CONNECTED || ev == KynoplanBleLinkEvent::DISCONNECTED || e.unsubscribed)
+            gattGen++;
+        if (!e.unsubscribed)
+            linkGen++;
+    }
+    if (e.unsubscribed) {
+        wake(); // the side queue is port 300's: nothing to flush
+        return;
     }
     // Every link event ends the session: what it left unread never reaches the restarted or next client (SPEC 3.4).
     // After linkGen, so a push for the old generation either landed before this flush or is refused.
@@ -287,15 +344,19 @@ void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanB
     wake();
 }
 
-// Under linkLock. Merging keeps the engine's result: either event ends the session and keeps the link.
+// Under linkLock. Merging keeps the engine's result: either event ends the session and keeps the link. The path latch
+// cannot change inside a run, so at most one of its port-300 part and its unsubscribe acts.
 void KynoPlanGnssModule::queueLinkEvent(const LinkEventRecord &e)
 {
     auto isRun = [](KynoplanBleLinkEvent k) {
-        return k == KynoplanBleLinkEvent::CONFIG_START || k == KynoplanBleLinkEvent::CLOSED;
+        return k == KynoplanBleLinkEvent::CONFIG_START || k == KynoplanBleLinkEvent::CLOSED ||
+               k == KynoplanBleLinkEvent::KPTX_UNSUBSCRIBED;
     };
     if (isRun(e.kind) && linkEventCount && isRun(linkEvents[linkEventCount - 1].kind)) {
         LinkEventRecord &last = linkEvents[linkEventCount - 1];
-        if (e.kind == KynoplanBleLinkEvent::CONFIG_START)
+        if (e.unsubscribed)
+            last.unsubscribed = true;
+        else if (e.kind == KynoplanBleLinkEvent::CONFIG_START || last.kind == KynoplanBleLinkEvent::KPTX_UNSUBSCRIBED)
             last.kind = e.kind; // a config restart also resets the Hello failure count
         last.atMs = e.atMs;
         return;
@@ -338,7 +399,7 @@ void KynoPlanGnssModule::wake()
 bool KynoPlanGnssModule::workPending(uint32_t nowMs)
 {
     const bool frameDue = mailbox.size() && (!frameSpaced || Throttle::deadlinePassedAt(nowMs, nextFrameAtMs));
-    return frameDue || linkGen.load() != processedLinkGen || dropDelivered();
+    return frameDue || linkGen.load() != processedLinkGen || gattGen.load() != processedGattGen || dropDelivered();
 }
 
 void KynoPlanGnssModule::noteHeld(uint32_t startMs, bool spaceFrames)
@@ -360,13 +421,14 @@ void KynoPlanGnssModule::syncLink()
     using LinkEvent = kynoplan::ProtocolEngine::LinkEvent;
     LinkEventRecord evs[LINK_EVENT_SLOTS];
     size_t n;
-    uint32_t link;
+    uint32_t link, gatt;
     {
         concurrency::LockGuard g(&linkLock);
         n = linkEventCount;
         memcpy(evs, linkEvents, n * sizeof(LinkEventRecord));
         linkEventCount = 0;
         link = linkGen.load();
+        gatt = gattGen.load();
     }
     for (size_t i = 0; i < n; i++) {
         const LinkEventRecord &e = evs[i];
@@ -387,9 +449,14 @@ void KynoPlanGnssModule::syncLink()
         case KynoplanBleLinkEvent::CLOSED:
             engine.onLinkEvent(LinkEvent::CLOSED, e.atMs);
             break;
+        case KynoplanBleLinkEvent::KPTX_UNSUBSCRIBED:
+            break;
         }
+        if (e.unsubscribed)
+            engine.onLinkEvent(LinkEvent::KPTX_UNSUBSCRIBED, e.atMs);
     }
     processedLinkGen = link;
+    processedGattGen = gatt;
     syncAwake();
 }
 
@@ -398,9 +465,10 @@ bool KynoPlanGnssModule::handleOneFrame()
     if (!mailbox.pop(rxFrame))
         return false;
     syncLink(); // a link event after the pop's frame was stamped makes it stale
-    if (rxFrame.linkGen == processedLinkGen) {
+    const bool gatt = rxFrame.carrier == kynoplan::Carrier::GATT;
+    if (rxFrame.linkGen == (gatt ? processedGattGen : processedLinkGen)) {
         const uint32_t startMs = Time::getMillis();
-        engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen, rxFrame.ingressMs);
+        engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen, rxFrame.ingressMs, rxFrame.carrier);
         noteHeld(startMs, true);
 #if KYNOPLAN_GNSS_DIAG
         const uint32_t heldMs = Time::getMillis() - startMs;
@@ -484,11 +552,11 @@ uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
 {
     if (!dropPending.load())
         return UINT32_MAX;
-    const bool delivered = sideQueue.delivered();
-    if (!delivered && !Throttle::deadlinePassedAt(nowMs, dropDeadlineMs))
-        return dropDeadlineMs - nowMs; // takeForPhone() wakes the module at the read that proves the delivery
+    const bool done = delivered();
+    if (!done && !Throttle::deadlinePassedAt(nowMs, dropDeadlineMs))
+        return dropDeadlineMs - nowMs; // takeForPhone() or a tx complete wakes the module once it is delivered
 #if KYNOPLAN_GNSS_DIAG
-    LOG_DEBUG("KynoPlan GNSS: BLE link drop due (%s)", delivered ? "side queue delivered" : "grace ended");
+    LOG_DEBUG("KynoPlan GNSS: BLE link drop due (%s)", done ? "side queue delivered" : "grace ended");
 #endif
     dropPending = false;
     dropBleLink();
@@ -760,6 +828,18 @@ void KynoPlanGnssModule::tapClientFrame(const uint8_t *data, size_t len)
         m->onClientFrame(data, len);
 }
 
+void KynoPlanGnssModule::tapGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled)
+{
+    if (KynoPlanGnssModule *m = instance)
+        m->onGattWrite(data, len, mtu, kpTxEnabled);
+}
+
+void KynoPlanGnssModule::tapGattTxComplete(uint8_t count)
+{
+    if (KynoPlanGnssModule *m = instance)
+        m->onGattTxComplete(count);
+}
+
 meshtastic_MeshPacket *KynoPlanGnssModule::tapPhonePull()
 {
     KynoPlanGnssModule *m = instance;
@@ -795,13 +875,35 @@ bool KynoPlanGnssModule::Adapters::ephemeralKeyPair(uint8_t priv[32], uint8_t pu
 // is sealed for a frame that cannot be queued. Down: nothing sealed, a pending sample stays (counted at StopStream).
 bool KynoPlanGnssModule::Adapters::linkUp()
 {
+    if (module.carrier == kynoplan::Carrier::GATT)
+        return gattUp() && module.gattInFlight.count() < kynoplan::GATT_MAX_IN_FLIGHT;
     return service && module.bleUp.load() && !module.linkDropped() && module.linkGen.load() == module.processedLinkGen &&
            module.sideQueue.hasSpace();
 }
 
-// SPEC 9.6: a sample waits while anything for the phone is unread, mesh traffic or an earlier port-300 frame.
+// v1.2 3.11: a GATT-latched connection takes nothing more from the side queue, late answers included.
+void KynoPlanGnssModule::Adapters::useCarrier(kynoplan::Carrier c, bool latched)
+{
+    module.carrier = c;
+    if (latched && c == kynoplan::Carrier::GATT)
+        module.sideQueue.flush();
+}
+
+// kpTx: the connection the engine knows, not dropped, notifications on and a whole frame per notification (3.1a).
+bool KynoPlanGnssModule::Adapters::gattUp()
+{
+    kynoplan::GattLink *link = gattLink();
+    return link && module.physUp.load() && !module.linkDropped() && module.gattGen.load() == module.processedGattGen &&
+           kynoplan::gattNotifyFits(module.gattMtu.load(), kynoplan::MAX_FRAME_BYTES) &&
+           link->notifyEnabled(module.liveHandle.load());
+}
+
+// SPEC 9.6: a sample waits while anything for the phone is unread, mesh traffic or an earlier port-300 frame; on GATT
+// while a notification is in flight.
 bool KynoPlanGnssModule::Adapters::queueEmpty()
 {
+    if (module.carrier == kynoplan::Carrier::GATT)
+        return module.gattInFlight.idle();
     return service && service->isToPhoneQueueEmpty() && module.sideQueue.empty();
 }
 
@@ -809,6 +911,14 @@ bool KynoPlanGnssModule::Adapters::queueEmpty()
 // with its packet: no link, a drop, a full queue, an unseen link event or a dry packetPool fail closed.
 bool KynoPlanGnssModule::Adapters::sendFrame(const uint8_t *frame, size_t len)
 {
+    if (module.carrier == kynoplan::Carrier::GATT) { // one notification, nothing queued elsewhere (9.6)
+        if (len > kynoplan::MAX_FRAME_BYTES || !linkUp() || !module.gattInFlight.tryAcquire())
+            return false;
+        if (gattLink()->notify(module.liveHandle.load(), frame, len))
+            return true;
+        module.gattInFlight.release();
+        return false;
+    }
     if (len > kynoplan::MAX_FRAME_BYTES || !linkUp() || !module.fillPhonePackets(module.sideQueue.size() + 1))
         return false;
     const uint32_t id = generatePacketId(); // main loop, as allocForSending() drew it

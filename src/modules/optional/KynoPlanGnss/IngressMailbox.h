@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "Platform.h"
 #include "ProtocolConstants.h"
 #include "UptimeClock.h"
 #include "concurrency/Lock.h"
@@ -21,25 +22,30 @@ class IngressMailbox
 {
   public:
     struct Frame {
-        uint8_t data[MAX_FRAME_BYTES];
+        uint8_t data[MAX_FRAME_BYTES + 1]; // one more: an oversized kpRx write keeps a length decodeFrame() refuses
         uint8_t len;
-        uint32_t linkGen;   // the BLE link generation the frame arrived on; stale ones are discarded
+        Carrier carrier;
+        uint32_t linkGen;   // the generation of its carrier the frame arrived on; stale ones are discarded
         uint32_t connGen;   // the BLE connection (per-connection Hello throttles)
         uint32_t ingressMs; // the frame's instant (SPEC 10.4): Time::getMillis() at the push
     };
-    static_assert(MAX_FRAME_BYTES <= UINT8_MAX, "Frame::len");
+    static_assert(MAX_FRAME_BYTES + 1 <= UINT8_MAX, "Frame::len");
 
     // Stamped under the lock, so a reader that saw no frame in oldestIngressMs() sees none stamped before that look.
-    bool push(const uint8_t *data, size_t len, uint32_t linkGen, uint32_t connGen)
+    // GATT accepts up to GATT_WRITE_MAX_BYTES and keeps the first MAX_FRAME_BYTES + 1 of an oversized one (3.1a).
+    bool push(const uint8_t *data, size_t len, uint32_t linkGen, uint32_t connGen, Carrier carrier = Carrier::PORT300)
     {
-        if (len > MAX_FRAME_BYTES)
+        if (len > (carrier == Carrier::GATT ? GATT_WRITE_MAX_BYTES : MAX_FRAME_BYTES))
             return false;
+        if (len > MAX_FRAME_BYTES)
+            len = MAX_FRAME_BYTES + 1;
         concurrency::LockGuard g(&lock_);
         if (count_ == INGRESS_MAILBOX_SLOTS)
             return false;
         Frame &f = slots_[(head_ + count_) % INGRESS_MAILBOX_SLOTS];
         memcpy(f.data, data, len);
         f.len = (uint8_t)len;
+        f.carrier = carrier;
         f.linkGen = linkGen;
         f.connGen = connGen;
         f.ingressMs = Time::getMillis();
