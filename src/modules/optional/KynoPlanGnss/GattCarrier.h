@@ -20,9 +20,10 @@ constexpr uint8_t GATT_KPTX_UUID[GATT_UUID_BYTES] = KYNOPLAN_GATT_UUID(0x03);
 #undef KYNOPLAN_GATT_UUID
 
 // A kpRx write reaches the engine only on a link with MTU >= 236 and kpTx notifications on; ATT bounds it at 244.
+// An empty write carries no Frame: dropped, so it latches nothing.
 constexpr bool gattWriteAdmitted(uint16_t mtu, bool kpTxEnabled, size_t len)
 {
-    return mtu >= GATT_MIN_MTU && kpTxEnabled && len <= GATT_WRITE_MAX_BYTES;
+    return mtu >= GATT_MIN_MTU && kpTxEnabled && len >= 1 && len <= GATT_WRITE_MAX_BYTES;
 }
 
 // One notification carries the whole frame: never one the stack would split or truncate.
@@ -31,7 +32,11 @@ constexpr bool gattNotifyFits(uint16_t mtu, size_t len)
     return mtu >= GATT_MIN_MTU && len <= MAX_FRAME_BYTES && len + 3 <= mtu;
 }
 
-// kpTx notifications handed to the stack and not yet reported transmitted; the main loop takes, the BLE task completes.
+// The connection's notification queue (Bluefruit configPrphBandwidth(BANDWIDTH_MAX)), shared by every characteristic.
+constexpr uint8_t GATT_HVN_QUEUE = 3;
+
+// kpTx notifications handed to the stack; the main loop takes, the BLE task completes. HVN_TX_COMPLETE counts every
+// notification of the connection, so count() may run ahead of the truth; drained() never does.
 class GattInFlight
 {
   public:
@@ -43,27 +48,40 @@ class GattInFlight
                 return true;
         return false;
     }
-    void release() { completed(1); } // a notification the stack refused
-    // HVN_TX_COMPLETE counts every notification of the connection, so another characteristic's can free a slot early.
+    void release() { decrement(n_, 1); } // a notification the stack refused
+    // The stack queued one: it is transmitted by the GATT_HVN_QUEUE-th completion after this at the latest (FIFO).
+    void submitted() { left_ = GATT_HVN_QUEUE; }
     void completed(uint8_t count)
     {
-        uint8_t n = n_.load();
-        while (n && !n_.compare_exchange_weak(n, (uint8_t)(count >= n ? 0 : n - count))) {
-        }
+        decrement(n_, count);
+        decrement(left_, count);
     }
-    void reset() { n_ = 0; }
+    void reset()
+    {
+        n_ = 0;
+        left_ = 0;
+    }
     uint8_t count() const { return n_.load(); }
+    // idle(): flow control, may be early by others' completions; drained(): no kpTx notification can still be queued.
     bool idle() const { return count() == 0; }
+    bool drained() const { return idle() && left_.load() == 0; }
 
   private:
+    static void decrement(std::atomic<uint8_t> &v, uint8_t by)
+    {
+        uint8_t n = v.load();
+        while (n && !v.compare_exchange_weak(n, (uint8_t)(by >= n ? 0 : n - by))) {
+        }
+    }
     std::atomic<uint8_t> n_{0};
+    std::atomic<uint8_t> left_{0}; // completions still needed before drained()
 };
 
 // kpTx on the BLE stack (main loop); faked natively.
 struct GattLink {
     virtual ~GattLink() {}
     virtual bool notifyEnabled(uint16_t connHandle) = 0;
-    // One notification of exactly len bytes, never waiting; false: the stack did not take it.
+    // One notification of exactly len bytes in a slot of the shared queue (may wait for one); false: not queued.
     virtual bool notify(uint16_t connHandle, const uint8_t *frame, size_t len) = 0;
 };
 

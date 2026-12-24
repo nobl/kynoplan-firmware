@@ -291,8 +291,10 @@ void KynoPlanGnssModule::onGattWrite(const uint8_t *data, size_t len, uint16_t m
 
 void KynoPlanGnssModule::onGattTxComplete(uint8_t count)
 {
+    const bool ours = !gattInFlight.idle(); // every notification of the link completes here, Meshtastic's too
     gattInFlight.completed(count);
-    wake();
+    if (ours || dropPending.load())
+        wake();
 }
 
 void KynoPlanGnssModule::onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer)
@@ -914,8 +916,10 @@ bool KynoPlanGnssModule::Adapters::sendFrame(const uint8_t *frame, size_t len)
     if (module.carrier == kynoplan::Carrier::GATT) { // one notification, nothing queued elsewhere (9.6)
         if (len > kynoplan::MAX_FRAME_BYTES || !linkUp() || !module.gattInFlight.tryAcquire())
             return false;
-        if (gattLink()->notify(module.liveHandle.load(), frame, len))
+        if (gattLink()->notify(module.liveHandle.load(), frame, len)) {
+            module.gattInFlight.submitted();
             return true;
+        }
         module.gattInFlight.release();
         return false;
     }

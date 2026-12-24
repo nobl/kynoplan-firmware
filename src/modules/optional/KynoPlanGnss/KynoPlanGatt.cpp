@@ -44,16 +44,11 @@ void refuseKpTxRead(uint16_t connHandle, BLECharacteristic *, ble_gatts_evt_read
 
 struct BluefruitGattLink : kynoplan::GattLink {
     bool notifyEnabled(uint16_t connHandle) override { return kpTx.notifyEnabled(connHandle); }
-    // sd_ble_gatts_hvx() directly: one packet of exactly len bytes, no wait for Bluefruit's HVN semaphore.
+    // Through Bluefruit's queue slots, which every characteristic shares: at MTU >= 236 one packet (no split), and it
+    // waits up to BLE_GENERIC_TIMEOUT (100 ms) only while all slots are taken, as Meshtastic's own notify() does.
     bool notify(uint16_t connHandle, const uint8_t *frame, size_t len) override
     {
-        uint16_t n = (uint16_t)len;
-        ble_gatts_hvx_params_t p = {};
-        p.handle = kpTx.handles().value_handle;
-        p.type = BLE_GATT_HVX_NOTIFICATION;
-        p.p_len = &n;
-        p.p_data = frame;
-        return sd_ble_gatts_hvx(connHandle, &p) == NRF_SUCCESS;
+        return kpTx.notify(connHandle, frame, (uint16_t)len);
     }
 };
 BluefruitGattLink gattLink;

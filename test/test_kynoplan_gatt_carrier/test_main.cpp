@@ -12,7 +12,9 @@
 //     244 bytes, no want_config needed, stamped with the GATT generation that a want_config does not bump), the
 //     KPTX_UNSUBSCRIBED link event, the Adapters on the GATT carrier (linkUp: kpTx on and fewer than 2 in flight;
 //     queueEmpty: none in flight; sendFrame: one GattLink::notify, never the side queue), useCarrier()'s side-queue
-//     flush at a GATT latch, onGattTxComplete(), and drain-then-drop waiting for the notifications in flight.
+//     flush at a GATT latch, onGattTxComplete() (a wake only for kpTx's flow or a pending drop), and drain-then-drop
+//     waiting until no kpTx notification can still be queued: HVN_TX_COMPLETE counts every characteristic's
+//     notifications, which the fake raises as plain completions.
 //   - kynoplan::GattInFlight, gattWriteAdmitted(), gattNotifyFits() and the 3.1a UUID bytes (GattCarrier.h), and
 //     IngressMailbox's oversize marker for a kpRx write over 233 bytes.
 //
@@ -37,8 +39,8 @@
 // 233 bytes; a drop on GATT before its notifications left; a UUID byte off.
 //
 // Hardware-only (not reachable natively): the Bluefruit attribute table (begin() results, security mode, the refused
-// kpTx read, no advertising), the real MTU exchange, sd_ble_gatts_hvx(), and HVN_TX_COMPLETE, which counts every
-// notification of the connection, so a fromNum completion can free a kpTx slot early (GattInFlight states it).
+// kpTx read, no advertising), the real MTU exchange, BLECharacteristic::notify() and Bluefruit's shared queue slots,
+// and the flow count, which a fromNum completion can still free early (GattInFlight states it; drained() cannot).
 //
 // Without KYNOPLAN_GNSS_STREAM the module is not compiled: the suite checks that the GATT ingress is not linked.
 #include "MeshTypes.h" // BEFORE TestUtil.h
@@ -421,6 +423,17 @@ void test_gatt_rules_at_their_boundaries(void)
     TEST_ASSERT_TRUE(f.tryAcquire());
     f.release();
     TEST_ASSERT_TRUE(f.idle());
+    TEST_ASSERT_FALSE_MESSAGE(gattWriteAdmitted(247, true, 0), "an empty write");
+    TEST_ASSERT_TRUE(gattWriteAdmitted(247, true, 1));
+    // drained(): GATT_HVN_QUEUE completions after the last submitted notification, whoever's they are
+    GattInFlight d;
+    TEST_ASSERT_TRUE(d.tryAcquire());
+    d.submitted();
+    d.completed(GATT_HVN_QUEUE - 1);
+    TEST_ASSERT_TRUE_MESSAGE(d.idle(), "the flow count may run ahead");
+    TEST_ASSERT_FALSE_MESSAGE(d.drained(), "kpTx may be the last of the queue");
+    d.completed(1);
+    TEST_ASSERT_TRUE(d.drained());
 }
 
 // ---- path latch
@@ -485,19 +498,48 @@ void test_error_transport_for_a_secure_envelope_changes_no_session_state(void)
 }
 
 // 3.11 "no state change": a cut-off secure envelope on port 300 is no failure of the GATT session, so 3 of them (the
-// 8.4 limit) leave it up; each is answered ERROR_MALFORMED on kpTx. Kills countUndecodable() for the other path.
-void test_undecodable_envelopes_on_port300_do_not_end_a_gatt_session(void)
+// 8.4 limit) leave it up, and each is dropped silently (undecodable on the other path). Kills countUndecodable() for
+// the other path, and an ERROR_MALFORMED for it on kpTx.
+void test_undecodable_envelopes_on_port300_are_dropped_and_do_not_end_a_gatt_session(void)
 {
     gattSession();
     meshtasticAppConfig();
     const Bytes cut = {0xf2, 0x01, 0x0a, 0x08, 0x01}; // field 30 (secure), length 10, 2 bytes present
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3; i++)
         port300Send(cut);
-        expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED, 0, "answered on the latched path");
-    }
+    TEST_ASSERT_TRUE_MESSAGE(kpTx.sent.empty(), "no answer on kpTx");
     expectNothingOnFromRadio("nothing on FromRadio");
     TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().sessionLive(), "the GATT session survives");
     TEST_ASSERT_EQUAL_UINT32(0, kpModule->engineForTest().channelForTest().consecutiveFailures());
+}
+
+// 3.11: on a port-300 latch an undecodable kpRx frame is dropped silently: no ERROR_MALFORMED on FromRadio (the
+// latched path) and nothing on kpTx. Kills the malformed answer for the other path.
+void test_undecodable_kprx_frame_on_a_port300_latch_is_dropped(void)
+{
+    meshtasticAppConfig();
+    port300Send(caps(3));
+    pump();
+    TEST_ASSERT_EQUAL(1, kynoFrames.size());
+    kynoFrames.clear();
+    gattSend(Bytes{0xff, 0xff, 0xff});
+    TEST_ASSERT_EQUAL_MESSAGE(0, kpTx.notifies, "nothing on kpTx");
+    expectNothingOnFromRadio("no ERROR_MALFORMED on the latched path");
+    expectLatch(true, Carrier::PORT300, "the latch stays");
+}
+
+// 3.11 / 3.1a: an empty kpRx write carries no Frame: no answer and no latch, so the next frame decides. Kills an empty
+// write reaching the engine (it decodes as a Frame without a version and would latch GATT).
+void test_empty_kprx_write_latches_nothing(void)
+{
+    gattSend(Bytes{});
+    TEST_ASSERT_EQUAL(0, kpTx.notifies);
+    expectLatch(false, Carrier::PORT300, "an empty write latches nothing");
+    meshtasticAppConfig();
+    port300Send(caps(4));
+    pump();
+    TEST_ASSERT_EQUAL(1, kynoFrames.size());
+    expectLatch(true, Carrier::PORT300, "the first real frame latches");
 }
 
 // 3.11: a malformed first frame is answered on its own path and latches nothing; the next decodable frame decides.
@@ -652,9 +694,11 @@ void test_stopstream_with_a_notification_in_flight_drops_the_pending_sample(void
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, st.body.stream_status.dropped_total, "the pending sample counted");
 }
 
-// Drain-then-drop on GATT: the physical drop waits until the notifications in flight were transmitted (or the grace).
-// Kills delivered() reading the (empty) side queue on GATT.
-void test_drop_on_gatt_waits_for_the_notifications_in_flight(void)
+// Drain-then-drop on GATT: HVN_TX_COMPLETE also counts Meshtastic's notifications, queued before kpTx's in the same
+// FIFO of GATT_HVN_QUEUE slots, so the drop waits until that many completions followed the last kpTx notification.
+// Two completions (another characteristic's and kpTx's) leave the drop pending; the third proves it.
+// Kills delivered() on the side queue, and on the in-flight count (dropped at the first, foreign, completion).
+void test_drop_on_gatt_waits_until_no_kptx_notification_can_be_queued(void)
 {
     autoComplete = false;
     gattSend(caps(1));
@@ -662,9 +706,49 @@ void test_drop_on_gatt_waits_for_the_notifications_in_flight(void)
     kpModule->linkControl().requestDrop();
     kpModule->runOnceForTest();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, KynoPlanGnssModule::physicalDropsForTest_, "not while one is in flight");
+    kynoplanGnssOnGattTxComplete(1); // a fromNum notification queued before ours
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, KynoPlanGnssModule::physicalDropsForTest_, "another characteristic's completion");
+    kynoplanGnssOnGattTxComplete(1);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, KynoPlanGnssModule::physicalDropsForTest_, "kpTx may still be third");
     kynoplanGnssOnGattTxComplete(1);
     kpModule->runOnceForTest();
     TEST_ASSERT_EQUAL_UINT32(1, KynoPlanGnssModule::physicalDropsForTest_);
+}
+
+// Without further notifications of the link the drop happens at the grace, never before. Kills a drop that waits
+// forever, or one taken at kpTx's own completion.
+void test_drop_on_gatt_without_more_completions_happens_at_the_grace(void)
+{
+    autoComplete = false;
+    gattSend(caps(1));
+    kpModule->linkControl().requestDrop();
+    kynoplanGnssOnGattTxComplete(1);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32(0, KynoPlanGnssModule::physicalDropsForTest_);
+    Time::advanceTestMillis(KynoPlanGnssModule::DROP_GRACE_MS - 1);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, KynoPlanGnssModule::physicalDropsForTest_, "before the grace");
+    Time::advanceTestMillis(1);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, KynoPlanGnssModule::physicalDropsForTest_, "at the grace");
+}
+
+// A completion wakes the main loop only for kpTx's own flow or a pending drop: Meshtastic's notifications (every
+// fromNum, logRadio and battery one) complete on the same event. Kills an unconditional wake().
+void test_foreign_tx_complete_does_not_wake_the_module(void)
+{
+    kpModule->runOnceForTest();
+    TEST_ASSERT_GREATER_THAN_MESSAGE(0, kpModule->dueInForTest(), "control: the module sleeps");
+    kynoplanGnssOnGattTxComplete(1);
+    TEST_ASSERT_GREATER_THAN_MESSAGE(0, kpModule->dueInForTest(), "nothing of ours in flight: no wake");
+    autoComplete = false;
+    gattSend(caps(1));
+    kpModule->runOnceForTest();
+    TEST_ASSERT_GREATER_THAN(0, kpModule->dueInForTest());
+    kynoplanGnssOnGattTxComplete(1);
+    TEST_ASSERT_LESS_OR_EQUAL_MESSAGE(0, kpModule->dueInForTest(), "control: kpTx in flight wakes");
 }
 
 // ---- AuthorizationStatus.node_num (6.6, item 13)
@@ -751,7 +835,9 @@ void setup()
     RUN_TEST(test_first_kprx_frame_latches_gatt_and_port300_gets_error_transport_on_kptx);
     RUN_TEST(test_port300_latch_answers_a_kprx_frame_with_error_transport_on_fromradio);
     RUN_TEST(test_error_transport_for_a_secure_envelope_changes_no_session_state);
-    RUN_TEST(test_undecodable_envelopes_on_port300_do_not_end_a_gatt_session);
+    RUN_TEST(test_undecodable_envelopes_on_port300_are_dropped_and_do_not_end_a_gatt_session);
+    RUN_TEST(test_undecodable_kprx_frame_on_a_port300_latch_is_dropped);
+    RUN_TEST(test_empty_kprx_write_latches_nothing);
     RUN_TEST(test_malformed_first_kprx_frame_is_answered_on_kptx_and_latches_nothing);
     RUN_TEST(test_gatt_latch_flushes_an_unread_port300_answer);
     RUN_TEST(test_want_config_and_toradio_disconnect_leave_a_gatt_session_alone);
@@ -760,7 +846,9 @@ void setup()
     RUN_TEST(test_at_most_two_notifications_in_flight);
     RUN_TEST(test_sample_waits_for_an_idle_kptx);
     RUN_TEST(test_stopstream_with_a_notification_in_flight_drops_the_pending_sample);
-    RUN_TEST(test_drop_on_gatt_waits_for_the_notifications_in_flight);
+    RUN_TEST(test_drop_on_gatt_waits_until_no_kptx_notification_can_be_queued);
+    RUN_TEST(test_drop_on_gatt_without_more_completions_happens_at_the_grace);
+    RUN_TEST(test_foreign_tx_complete_does_not_wake_the_module);
     RUN_TEST(test_authorization_status_carries_the_node_number);
     RUN_TEST(test_kprx_below_mtu_236_or_without_kptx_is_dropped_and_latches_nothing);
     RUN_TEST(test_kprx_over_233_bytes_is_malformed_on_kptx);

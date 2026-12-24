@@ -245,7 +245,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     bool linkDropped() const { return droppedConnGen.load() == connGen.load(); }
     std::atomic<bool> dropPending{false}; // the physical drop has not happened yet (read by takeForPhone())
     // Delivered: the side queue read, or on GATT every notification transmitted.
-    bool delivered() { return carrier == kynoplan::Carrier::GATT ? gattInFlight.idle() : sideQueue.delivered(); }
+    bool delivered() { return carrier == kynoplan::Carrier::GATT ? gattInFlight.drained() : sideQueue.delivered(); }
     bool dropDelivered() { return dropPending.load() && delivered(); }
     uint32_t dropDeadlineMs = 0; // main loop: the request's instant + DROP_GRACE_MS
     std::atomic<uint32_t> fullDrops{0};

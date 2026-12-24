@@ -647,8 +647,9 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
     if (!decodeFrame(data, len, rx_, why)) {
         stage_ = why;
         const pb_size_t body = why == RejectStage::DECODE ? peekFrameBodyTag(data, len) : 0;
-        const bool otherPath = latched_ && carrier != latch_; // not this session's path: no failure of it (3.11)
-        if (body == kynoplan_gnss_v1_Frame_secure_tag && live_ && !otherPath) {
+        if (latched_ && carrier != latch_) {
+            // the other path after the latch: dropped silently, no failure of the session (3.11)
+        } else if (body == kynoplan_gnss_v1_Frame_secure_tag && live_) {
             channel_.countUndecodable(); // 8.4: dropped silently, a failure of the live session
             if (!channel_.active())
                 teardownSession();
