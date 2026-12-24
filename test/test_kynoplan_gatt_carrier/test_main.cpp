@@ -599,9 +599,11 @@ void test_kptx_unsubscribe_on_a_port300_session_does_nothing(void)
 // ---- notifications in flight (9.6)
 
 // Three pipelined requests with nothing reported transmitted: exactly 2 notifications reach the stack and the third
-// answer is lost, not queued elsewhere (no FromRadio either). Kills linkUp() without the in-flight bound.
+// answer is lost, not queued elsewhere (no FromRadio either). linkUp() and tryAcquire() both bound it: kills both
+// bounds removed, and linkUp()'s bound removed with a sendFrame() that falls back to the side queue without a slot.
 void test_at_most_two_notifications_in_flight(void)
 {
+    meshtasticAppConfig(); // a Meshtastic app on the link: FromRadio is up
     autoComplete = false;
     for (uint32_t rid = 1; rid <= 3; rid++)
         kynoplanGnssOnGattWrite(caps(rid).data(), caps(rid).size(), MTU, true);
@@ -611,8 +613,7 @@ void test_at_most_two_notifications_in_flight(void)
     kynoplanGnssOnGattTxComplete(2);
     kpModule->runOnceForTest();
     TEST_ASSERT_EQUAL_MESSAGE(2, kpTx.sent.size(), "the third answer was lost, not queued");
-    meshtasticAppConfig();
-    TEST_ASSERT_EQUAL(0, kynoFrames.size());
+    expectNothingOnFromRadio("the third answer is not on FromRadio either");
 }
 
 // 9.6 on GATT: a sample waits while any notification is in flight and goes out after the completion. Kills
