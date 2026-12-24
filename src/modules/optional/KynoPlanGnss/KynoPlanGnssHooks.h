@@ -59,8 +59,8 @@ void kynoplanGnssSetLineLostTap(KynoplanGnssLineLostFn fn);
 void kynoplanGnssKick();
 
 // PhoneAPI: CONFIG_START (want_config) and CLOSED (its close(), the link stays up) end the session (SPEC 3.10, 5).
-// NRF52Bluetooth, BLE task, in order with the ToRadio writes: CONNECTED and DISCONNECTED, the physical link.
-enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED, CONNECTED, DISCONNECTED };
+// BLE task, in order with the writes: CONNECTED, DISCONNECTED (physical link), KPTX_UNSUBSCRIBED (kpTx off, 3.11).
+enum class KynoplanBleLinkEvent : uint8_t { CONFIG_START, CLOSED, CONNECTED, DISCONNECTED, KPTX_UNSUBSCRIBED };
 // CONNECTED's peripheral link: its handle and over-the-air peer address (BLE_GAP_ADDR_TYPE_*, LSB first).
 struct KynoplanBlePeer {
     uint16_t handle;
@@ -86,6 +86,14 @@ void kynoplanGnssResetBleClosesForTest();
 using KynoplanClientFrameFn = void (*)(const uint8_t *data, size_t len);
 void kynoplanGnssSetClientFrameTap(KynoplanClientFrameFn fn);
 void kynoplanGnssOnClientFrame(const uint8_t *data, size_t len);
+
+// KynoPlanGatt, BLE task: a kpRx write with the link's MTU and kpTx's CCCD at that moment (v1.2 3.1a); copy only.
+// NRF52Bluetooth, BLE task: HVN_TX_COMPLETE of the peripheral link, `count` notifications of any characteristic.
+using KynoplanGattWriteFn = void (*)(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled);
+using KynoplanGattTxCompleteFn = void (*)(uint8_t count);
+void kynoplanGnssSetGattTap(KynoplanGattWriteFn onWrite, KynoplanGattTxCompleteFn onTxComplete);
+void kynoplanGnssOnGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled);
+void kynoplanGnssOnGattTxComplete(uint8_t count);
 
 // PhoneAPI::available(), BLE PhoneAPI only, after MeshService::getForPhone() came back empty: the next port-300 frame
 // for the BLE link (SPEC 3.4 Routing), from packetPool, owned by the caller (releasePhonePacket()); nullptr if none.

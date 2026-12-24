@@ -13,6 +13,7 @@
 #include <bluefruit.h>
 #include <utility/bonding.h>
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/KynoPlanGatt.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
 #endif
 static BLEService meshBleService = BLEService(BLEUuid(MESH_SERVICE_UUID_16));
@@ -234,6 +235,8 @@ static void onKynoplanBleEvent(ble_evt_t *evt)
         kynoplanConnHandle = BLE_CONN_HANDLE_INVALID;
         kynoplanGnssOnBleDisconnected(bluetoothPhoneAPI);
         memset(lastToRadio, 0, sizeof(lastToRadio));
+    } else if (evt->header.evt_id == BLE_GATTS_EVT_HVN_TX_COMPLETE && evt->evt.gatts_evt.conn_handle == kynoplanConnHandle) {
+        kynoplanGnssOnGattTxComplete(evt->evt.gatts_evt.params.hvn_tx_complete.count);
     }
 }
 #endif
@@ -506,6 +509,9 @@ void NRF52Bluetooth::setup()
     // BLEService and BLECharacteristic classes
     LOG_INFO("Init the Mesh bluetooth service");
     setupMeshService();
+#if defined(KYNOPLAN_GNSS_STREAM)
+    kynoplanGattBegin(meshBleService); // not advertised; logs its own failure
+#endif
     // Setup the advertising packet(s)
     LOG_INFO("Set up the advertising payload(s)");
     startAdv();

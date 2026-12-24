@@ -15,6 +15,8 @@ KynoplanGnssDrainEndFn tapOnDrainEnd = nullptr;
 std::atomic<KynoplanLinkFn> tapOnLink{nullptr};               // read from the BLE task
 std::atomic<KynoplanClientFrameFn> tapOnClientFrame{nullptr}; // read from the BLE task
 std::atomic<KynoplanPhonePullFn> tapPhonePull{nullptr};       // read from the BLE task
+std::atomic<KynoplanGattWriteFn> tapGattWrite{nullptr};       // read from the BLE task
+std::atomic<KynoplanGattTxCompleteFn> tapGattTxComplete{nullptr};
 KynoplanButtonFn tapOnButton = nullptr;
 std::atomic<int32_t> closesAhead{0}; // in-order closes whose onDisconnect has not run yet
 kynoplan::ReceiverGstSession gstSession;
@@ -156,6 +158,24 @@ void kynoplanGnssOnClientFrame(const uint8_t *data, size_t len)
 {
     if (KynoplanClientFrameFn fn = tapOnClientFrame.load())
         fn(data, len);
+}
+
+void kynoplanGnssSetGattTap(KynoplanGattWriteFn onWrite, KynoplanGattTxCompleteFn onTxComplete)
+{
+    tapGattWrite = onWrite;
+    tapGattTxComplete = onTxComplete;
+}
+
+void kynoplanGnssOnGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled)
+{
+    if (KynoplanGattWriteFn fn = tapGattWrite.load())
+        fn(data, len, mtu, kpTxEnabled);
+}
+
+void kynoplanGnssOnGattTxComplete(uint8_t count)
+{
+    if (KynoplanGattTxCompleteFn fn = tapGattTxComplete.load())
+        fn(count);
 }
 
 void kynoplanGnssSetButtonTap(KynoplanButtonFn fn)
