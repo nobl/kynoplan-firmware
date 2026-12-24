@@ -94,6 +94,12 @@ constexpr uint32_t RECEIVER_SILENT_MS = 3000; // more than this without an epoch
 constexpr size_t MEDIAN_INTERVAL_EPOCHS = 15; // 9.5: median over the last 15 epochs of the stream
 constexpr uint32_t MS_PER_DAY = 86400000;     // utcTodMs deltas are taken modulo one day (midnight)
 
+// GATT carrier (v1.2: 3.1a, 9.6)
+constexpr uint16_t GATT_MIN_MTU = MAX_FRAME_BYTES + 3; // 236: a whole Frame in one notification
+constexpr size_t GATT_WRITE_MAX_BYTES = 244;           // kpRx at ATT level; above 233 the Frame is ERROR_MALFORMED
+constexpr uint8_t GATT_MAX_IN_FLIGHT = 2;              // kpTx notifications handed to the stack, not yet transmitted
+static_assert(GATT_MIN_MTU == 236 && GATT_WRITE_MAX_BYTES > MAX_FRAME_BYTES, "3.1a");
+
 } // namespace kynoplan
 
 #endif // KYNOPLAN_GNSS_STREAM

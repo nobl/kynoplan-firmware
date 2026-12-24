@@ -55,8 +55,8 @@
 #include "Arduino.h" // declares setup()/loop() with the linkage the framework's main() calls
 #include "TestUtil.h"
 
-// kynoplan::ProtocolEngine::onFrame(const uint8_t *, size_t, uint32_t, uint32_t) by its mangled name.
-extern "C" void kpProbeEngineOnFrame() __asm__("_ZN8kynoplan14ProtocolEngine7onFrameEPKhmjj") __attribute__((weak));
+// kynoplan::ProtocolEngine::onFrame(const uint8_t *, size_t, uint32_t, uint32_t, Carrier) by its mangled name.
+extern "C" void kpProbeEngineOnFrame() __asm__("_ZN8kynoplan14ProtocolEngine7onFrameEPKhmjjNS_7CarrierE") __attribute__((weak));
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "UptimeClock.h"

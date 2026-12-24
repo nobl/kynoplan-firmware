@@ -196,12 +196,31 @@ void ProtocolEngine::resetHelloThrottles()
     helloSpaced_ = false;
 }
 
+void ProtocolEngine::resetLatch()
+{
+    latched_ = false;
+    latch_ = Carrier::PORT300;
+    transport_.useCarrier(Carrier::PORT300, false);
+}
+
+// 3.11 unsubscribe: what a want_config ends on port 300; the spacing stays, and syncSession() arms the idle release.
+void ProtocolEngine::unsubscribed(uint32_t at)
+{
+    teardownSession();
+    discardPending();
+    txn_.end();
+    helloFailures_ = 0;
+    syncSession(at);
+    syncTransaction(at);
+}
+
 void ProtocolEngine::newConnection(uint32_t connGen, uint32_t now)
 {
     teardownSession();
     discardPending();
     txn_.end(); // 3.4: the transaction ends with its link, nothing can be sent
     resetHelloThrottles();
+    resetLatch();
     connGen_ = connGen;
     haveConnGen_ = true;
     if (!linkAnnounced_) { // a caller that reports no link events: the first frame is the link's CONNECTED
@@ -217,13 +236,23 @@ void ProtocolEngine::onLinkEvent(LinkEvent ev, uint32_t at)
     LOG_DEBUG("KynoPlan GNSS: link event %s", ev == LinkEvent::NEW_CONNECTION   ? "connected"
                                               : ev == LinkEvent::DISCONNECTED   ? "disconnected"
                                               : ev == LinkEvent::CONFIG_RESTART ? "config restart"
-                                                                                : "closed");
+                                              : ev == LinkEvent::CLOSED         ? "closed"
+                                                                                : "kpTx unsubscribed");
 #endif
+    const bool restart = ev == LinkEvent::CONFIG_RESTART || ev == LinkEvent::CLOSED;
+    if ((restart && gattLatched()) || (ev == LinkEvent::KPTX_UNSUBSCRIBED && !gattLatched()))
+        return; // 3.11: Meshtastic's config restart does not reach a GATT session; an unsubscribe touches only that
+    if (ev == LinkEvent::KPTX_UNSUBSCRIBED) {
+        unsubscribed(at);
+        return;
+    }
     teardownSession();
     discardPending();
     txn_.end(); // 6.2 Cancellation: not counted; CANCELLED{CONFIG_RESTART} is a MAY and not sent
     if (ev == LinkEvent::CONFIG_RESTART)
         helloFailures_ = 0; // the 2 s Hello spacing is kept, measured from the last accepted Hello (3.4, 7.1)
+    if (ev == LinkEvent::NEW_CONNECTION || ev == LinkEvent::DISCONNECTED)
+        resetLatch();
     if (ev == LinkEvent::NEW_CONNECTION) {
         resetHelloThrottles();
         haveConnGen_ = false;
@@ -602,7 +631,7 @@ uint32_t ProtocolEngine::poll(uint32_t now, bool frameQueued, uint32_t oldestIng
     return next;
 }
 
-void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t now)
+void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t now, Carrier carrier)
 {
     applyFactoryReset();
     if (!haveConnGen_ || connGen != connGen_)
@@ -613,11 +642,13 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
         stage_ = RejectStage::LINK_DOWN; // dropped or disconnected: nothing of this link is handled or answered (3.4)
         return;
     }
+    transport_.useCarrier(latched_ ? latch_ : carrier, latched_);
     RejectStage why = RejectStage::NONE;
     if (!decodeFrame(data, len, rx_, why)) {
         stage_ = why;
         const pb_size_t body = why == RejectStage::DECODE ? peekFrameBodyTag(data, len) : 0;
-        if (body == kynoplan_gnss_v1_Frame_secure_tag && live_) {
+        const bool otherPath = latched_ && carrier != latch_; // not this session's path: no failure of it (3.11)
+        if (body == kynoplan_gnss_v1_Frame_secure_tag && live_ && !otherPath) {
             channel_.countUndecodable(); // 8.4: dropped silently, a failure of the live session
             if (!channel_.active())
                 teardownSession();
@@ -625,10 +656,21 @@ void ProtocolEngine::onFrame(const uint8_t *data, size_t len, uint32_t connGen, 
             // An undecodable frame has no trustworthy request_id (3.6b).
             sendError(0, kynoplan_gnss_v1_ErrorCode_ERROR_MALFORMED);
         }
-    } else if (rx_.which_body == kynoplan_gnss_v1_Frame_secure_tag) {
-        handleSecure(now);
+    } else if (latched_ && carrier != latch_) {
+        // 6.4.2 step 5: no state change, not counted; a secure envelope's request id is unreadable here
+        stage_ = RejectStage::TRANSPORT;
+        sendError(rx_.which_body == kynoplan_gnss_v1_Frame_secure_tag ? 0 : rx_.request_id,
+                  kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT);
     } else {
-        handlePlain(now, data, len);
+        if (!latched_) { // the first frame that decodes, whatever its body and outcome
+            latched_ = true;
+            latch_ = carrier;
+            transport_.useCarrier(carrier, true);
+        }
+        if (rx_.which_body == kynoplan_gnss_v1_Frame_secure_tag)
+            handleSecure(now);
+        else
+            handlePlain(now, data, len);
     }
     crypto::secureWipe(&rx_, sizeof(rx_));
 #if KYNOPLAN_GNSS_DIAG
@@ -1279,7 +1321,7 @@ void ProtocolEngine::handleStream(uint32_t now)
         break;
     case kynoplan_gnss_v1_SecureMessage_stop_stream_tag:
         if (stream_.running()) {
-            handOffSample(true); // 9.6: before STOPPED, whatever the queue holds
+            handOffSample(!gattLatched()); // 9.6: before STOPPED, whatever the queue holds; on GATT only if none in flight
             if (!live_)
                 return; // the hand-off exhausted the counter and ended the session
             stream_.stop(mono, avail);

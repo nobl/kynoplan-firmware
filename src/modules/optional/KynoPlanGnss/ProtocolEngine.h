@@ -39,12 +39,13 @@ class ProtocolEngine
     // selfTest, store load, identity (generated when MISSING, then checked). False = unhealthy: fails closed (availability
     // UNSPECIFIED, handshake refused); poll() retries a READ_ERROR and a failed first identity write.
     bool begin();
-    // One received frame of the BLE connection connGen, judged at its ingress instant atMs (10.4); a new connGen is a
-    // new connection (throttles reset).
-    void onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t atMs);
+    // One received frame of the BLE connection connGen on `carrier`, judged at its ingress instant atMs (10.4); a new
+    // connGen is a new connection (throttles and path latch reset).
+    void onFrame(const uint8_t *data, size_t len, uint32_t connGen, uint32_t atMs, Carrier carrier = Carrier::PORT300);
     // Each ends session, handshake and transaction. CLOSED (ToRadio disconnect) and CONFIG_RESTART keep the physical
     // link; NEW_CONNECTION resets both Hello throttles (7.4), CONFIG_RESTART only the failure count.
-    enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION, DISCONNECTED };
+    enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION, DISCONNECTED, KPTX_UNSUBSCRIBED };
+    // On a GATT-latched connection CLOSED and CONFIG_RESTART do nothing; KPTX_UNSUBSCRIBED acts only there (3.11).
     void onLinkEvent(LinkEvent ev, uint32_t atMs);
     // One button sample at its instant, after the deadlines due then: the HOLD commits (rule 1), is ignored (2, 4) or
     // releases with a tick (3). True: the engine owns the button (an established transaction, or a deciding press).
@@ -73,10 +74,16 @@ class ProtocolEngine
     bool sessionLive() const { return live_; }
     bool handshakePending() const { return pending_.active; }
     const Stream &stream() const { return stream_; }
+    bool gattLatched() const { return latched_ && latch_ == Carrier::GATT; }
 
 #if defined(PIO_UNIT_TESTING)
     // A frame and a link event at the clock's instant, and a poll with nothing queued (the suites without a mailbox).
     void onFrame(const uint8_t *data, size_t len, uint32_t connGen) { onFrame(data, len, connGen, clock_.nowMs()); }
+    bool latchedForTest(Carrier &out) const
+    {
+        out = latch_;
+        return latched_;
+    }
     void onLinkEvent(LinkEvent ev) { onLinkEvent(ev, clock_.nowMs()); }
     uint32_t poll() { return poll(clock_.nowMs(), false, 0); }
     // The session a successful ClientAuth of keyId at atMs on connGen would start (same path), for fixture keys no
@@ -136,6 +143,9 @@ class ProtocolEngine
     // A frame of connection connGen the engine has not seen: its CONNECTED, unless onLinkEvent() announced it.
     void newConnection(uint32_t connGen, uint32_t now);
     void resetHelloThrottles();
+    // 3.11: the connection's path latch ends with the link; replies go to the latched path, else the frame's.
+    void resetLatch();
+    void unsubscribed(uint32_t at);
     // Deadline timers due at now (with LinkPolicy's); the idle timeout seals SessionEnded{IDLE} before the teardown
     // (8.8), once: it is LinkPolicy's SESSION_ENDED action.
     void expireTimers(uint32_t now);
@@ -234,6 +244,8 @@ class ProtocolEngine
     uint32_t helloFailures_ = 0;
     bool helloSpaced_ = false; // a Hello was challenged at helloAtMs_; cleared once the spacing has passed
     uint32_t helloAtMs_ = 0;
+    bool latched_ = false; // 3.11 path latch of the current connection
+    Carrier latch_ = Carrier::PORT300;
 
     Pending pending_ = {};
 

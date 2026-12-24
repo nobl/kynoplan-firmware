@@ -25,8 +25,18 @@ struct Entropy {
     virtual bool ephemeralKeyPair(uint8_t priv[32], uint8_t pub[65]) = 0; // crypto::p256GenerateKeyPair
 };
 
+// The two KynoPlan paths of one BLE connection (v1.2 3.1, 3.1a): port 300 over the PhoneAPI, or the own GATT service.
+enum class Carrier : uint8_t { PORT300, GATT };
+
 struct PhoneTransport {
     virtual ~PhoneTransport() {}
+    // Where linkUp(), queueEmpty() and sendFrame() act from now on (3.11): the connection's latched path, or before the
+    // latch the path of the frame being answered. latched: the connection just latched to c (or stays latched).
+    virtual void useCarrier(Carrier c, bool latched)
+    {
+        (void)c;
+        (void)latched;
+    }
     virtual bool linkUp() = 0;     // BLE PhoneAPI connected and link generation unchanged
     virtual bool queueEmpty() = 0; // toPhoneQueue and the module's BLE side queue both empty
     // BLE-link-only path. True only if the frame is queued for the BLE link; false otherwise (the sample stays pending).

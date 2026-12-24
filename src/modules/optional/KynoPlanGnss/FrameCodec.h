@@ -36,6 +36,7 @@ enum class RejectStage : uint8_t {
     LOCKOUT,           // 7.4: an EnrollBegin during the enrollment cooldown
     MODE_PRECONDITION, // 6.2 step 1, 6.3 step 1: ALREADY_ENROLLED, NOT_ENROLLED, KEY_ID_COLLISION, SLOTS_FULL
     TRANSACTION,       // 6.4.1: an EnrollProof for no live transaction (EXPIRED) or an established one (BUSY)
+    TRANSPORT,         // v1.2 3.11: a frame on the path its connection is not latched to
     COUNT,
 };
 
