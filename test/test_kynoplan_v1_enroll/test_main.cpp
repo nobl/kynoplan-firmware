@@ -11,7 +11,8 @@
 // reboots rebuild engine and store over the same bytes) and fakes for the clock, entropy (an ordered draw queue: a swapped draw
 // order fails), transport, haptics and the LinkControl drop, all writing one ordered effect log. These fixtures model the
 // enrollment state only (their notes): a link after a rule 3 HOLD starts without the release window, which
-// test_kynoplan_v1_release replays.
+// test_kynoplan_v1_release replays. The fixtures predate contract v1.2's AuthorizationStatus.node_num (6.6):
+// expectBytes() checks it is the device's node number and compares the rest byte for byte.
 //
 // Part 2 (the transaction, stage S4) pins:
 //  - every ble_enrollment flow (25), lockout_timing flow (7) and enrollment_recovery flow (14): each output byte for
@@ -408,10 +409,15 @@ struct Device {
     const char *stage() const { return rejectStageName(engine.lastRejectStage()); }
 };
 
+Bytes withoutNodeNum(const Bytes &frame, const char *what);
+
+// A device frame against a v1.1 fixture frame: an AuthorizationStatus carries node_num (field 10, contract v1.2 6.6),
+// which these fixtures predate; it must be the device's node number, and the rest stays byte-exact.
 void expectBytes(const Bytes &got, KpV1Bytes want, const char *what)
 {
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(want.size, got.size(), what);
-    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(want.data, got.data(), want.size, what);
+    const Bytes cmp = withoutNodeNum(got, what);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(want.size, cmp.size(), what);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(want.data, cmp.data(), want.size, what);
 }
 
 void expectBytes(const uint8_t *got, size_t len, KpV1Bytes want, const char *what)
@@ -434,6 +440,17 @@ Bytes encode(const Frame &f)
     size_t len = 0;
     TEST_ASSERT_TRUE(encodeFrame(f, buf, sizeof(buf), len));
     return Bytes(buf, buf + len);
+}
+
+Bytes withoutNodeNum(const Bytes &frame, const char *what)
+{
+    Frame f = kynoplan_gnss_v1_Frame_init_zero;
+    RejectStage why = RejectStage::NONE;
+    if (!decodeFrame(frame.data(), frame.size(), f, why) || f.which_body != kynoplan_gnss_v1_Frame_authorization_status_tag)
+        return frame;
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(V1_DEVICE.nodeNum, f.body.authorization_status.node_num, what);
+    f.body.authorization_status.node_num = 0;
+    return encode(f);
 }
 
 Frame frameOf(pb_size_t tag, uint32_t requestId, uint32_t version = PROTOCOL_VERSION)

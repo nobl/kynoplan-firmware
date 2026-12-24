@@ -180,6 +180,7 @@ typedef struct _kynoplan_gnss_v1_AuthorizationStatus {
     kynoplan_gnss_v1_AuthorizationStatus_device_id_t device_id; /* 8 bytes = SHA-256(device_identity_key)[0..8] */
     uint32_t lockout_remaining_ms; /* EnrollBegin refused for this long (SPEC 7.4) */
     kynoplan_gnss_v1_SessionState session_state;
+    uint32_t node_num; /* contract v1.2 (SPEC 6.6): MyNodeInfo.my_node_num; selects wording only */
 } kynoplan_gnss_v1_AuthorizationStatus;
 
 typedef PB_BYTES_ARRAY_T(65) kynoplan_gnss_v1_EnrollBegin_client_public_key_t;
@@ -583,7 +584,7 @@ extern "C" {
 #define kynoplan_gnss_v1_GetCapabilities_init_default {0}
 #define kynoplan_gnss_v1_Capabilities_init_default {0, 0, "", "", 0, {0, 0, 0, 0, 0, 0, 0, 0}, _kynoplan_gnss_v1_RateEffect_MIN, 0, _kynoplan_gnss_v1_CryptoSuite_MIN, 0, 0, _kynoplan_gnss_v1_Availability_MIN, 0, 0}
 #define kynoplan_gnss_v1_GetAuthorizationStatus_init_default {0}
-#define kynoplan_gnss_v1_AuthorizationStatus_init_default {0, 0, {0, {0}}, 0, _kynoplan_gnss_v1_SessionState_MIN}
+#define kynoplan_gnss_v1_AuthorizationStatus_init_default {0, 0, {0, {0}}, 0, _kynoplan_gnss_v1_SessionState_MIN, 0}
 #define kynoplan_gnss_v1_EnrollBegin_init_default {{0, {0}}, {0, {0}}, "", _kynoplan_gnss_v1_EnrollmentMode_MIN}
 #define kynoplan_gnss_v1_EnrollChallenge_init_default {0, {0, {0}}, {0, {0}}, 0, 0, 0, {0, {0}}}
 #define kynoplan_gnss_v1_EnrollProof_init_default {0, {0, {0}}}
@@ -615,7 +616,7 @@ extern "C" {
 #define kynoplan_gnss_v1_GetCapabilities_init_zero {0}
 #define kynoplan_gnss_v1_Capabilities_init_zero  {0, 0, "", "", 0, {0, 0, 0, 0, 0, 0, 0, 0}, _kynoplan_gnss_v1_RateEffect_MIN, 0, _kynoplan_gnss_v1_CryptoSuite_MIN, 0, 0, _kynoplan_gnss_v1_Availability_MIN, 0, 0}
 #define kynoplan_gnss_v1_GetAuthorizationStatus_init_zero {0}
-#define kynoplan_gnss_v1_AuthorizationStatus_init_zero {0, 0, {0, {0}}, 0, _kynoplan_gnss_v1_SessionState_MIN}
+#define kynoplan_gnss_v1_AuthorizationStatus_init_zero {0, 0, {0, {0}}, 0, _kynoplan_gnss_v1_SessionState_MIN, 0}
 #define kynoplan_gnss_v1_EnrollBegin_init_zero   {{0, {0}}, {0, {0}}, "", _kynoplan_gnss_v1_EnrollmentMode_MIN}
 #define kynoplan_gnss_v1_EnrollChallenge_init_zero {0, {0, {0}}, {0, {0}}, 0, 0, 0, {0, {0}}}
 #define kynoplan_gnss_v1_EnrollProof_init_zero   {0, {0, {0}}}
@@ -663,6 +664,7 @@ extern "C" {
 #define kynoplan_gnss_v1_AuthorizationStatus_device_id_tag 6
 #define kynoplan_gnss_v1_AuthorizationStatus_lockout_remaining_ms_tag 7
 #define kynoplan_gnss_v1_AuthorizationStatus_session_state_tag 8
+#define kynoplan_gnss_v1_AuthorizationStatus_node_num_tag 10
 #define kynoplan_gnss_v1_EnrollBegin_client_public_key_tag 1
 #define kynoplan_gnss_v1_EnrollBegin_client_nonce_tag 2
 #define kynoplan_gnss_v1_EnrollBegin_label_tag   3
@@ -852,7 +854,8 @@ X(a, STATIC,   SINGULAR, UINT32,   slots_used,        4) \
 X(a, STATIC,   SINGULAR, UINT32,   slots_total,       5) \
 X(a, STATIC,   SINGULAR, BYTES,    device_id,         6) \
 X(a, STATIC,   SINGULAR, UINT32,   lockout_remaining_ms,   7) \
-X(a, STATIC,   SINGULAR, UENUM,    session_state,     8)
+X(a, STATIC,   SINGULAR, UENUM,    session_state,     8) \
+X(a, STATIC,   SINGULAR, FIXED32,  node_num,         10)
 #define kynoplan_gnss_v1_AuthorizationStatus_CALLBACK NULL
 #define kynoplan_gnss_v1_AuthorizationStatus_DEFAULT NULL
 
@@ -1162,7 +1165,7 @@ extern const pb_msgdesc_t kynoplan_gnss_v1_Error_msg;
 /* Maximum encoded size of messages (where known) */
 #define KYNOPLAN_GNSS_V1_KYNOPLAN_GNSS_PB_H_MAX_SIZE kynoplan_gnss_v1_Frame_size
 #define kynoplan_gnss_v1_Ack_size                0
-#define kynoplan_gnss_v1_AuthorizationStatus_size 30
+#define kynoplan_gnss_v1_AuthorizationStatus_size 35
 #define kynoplan_gnss_v1_Capabilities_size       172
 #define kynoplan_gnss_v1_ClientAuth_size         71
 #define kynoplan_gnss_v1_ClientHello_size        101

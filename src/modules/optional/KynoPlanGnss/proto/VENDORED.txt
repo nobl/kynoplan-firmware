@@ -6,8 +6,11 @@ Commit:    864e7cc5ad3ab7142e2b36d7061ad7ff06510544
 License:   Apache-2.0. LICENSE and NOTICE verbatim; byte-identical at contract-v1.0.2 to the copies first vendored from
            contract-v0.1 (LICENSE) and contract-v0.1.1 (NOTICE).
 
-Files (byte-identical to contract-v1.1:proto/kynoplan/gnss/v1/<file>; .options unchanged since contract-v1.0):
-  kynoplan_gnss.proto    sha256 effa95e20ac2030d1a356ef33c2613824e259c4f4b68d4cef2d645e7e77fbba6
+Files (.options byte-identical to contract-v1.1, unchanged since contract-v1.0; .proto byte-identical to the
+contract-v1.2 draft, branch proposal/v1.2-gatt-carrier commit 20cf7877e584cac52895d1031066d3fe5b3797c2, NOT TAGGED:
+contract-v1.1 plus AuthorizationStatus.node_num = 10. The tag check (regen.py without --vendored) fails until
+contract-v1.2 is tagged and CONTRACT_REF/CONTRACT_COMMIT and the lines above are re-pinned to it):
+  kynoplan_gnss.proto    sha256 8b6cc0394d3b1ad9215d3a5bb7ba7e38f69ce7212a8b9adf525e565883187f8b
   kynoplan_gnss.options  sha256 821ac32b302b222973ecee653b9e14757c099a8061f6842bf0a696efd401a807
 
 Vectors (test/support/<file>, exported by the pinned commit's tools/export_c_v1_vectors.py; update this pin when re-exporting):

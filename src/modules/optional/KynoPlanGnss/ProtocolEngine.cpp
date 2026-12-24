@@ -908,6 +908,7 @@ void ProtocolEngine::fillAuthorizationStatus(kynoplan_gnss_v1_AuthorizationStatu
         s.session_state = kynoplan_gnss_v1_SessionState_SESSION_STATE_ESTABLISHED;
     else if (pending_.active)
         s.session_state = kynoplan_gnss_v1_SessionState_SESSION_STATE_HANDSHAKE;
+    s.node_num = transport_.nodeNum(); // v1.2 6.6: a GATT client needs no config download for a session
 }
 
 void ProtocolEngine::handleHello(uint32_t now)

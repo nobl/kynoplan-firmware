@@ -145,6 +145,7 @@ message AuthorizationStatus {
   bytes device_id = 6;                       // 8 bytes = SHA-256(device_identity_key)[0..8]
   uint32 lockout_remaining_ms = 7;           // EnrollBegin refused for this long (SPEC 7.4)
   SessionState session_state = 8;
+  fixed32 node_num = 10;                     // contract v1.2 (SPEC 6.6): MyNodeInfo.my_node_num; selects wording only
 }
 
 enum SessionState {

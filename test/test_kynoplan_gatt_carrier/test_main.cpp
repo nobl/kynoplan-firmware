@@ -667,6 +667,19 @@ void test_drop_on_gatt_waits_for_the_notifications_in_flight(void)
     TEST_ASSERT_EQUAL_UINT32(1, KynoPlanGnssModule::physicalDropsForTest_);
 }
 
+// ---- AuthorizationStatus.node_num (6.6, item 13)
+
+// A GATT client reads no MyNodeInfo, so AuthorizationStatus carries the node number (field 10) on either path.
+// Kills fillAuthorizationStatus() without node_num.
+void test_authorization_status_carries_the_node_number(void)
+{
+    gattSend(encode(frameOf(kynoplan_gnss_v1_Frame_get_authorization_status_tag, 2)));
+    const kptest::Frame f = decode(gattRecv());
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_authorization_status_tag, f.which_body);
+    TEST_ASSERT_EQUAL_HEX32(LOCAL_NODE, f.body.authorization_status.node_num);
+    TEST_ASSERT_EQUAL_HEX32(nodeDB->getNodeNum(), LOCAL_NODE);
+}
+
 // ---- kpRx admission (3.1a)
 
 // Below MTU 236 or with kpTx notifications off a kpRx write is dropped with no answer and no latch; MTU 236 is
@@ -748,6 +761,7 @@ void setup()
     RUN_TEST(test_sample_waits_for_an_idle_kptx);
     RUN_TEST(test_stopstream_with_a_notification_in_flight_drops_the_pending_sample);
     RUN_TEST(test_drop_on_gatt_waits_for_the_notifications_in_flight);
+    RUN_TEST(test_authorization_status_carries_the_node_number);
     RUN_TEST(test_kprx_below_mtu_236_or_without_kptx_is_dropped_and_latches_nothing);
     RUN_TEST(test_kprx_over_233_bytes_is_malformed_on_kptx);
 #endif
