@@ -40,7 +40,7 @@
 //  - the file is not reachable by name through XModem or admin delete_file_request (isProtectedPath), including any
 //    spelling with a ".." segment, while every other client path up to delete_file_request's 200 characters is judged
 //    by its name; the PhoneAPI file manifest does not list the bond store;
-//  - admin delete_file_request (AdminModule.cpp) also refuses Bluefruit's BLE bond store /adafruit/ (isBondStorePath)
+//  - admin delete_file_request (through isValidFilename) also refuses Bluefruit's BLE bond store /adafruit/ (isBondStorePath)
 //    under every spelling the host filesystem resolves to a real bond file, while /adafruit_notes.bin and /adafruitx/
 //    still delete.
 //

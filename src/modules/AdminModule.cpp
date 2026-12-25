@@ -61,10 +61,6 @@
 #include "GPS.h"
 #endif
 
-#if defined(KYNOPLAN_GNSS_STREAM)
-#include "modules/optional/KynoPlanGnss/EnrollmentStore.h"
-#endif
-
 #include <RNG.h>      // CryptRNG, the seeded CSPRNG used as fallback for the session passkey
 #include <Throttle.h> // rollover-safe elapsed-time checks for the session passkey
 
@@ -669,15 +665,6 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
     case meshtastic_AdminMessage_delete_file_request_tag: {
         LOG_DEBUG("Client requests delete file: %s", r->delete_file_request);
-#if defined(KYNOPLAN_GNSS_STREAM)
-        // Neither the enhanced-GNSS identity key file (factory reset only) nor the BLE bond store may be deleted here.
-        if (kynoplan::EnrollmentStore::isProtectedPath(r->delete_file_request) ||
-            kynoplan::EnrollmentStore::isBondStorePath(r->delete_file_request)) {
-            LOG_WARN("Refused delete of protected file");
-            break;
-        }
-#endif
-
 #ifdef FSCom
         // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
         if (!isValidFilename(r->delete_file_request)) {
