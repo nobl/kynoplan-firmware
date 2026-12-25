@@ -189,7 +189,7 @@ class EnrollmentStore
 
     // Main loop: applyFactoryReset(), then after a filesystem format rewrites the file from RAM (unless reset latched).
     void tick();
-    // NodeDB::saveToDisk(), any task, after its fsFormat() took the file: counted for every store's next tick().
+    // NodeDB::formatAndResave(), any task, after its fsFormat() took the file: counted for every store's next tick().
     static void onFilesystemFormatted() { formats_++; }
 
     // Deletes the file and empties the store, lifting a failed-closed load. State is kept if the delete fails.

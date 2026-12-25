@@ -1,16 +1,17 @@
 // Tests for the XModem file-transfer adapter (src/xmodem.cpp).
 //
-// Group 1: XModemAdapter::isValidFilename - the path-traversal guard on the XModem file-transfer
-// handler. The filename in a SOH/STX control frame is attacker-controlled and drives FSCom
-// open/remove; on the Portduino daemon FSCom is the host filesystem, so a ".." component could
-// escape the mountpoint. Absolute/subdirectory paths must still be accepted.
+// Group 1: isValidFilename() in src/FSCommon.cpp - the path-traversal guard on the XModem
+// file-transfer handler, shared with the Portduino autoconf config lookup. The filename in a SOH/STX
+// control frame is attacker-controlled and drives FSCom open/remove; on the Portduino daemon FSCom is
+// the host filesystem, so a ".." component could escape the mountpoint. Absolute/subdirectory paths
+// must still be accepted.
 //
 // Group 2 onward: the handlePacket() state machine itself - session start, per-packet seq + CRC
 // validation, NAK/retransmit, CAN cleanup, EOT close, and the getForPhone()/resetForPhone()
 // contract PhoneAPI uses to drain replies. PhoneAPI feeds handlePacket attacker-controllable
 // ToRadio protobufs, and none of this had pinning coverage. These tests assert what the code does
-// today; the two tests marked "documents current behaviour" pin known state-confusion edges so a
-// deliberate fix has to update them consciously.
+// today; the test marked "documents current behaviour" pins a known state-confusion edge so a
+// deliberate fix has to update it consciously. CAN while idle was the other; it now removes nothing.
 //
 // Last group: under KYNOPLAN_GNSS_STREAM (coverage-kynoplan envs) the BLE bond store under /adafruit/ is refused for
 // GET and PUT, after path normalisation; unflagged (coverage) the same paths stay valid, as upstream has them.
@@ -21,6 +22,7 @@
 #ifdef FSCom
 
 #include "FSCommon.h"
+#include "NodeDB.h"
 #include "SPILock.h"
 #include <algorithm>
 #include <cstdio>
@@ -29,48 +31,48 @@
 
 void test_xmodem_rejects_dotdot_traversal(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(".."));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("../secret"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/prefs/../../etc/passwd"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("a/../b"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir/.."));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/.."));
+    TEST_ASSERT_FALSE(isValidFilename(".."));
+    TEST_ASSERT_FALSE(isValidFilename("../secret"));
+    TEST_ASSERT_FALSE(isValidFilename("/prefs/../../etc/passwd"));
+    TEST_ASSERT_FALSE(isValidFilename("a/../b"));
+    TEST_ASSERT_FALSE(isValidFilename("dir/.."));
+    TEST_ASSERT_FALSE(isValidFilename("/.."));
 }
 
 void test_xmodem_rejects_backslash_traversal(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("..\\secret"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("..\\..\\Windows\\System32\\drivers\\etc\\hosts"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir\\..\\..\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir/..\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("dir\\.."));
+    TEST_ASSERT_FALSE(isValidFilename("..\\secret"));
+    TEST_ASSERT_FALSE(isValidFilename("..\\..\\Windows\\System32\\drivers\\etc\\hosts"));
+    TEST_ASSERT_FALSE(isValidFilename("dir\\..\\..\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("dir/..\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("dir\\.."));
 }
 
 void test_xmodem_rejects_drive_qualified(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("C:\\Windows\\System32\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("C:/Windows/System32/x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("c:relative.txt"));
+    TEST_ASSERT_FALSE(isValidFilename("C:\\Windows\\System32\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("C:/Windows/System32/x"));
+    TEST_ASSERT_FALSE(isValidFilename("c:relative.txt"));
 }
 
 void test_xmodem_rejects_empty(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(""));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(nullptr));
+    TEST_ASSERT_FALSE(isValidFilename(""));
+    TEST_ASSERT_FALSE(isValidFilename(nullptr));
 }
 
 void test_xmodem_allows_legit_paths(void)
 {
     // The file manager transfers absolute, subdirectoried paths from the manifest.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/config.proto"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("firmware.bin"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("dir/sub/file.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("/prefs/config.proto"));
+    TEST_ASSERT_TRUE(isValidFilename("firmware.bin"));
+    TEST_ASSERT_TRUE(isValidFilename("dir/sub/file.txt"));
     // ".." only inside a name (not a whole component) is a valid filename, not traversal.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("my..file"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("..."));
+    TEST_ASSERT_TRUE(isValidFilename("my..file"));
+    TEST_ASSERT_TRUE(isValidFilename("..."));
     // A colon that cannot form a drive qualifier is a legal filename on the POSIX daemon.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("1:30pm.txt"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("dir/1:30pm.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("1:30pm.txt"));
+    TEST_ASSERT_TRUE(isValidFilename("dir/1:30pm.txt"));
 }
 
 // --- handlePacket state-machine fixture ---
@@ -314,11 +316,11 @@ void test_xmodem_can_mid_receive_removes_the_file(void)
     TEST_ASSERT_FALSE(FSCom.exists(kRxPath));
 }
 
-void test_xmodem_can_after_eot_removes_completed_file(void)
+void test_xmodem_can_while_idle_keeps_the_completed_file(void)
 {
-    // Documents current behaviour: the CAN handler acts on the stale filename from the previous
-    // session even when no transfer is in flight, deleting a file that completed successfully.
-    // A deliberate fix (ignoring CAN while idle) should update this test.
+    // CAN cancels a receive in progress. Idle, the filename left over names a file that completed, or
+    // (before the start-filename check moved ahead of the copy) a name that was refused for leaving the
+    // filesystem root, which a CAN then removed on the host. Removing nothing while idle closes both.
     uint8_t payload[8];
     fillPattern(payload, sizeof(payload), 5);
 
@@ -330,7 +332,34 @@ void test_xmodem_can_after_eot_removes_completed_file(void)
 
     xm->handlePacket(makeControl(meshtastic_XModem_Control_CAN));
     TEST_ASSERT_EQUAL(meshtastic_XModem_Control_ACK, xm->getForPhone().control);
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(kRxPath), "a CAN with nothing in flight must not remove the finished file");
+}
+
+void test_xmodem_can_mid_transmit_keeps_the_source_file(void)
+{
+    // The client cancelling a download must not delete the file it was downloading.
+    uint8_t payload[300];
+    fillPattern(payload, sizeof(payload), 9);
+    startTransmit(payload, sizeof(payload));
+
+    xm->handlePacket(makeControl(meshtastic_XModem_Control_CAN));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_ACK, xm->getForPhone().control);
+    TEST_ASSERT_TRUE(FSCom.exists(kTxPath));
+}
+
+void test_xmodem_managed_refuses_writes_but_not_reads(void)
+{
+    // Managed mode refuses local config changes, and an XModem write could replace /prefs/config.proto outright.
+    config.security.is_managed = true;
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, kRxPath));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    TEST_ASSERT_FALSE(xm->isBusy());
     TEST_ASSERT_FALSE(FSCom.exists(kRxPath));
+
+    xm->resetForPhone();
+    uint8_t payload[16];
+    fillPattern(payload, sizeof(payload), 3);
+    startTransmit(payload, sizeof(payload)); // asserts the download starts
 }
 
 void test_xmodem_new_start_abandons_interrupted_receive(void)
@@ -666,13 +695,13 @@ void test_xmodem_kynoplan_bond_store_refused_after_normalisation(void)
 {
     // The check compares the normalised path: case, doubled or mixed separators, "." segments and a trailing slash
     // name the same directory on the device's filesystem and must not get past it.
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/ADAFRUIT//bond_prph/x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/adafruit/./bond_cntr/x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("//./AdaFruit/BOND_PRPH/x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("\\adafruit\\bond_prph\\x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("adafruit/bond_prph/x"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/adafruit/"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/Adafruit"));
+    TEST_ASSERT_FALSE(isValidFilename("/ADAFRUIT//bond_prph/x"));
+    TEST_ASSERT_FALSE(isValidFilename("/adafruit/./bond_cntr/x"));
+    TEST_ASSERT_FALSE(isValidFilename("//./AdaFruit/BOND_PRPH/x"));
+    TEST_ASSERT_FALSE(isValidFilename("\\adafruit\\bond_prph\\x"));
+    TEST_ASSERT_FALSE(isValidFilename("adafruit/bond_prph/x"));
+    TEST_ASSERT_FALSE(isValidFilename("/adafruit/"));
+    TEST_ASSERT_FALSE(isValidFilename("/Adafruit"));
 
     // The same through the state machine: a disguised GET and PUT are NAKed.
     xm->handlePacket(makeStart(meshtastic_XModem_Control_STX, "/ADAFRUIT//bond_prph/x"));
@@ -685,10 +714,10 @@ void test_xmodem_kynoplan_bond_store_refused_after_normalisation(void)
 void test_xmodem_kynoplan_ordinary_paths_still_transfer(void)
 {
     // Positive control: only the bond-store directory itself is refused, not names that merely start with its name.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename(kLookalikePath));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/adafruitx/bond_prph/x"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/adafruit/x"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/config.proto"));
+    TEST_ASSERT_TRUE(isValidFilename(kLookalikePath));
+    TEST_ASSERT_TRUE(isValidFilename("/adafruitx/bond_prph/x"));
+    TEST_ASSERT_TRUE(isValidFilename("/prefs/adafruit/x"));
+    TEST_ASSERT_TRUE(isValidFilename("/prefs/config.proto"));
 
     uint8_t payload[50];
     fillPattern(payload, sizeof(payload), 9);
@@ -716,14 +745,14 @@ void test_xmodem_kynoplan_long_ordinary_names_transfer(void)
     // 97 and the longest one (127 characters) are valid, and a 96-character upload is ACKed and lands.
     const size_t longest = sizeof(meshtastic_XModem_buffer_t::bytes) - 1;
     for (size_t chars : {(size_t)95, (size_t)96, (size_t)97, longest})
-        TEST_ASSERT_TRUE_MESSAGE(XModemAdapter::isValidFilename(longName(chars).c_str()), longName(chars).c_str());
+        TEST_ASSERT_TRUE_MESSAGE(isValidFilename(longName(chars).c_str()), longName(chars).c_str());
     // The protected file stays refused however long the spelling.
     std::string padded = "/";
     for (int i = 0; i < 40; i++)
         padded += "./";
     padded += "prefs/kynoplan_gnss.bin";
     TEST_ASSERT_TRUE(padded.size() > 96 && padded.size() < longest);
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename(padded.c_str()));
+    TEST_ASSERT_FALSE(isValidFilename(padded.c_str()));
 
     const std::string name = longName(97);
     uint8_t payload[20];
@@ -743,9 +772,9 @@ void test_xmodem_kynoplan_long_ordinary_names_transfer(void)
 void test_xmodem_bond_store_paths_allowed_unflagged(void)
 {
     // Without the KynoPlan flag the bond-store refusal is not compiled in: upstream behaviour is unchanged.
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename(kBondPath));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/ADAFRUIT//bond_prph/x"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename(kLookalikePath));
+    TEST_ASSERT_TRUE(isValidFilename(kBondPath));
+    TEST_ASSERT_TRUE(isValidFilename("/ADAFRUIT//bond_prph/x"));
+    TEST_ASSERT_TRUE(isValidFilename(kLookalikePath));
 }
 
 #endif // KYNOPLAN_GNSS_STREAM
@@ -764,6 +793,7 @@ static void removeTestFiles(void)
 void setUp(void)
 {
     removeTestFiles();
+    config.security.is_managed = false;
     xm = new XModemTestShim();
 }
 
@@ -771,6 +801,7 @@ void tearDown(void)
 {
     delete xm; // File member closes any handle still held
     xm = nullptr;
+    config.security.is_managed = false;
     removeTestFiles();
 }
 
@@ -809,7 +840,9 @@ void setup()
     RUN_TEST(test_xmodem_receive_rejects_bad_crc);
     RUN_TEST(test_xmodem_receive_naks_traversal_filename);
     RUN_TEST(test_xmodem_can_mid_receive_removes_the_file);
-    RUN_TEST(test_xmodem_can_after_eot_removes_completed_file);
+    RUN_TEST(test_xmodem_can_while_idle_keeps_the_completed_file);
+    RUN_TEST(test_xmodem_can_mid_transmit_keeps_the_source_file);
+    RUN_TEST(test_xmodem_managed_refuses_writes_but_not_reads);
     RUN_TEST(test_xmodem_new_start_abandons_interrupted_receive);
     RUN_TEST(test_xmodem_new_start_restarts_same_file);
     RUN_TEST(test_xmodem_seq0_after_wrap_is_data);
