@@ -2,9 +2,12 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM) && defined(ARCH_NRF52)
 
+#include "FSCommon.h"
 #include "GattCarrier.h"
 #include "KynoPlanGatt.h"
 #include "KynoPlanGnssHooks.h"
+#include "SPILock.h"
+#include "ServiceChanged.h"
 #include <atomic>
 
 namespace
@@ -53,6 +56,53 @@ struct BluefruitGattLink : kynoplan::GattLink {
 };
 BluefruitGattLink gattLink;
 
+// Service Changed (3.1a): the BLE task decides from RAM, the callback task stores, as Bluefruit stores its bonds.
+static_assert(kynoplan::SC_ERR_INVALID_STATE == NRF_ERROR_INVALID_STATE && kynoplan::SC_ERR_BUSY == NRF_ERROR_BUSY &&
+                  kynoplan::SC_ERR_SYS_ATTR_MISSING == BLE_ERROR_GATTS_SYS_ATTR_MISSING,
+              "SoftDevice codes");
+kynoplan::ServiceChangedTracker scTracker;
+std::atomic<bool> scReady{false};
+uint16_t scFirst = 0, scLast = 0; // the user attributes, the range the indication names
+
+struct SdServiceChanged : kynoplan::ServiceChangedPort {
+    uint32_t indicate(uint16_t connHandle) override { return sd_ble_gatts_service_changed(connHandle, scFirst, scLast); }
+} scPort;
+
+// A plain rewrite: a lost or torn record only costs one more indication per bond.
+void storeScRecord(uint8_t *rec)
+{
+    bool ok;
+    {
+        concurrency::LockGuard guard(spiLock);
+        FSCom.remove(kynoplan::SC_FILE_PATH);
+        File f = FSCom.open(kynoplan::SC_FILE_PATH, FILE_O_WRITE);
+        ok = f && f.write(rec, kynoplan::SC_FILE_BYTES) == kynoplan::SC_FILE_BYTES;
+        if (f)
+            f.close();
+    }
+    if (!ok)
+        LOG_WARN("KynoPlan GNSS: Service Changed record not stored");
+}
+
+void logSc(uint32_t outcome, uint32_t err)
+{
+    const char *what = outcome == (uint32_t)kynoplan::ScOutcome::SENT      ? "sent"
+                       : outcome == (uint32_t)kynoplan::ScOutcome::GAVE_UP ? "not sent"
+                                                                           : "confirmed";
+    LOG_INFO("KynoPlan GNSS: Service Changed %s (0x%x)", what, (unsigned)err);
+}
+
+// A peripheral link's bond key, the identity address Bluefruit files it under. False: no stored bond.
+bool bondedPeer(BLEConnection *c, uint8_t peer[kynoplan::SC_PEER_BYTES])
+{
+    if (!c || c->getRole() != BLE_GAP_ROLE_PERIPH || !c->bonded())
+        return false;
+    const ble_gap_addr_t a = c->getPeerAddr();
+    peer[0] = a.addr_type;
+    memcpy(peer + 1, a.addr, BLE_GAP_ADDR_LEN);
+    return true;
+}
+
 bool fail(const char *what, err_t err)
 {
     LOG_ERROR("KynoPlan GNSS: GATT %s begin failed (0x%x), GATT path off", what, (unsigned)err);
@@ -100,6 +150,80 @@ bool kynoplanGattBegin(BLEService &meshService)
               (unsigned)kpTx.handles().value_handle);
 #endif
     return true;
+}
+
+void kynoplanServiceChangedBegin()
+{
+    if (scReady.load() || sd_ble_gatts_initial_user_handle_get(&scFirst) != NRF_SUCCESS)
+        return;
+    uint32_t h = kynoplan::scHashStep(kynoplan::SC_HASH_SEED, &kynoplan::GATT_LAYOUT_REV, 1);
+    for (uint16_t hdl = 1; hdl != 0; hdl++) {
+        ble_uuid_t uuid;
+        uint8_t bytes[16];
+        uint8_t len = 0;
+        if (sd_ble_gatts_attr_get(hdl, &uuid, NULL) != NRF_SUCCESS)
+            break;
+        if (sd_ble_uuid_encode(&uuid, &len, bytes) != NRF_SUCCESS)
+            len = 0;
+        h = kynoplan::scHashStep(kynoplan::scHashStep(h, &len, 1), bytes, len);
+        scLast = hdl;
+    }
+    if (scLast < scFirst)
+        return;
+    uint8_t buf[kynoplan::SC_FILE_BYTES];
+    int n = 0;
+    {
+        concurrency::LockGuard guard(spiLock);
+        File f = FSCom.open(kynoplan::SC_FILE_PATH, FILE_O_READ);
+        if (f) {
+            n = f.read(buf, sizeof(buf));
+            f.close();
+        }
+    }
+    scTracker.begin(h, buf, n > 0 ? (size_t)n : 0);
+    scReady = true;
+    LOG_DEBUG("KynoPlan GNSS: GATT table 0x%08x, handles %u-%u, %u peers told", (unsigned)h, (unsigned)scFirst, (unsigned)scLast,
+              (unsigned)scTracker.ledger().count());
+}
+
+void kynoplanGattOnBleEvent(ble_evt_t *evt)
+{
+    if (!scReady.load())
+        return;
+    const uint16_t conn = evt->evt.common_evt.conn_handle;
+    uint8_t peer[kynoplan::SC_PEER_BYTES];
+    uint8_t rec[kynoplan::SC_FILE_BYTES];
+    kynoplan::ScOutcome out;
+    switch (evt->header.evt_id) {
+    case BLE_GAP_EVT_DISCONNECTED:
+        scTracker.onDisconnected(conn);
+        return;
+    case BLE_GAP_EVT_CONN_SEC_UPDATE: { // Bluefruit restored the CCCDs before this callback
+        BLEConnection *c = Bluefruit.Connection(conn);
+        if (!c || c->getRole() != BLE_GAP_ROLE_PERIPH)
+            return;
+        out = scTracker.onSecured(conn, bondedPeer(c, peer) ? peer : nullptr, scPort);
+        break;
+    }
+    case BLE_GAP_EVT_AUTH_STATUS: {
+        const ble_gap_evt_auth_status_t &st = evt->evt.gap_evt.params.auth_status;
+        if (st.auth_status == BLE_GAP_SEC_STATUS_SUCCESS && st.bonded && bondedPeer(Bluefruit.Connection(conn), peer) &&
+            scTracker.onNewBond(peer, rec))
+            ada_callback(rec, sizeof(rec), storeScRecord, rec);
+        return;
+    }
+    case BLE_GATTS_EVT_SC_CONFIRM:
+        if (scTracker.onConfirmed(conn, rec)) {
+            ada_callback(rec, sizeof(rec), storeScRecord, rec);
+            ada_callback(NULL, 0, logSc, (uint32_t)kynoplan::ScOutcome::NONE, 0);
+        }
+        return;
+    default:
+        out = scTracker.onLinkEvent(conn, scPort);
+        break;
+    }
+    if (out == kynoplan::ScOutcome::SENT || out == kynoplan::ScOutcome::GAVE_UP)
+        ada_callback(NULL, 0, logSc, (uint32_t)out, scTracker.lastError());
 }
 
 #endif

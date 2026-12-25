@@ -17,6 +17,8 @@
 //     notifications, which the fake raises as plain completions.
 //   - kynoplan::GattInFlight, gattWriteAdmitted(), gattNotifyFits() and the 3.1a UUID bytes (GattCarrier.h), and
 //     IngressMailbox's oversize marker for a kpRx write over 233 bytes.
+//   - kynoplan::ServiceChangedLedger / ServiceChangedTracker and scHashStep() (ServiceChanged.h): Service Changed once
+//     per bonded peer and attribute table (3.1a).
 //
 // Why: the GATT service exists so that a KynoPlan client no longer shares the FromRadio queue with the Meshtastic app
 // on the same phone (Android shares one BLE connection between apps). That only holds if, once a connection is on
@@ -28,6 +30,18 @@
 // flight and never queues KynoPlan frames elsewhere (9.6); a sample waits for an idle carrier, and StopStream drops a
 // pending sample instead of taking STOPPED's slot. An MTU below 236 would make the stack split a frame, so such a link
 // must stay on port 300.
+//
+// Service Changed: a phone bonded under an older firmware keeps its cached attribute table and never sees the KynoPlan
+// service unless the device indicates Service Changed; doing it on every connection would make every app on the
+// phone (the Meshtastic app too) rediscover each time. So: once per bonded identity and table hash, recorded only
+// when the peer confirmed, retried on the link while the stack refuses for a reason that can clear (MTU exchange,
+// CCCDs not restored yet), and a damaged or foreign record means "tell everyone again", never "tell nobody".
+// Regressions guarded: an indication on every link or none after a table change; a peer recorded at queue time (a
+// link lost before the confirm would leave its cache stale for good); a new bond indicated or written twice; an
+// unbounded retry loop or a retry on another link's events; a corrupt, short, overfull or other-table record taken
+// as valid; a full ledger growing or dropping the newest peer; the hash insensitive to attribute order.
+// Hardware-only: the table walk, the CCCD restore order, the confirm event and the file write (ServiceChanged.h is
+// the logic, KynoPlanGatt.cpp the glue).
 //
 // Regressions guarded: a frame on the other path answered, processed, or answered on its own path; the latch set by a
 // malformed frame or not set by the first decodable one; a secure envelope's ERROR_TRANSPORT counted as an envelope
@@ -57,6 +71,7 @@ extern "C" void kpProbeGattWrite() __asm__("_Z23kynoplanGnssOnGattWritePKhmtb") 
 #include "gps/GPS.h"
 #include "modules/optional/KynoPlanGnss/GattCarrier.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
+#include "modules/optional/KynoPlanGnss/ServiceChanged.h"
 #include "platform/portduino/PortduinoGlue.h"
 #include "support/AuthPipelineHarness.h"
 #include "support/FakeGpsSerial.h"
@@ -807,6 +822,184 @@ void test_kprx_over_233_bytes_is_malformed_on_kptx(void)
     TEST_ASSERT_TRUE(kpTx.sent.empty());
     TEST_ASSERT_EQUAL_UINT32(1, kpModule->gattRefusedForTest());
 }
+// Service Changed (3.1a): a SoftDevice stand-in with scripted results.
+struct FakeScPort : ServiceChangedPort {
+    std::deque<uint32_t> results; // empty: NRF_SUCCESS
+    std::vector<uint16_t> calls;
+    uint32_t indicate(uint16_t conn) override
+    {
+        calls.push_back(conn);
+        if (results.empty())
+            return 0;
+        const uint32_t r = results.front();
+        results.pop_front();
+        return r;
+    }
+};
+static const uint8_t SC_PEER_A[SC_PEER_BYTES] = {0, 1, 2, 3, 4, 5, 6};
+static const uint8_t SC_PEER_B[SC_PEER_BYTES] = {1, 9, 8, 7, 6, 5, 4};
+static constexpr uint32_t SC_HASH = 0x12345678;
+
+void test_sc_hash_step_is_fnv1a_and_order_sensitive(void)
+{
+    const uint8_t a = 'a';
+    TEST_ASSERT_EQUAL_HEX32(0xe40c292c, scHashStep(SC_HASH_SEED, &a, 1));
+    const uint8_t ab[] = {1, 2}, ba[] = {2, 1};
+    TEST_ASSERT_NOT_EQUAL(scHashStep(SC_HASH_SEED, ab, 2), scHashStep(SC_HASH_SEED, ba, 2));
+}
+
+void test_sc_record_round_trips_and_anything_else_reads_as_empty(void)
+{
+    ServiceChangedLedger l;
+    l.load(nullptr, 0, SC_HASH);
+    l.add(SC_PEER_A);
+    l.add(SC_PEER_B);
+    uint8_t rec[SC_FILE_BYTES];
+    l.serialize(rec);
+    ServiceChangedLedger r;
+    r.load(rec, sizeof(rec), SC_HASH);
+    TEST_ASSERT_EQUAL_UINT8(2, r.count());
+    TEST_ASSERT_TRUE(r.contains(SC_PEER_A));
+    TEST_ASSERT_TRUE(r.contains(SC_PEER_B));
+    r.load(rec, sizeof(rec), SC_HASH + 1); // another attribute table: everyone is told again
+    TEST_ASSERT_EQUAL_UINT8(0, r.count());
+    TEST_ASSERT_FALSE(r.contains(SC_PEER_A));
+    r.load(rec, sizeof(rec) - 1, SC_HASH);
+    TEST_ASSERT_EQUAL_UINT8(0, r.count());
+    uint8_t bad[SC_FILE_BYTES];
+    memcpy(bad, rec, sizeof(bad));
+    bad[0] ^= 1;
+    r.load(bad, sizeof(bad), SC_HASH);
+    TEST_ASSERT_EQUAL_UINT8(0, r.count());
+    memcpy(bad, rec, sizeof(bad));
+    bad[8] = SC_LEDGER_PEERS + 1;
+    r.load(bad, sizeof(bad), SC_HASH);
+    TEST_ASSERT_EQUAL_UINT8(0, r.count());
+    bad[8] = SC_LEDGER_PEERS; // the full count is still a record
+    r.load(bad, sizeof(bad), SC_HASH);
+    TEST_ASSERT_EQUAL_UINT8(SC_LEDGER_PEERS, r.count());
+}
+
+void test_sc_full_ledger_evicts_the_oldest_and_never_duplicates(void)
+{
+    ServiceChangedLedger l;
+    l.load(nullptr, 0, SC_HASH);
+    uint8_t p[SC_PEER_BYTES] = {};
+    for (uint8_t i = 0; i < SC_LEDGER_PEERS; i++) {
+        p[6] = i;
+        l.add(p);
+        l.add(p);
+    }
+    TEST_ASSERT_EQUAL_UINT8(SC_LEDGER_PEERS, l.count());
+    p[6] = SC_LEDGER_PEERS;
+    l.add(p);
+    TEST_ASSERT_EQUAL_UINT8(SC_LEDGER_PEERS, l.count());
+    TEST_ASSERT_TRUE(l.contains(p));
+    p[6] = 0;
+    TEST_ASSERT_FALSE(l.contains(p)); // the oldest left
+    p[6] = 1;
+    TEST_ASSERT_TRUE(l.contains(p));
+}
+
+void test_sc_indicated_once_per_bonded_peer_and_recorded_only_on_its_confirm(void)
+{
+    ServiceChangedTracker t;
+    t.begin(SC_HASH, nullptr, 0);
+    FakeScPort port;
+    uint8_t rec[SC_FILE_BYTES];
+    TEST_ASSERT_FALSE(t.onConfirmed(1, rec)); // nothing sent
+    TEST_ASSERT_TRUE(ScOutcome::SENT == t.onSecured(1, SC_PEER_A, port));
+    TEST_ASSERT_EQUAL(1, port.calls.size());
+    TEST_ASSERT_EQUAL_UINT16(1, port.calls[0]);
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(1, port)); // sent: never twice on a link
+    TEST_ASSERT_FALSE(t.onConfirmed(2, rec));
+    TEST_ASSERT_FALSE(t.ledger().contains(SC_PEER_A));
+    TEST_ASSERT_TRUE(t.onConfirmed(1, rec));
+    TEST_ASSERT_FALSE(t.onConfirmed(1, rec));
+    ServiceChangedLedger stored;
+    stored.load(rec, sizeof(rec), SC_HASH);
+    TEST_ASSERT_TRUE(stored.contains(SC_PEER_A));
+    t.onDisconnected(1);
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onSecured(3, SC_PEER_A, port)); // told already
+    TEST_ASSERT_EQUAL(1, port.calls.size());
+    // A reboot with the stored record tells nobody again; another table tells everyone.
+    ServiceChangedTracker booted;
+    booted.begin(SC_HASH, rec, sizeof(rec));
+    TEST_ASSERT_TRUE(ScOutcome::NONE == booted.onSecured(4, SC_PEER_A, port));
+    ServiceChangedTracker upgraded;
+    upgraded.begin(SC_HASH + 1, rec, sizeof(rec));
+    TEST_ASSERT_TRUE(ScOutcome::SENT == upgraded.onSecured(5, SC_PEER_A, port));
+    TEST_ASSERT_EQUAL(2, port.calls.size());
+}
+
+void test_sc_link_lost_before_the_confirm_is_told_again_on_the_next_link(void)
+{
+    ServiceChangedTracker t;
+    t.begin(SC_HASH, nullptr, 0);
+    FakeScPort port;
+    uint8_t rec[SC_FILE_BYTES];
+    TEST_ASSERT_TRUE(ScOutcome::SENT == t.onSecured(1, SC_PEER_A, port));
+    t.onDisconnected(1);
+    TEST_ASSERT_FALSE(t.onConfirmed(1, rec));
+    TEST_ASSERT_TRUE(ScOutcome::SENT == t.onSecured(1, SC_PEER_A, port));
+    TEST_ASSERT_EQUAL(2, port.calls.size());
+}
+
+void test_sc_unbonded_link_sends_nothing_and_a_new_bond_is_recorded_without_one(void)
+{
+    ServiceChangedTracker t;
+    t.begin(SC_HASH, nullptr, 0);
+    FakeScPort port;
+    uint8_t rec[SC_FILE_BYTES];
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onSecured(1, nullptr, port));
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(1, port));
+    TEST_ASSERT_TRUE(t.onNewBond(SC_PEER_B, rec));
+    TEST_ASSERT_TRUE(t.ledger().contains(SC_PEER_B));
+    TEST_ASSERT_FALSE(t.onNewBond(SC_PEER_B, rec)); // no second write for a known peer
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onSecured(2, SC_PEER_B, port));
+    TEST_ASSERT_TRUE(port.calls.empty());
+}
+
+void test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap(void)
+{
+    ServiceChangedTracker t;
+    t.begin(SC_HASH, nullptr, 0);
+    FakeScPort port;
+    uint8_t rec[SC_FILE_BYTES];
+    port.results = {SC_ERR_INVALID_STATE, SC_ERR_BUSY};
+    TEST_ASSERT_TRUE(ScOutcome::RETRY == t.onSecured(1, SC_PEER_A, port));
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(2, port)); // another link's event
+    TEST_ASSERT_TRUE(ScOutcome::RETRY == t.onLinkEvent(1, port));
+    TEST_ASSERT_TRUE(ScOutcome::SENT == t.onLinkEvent(1, port));
+    TEST_ASSERT_TRUE(t.onConfirmed(1, rec));
+
+    // Indications off at the peer: SC_MAX_ATTEMPTS calls, then nothing, and nothing recorded.
+    ServiceChangedTracker off;
+    off.begin(SC_HASH, nullptr, 0);
+    FakeScPort refused;
+    for (int i = 0; i < 20; i++)
+        refused.results.push_back(SC_ERR_SYS_ATTR_MISSING);
+    ScOutcome last = off.onSecured(1, SC_PEER_A, refused);
+    for (int i = 0; i < 20; i++) {
+        const ScOutcome o = off.onLinkEvent(1, refused);
+        if (o != ScOutcome::NONE)
+            last = o;
+    }
+    TEST_ASSERT_TRUE(ScOutcome::GAVE_UP == last);
+    TEST_ASSERT_EQUAL(SC_MAX_ATTEMPTS, refused.calls.size());
+    TEST_ASSERT_EQUAL_HEX32(SC_ERR_SYS_ATTR_MISSING, off.lastError());
+    TEST_ASSERT_FALSE(off.onConfirmed(1, rec));
+    TEST_ASSERT_FALSE(off.ledger().contains(SC_PEER_A));
+
+    // Any other error ends the link's tries at once.
+    ServiceChangedTracker fatal;
+    fatal.begin(SC_HASH, nullptr, 0);
+    FakeScPort other;
+    other.results = {0x3002};
+    TEST_ASSERT_TRUE(ScOutcome::GAVE_UP == fatal.onSecured(1, SC_PEER_A, other));
+    TEST_ASSERT_TRUE(ScOutcome::NONE == fatal.onLinkEvent(1, other));
+    TEST_ASSERT_EQUAL(1, other.calls.size());
+}
 #endif // KYNOPLAN_GATT_TESTS
 
 #if !defined(KYNOPLAN_GNSS_STREAM)
@@ -852,6 +1045,13 @@ void setup()
     RUN_TEST(test_authorization_status_carries_the_node_number);
     RUN_TEST(test_kprx_below_mtu_236_or_without_kptx_is_dropped_and_latches_nothing);
     RUN_TEST(test_kprx_over_233_bytes_is_malformed_on_kptx);
+    RUN_TEST(test_sc_hash_step_is_fnv1a_and_order_sensitive);
+    RUN_TEST(test_sc_record_round_trips_and_anything_else_reads_as_empty);
+    RUN_TEST(test_sc_full_ledger_evicts_the_oldest_and_never_duplicates);
+    RUN_TEST(test_sc_indicated_once_per_bonded_peer_and_recorded_only_on_its_confirm);
+    RUN_TEST(test_sc_link_lost_before_the_confirm_is_told_again_on_the_next_link);
+    RUN_TEST(test_sc_unbonded_link_sends_nothing_and_a_new_bond_is_recorded_without_one);
+    RUN_TEST(test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap);
 #endif
 #if defined(KYNOPLAN_GATT_TESTS)
     const int result = UNITY_END();

@@ -225,6 +225,7 @@ void onDisconnect(uint16_t conn_handle, uint8_t reason)
 static uint16_t kynoplanConnHandle = BLE_CONN_HANDLE_INVALID;
 static void onKynoplanBleEvent(ble_evt_t *evt)
 {
+    kynoplanGattOnBleEvent(evt);
     const ble_gap_evt_t &gap = evt->evt.gap_evt;
     if (evt->header.evt_id == BLE_GAP_EVT_CONNECTED && gap.params.connected.role == BLE_GAP_ROLE_PERIPH) {
         kynoplanConnHandle = gap.conn_handle;
@@ -515,6 +516,7 @@ void NRF52Bluetooth::setup()
     setupMeshService();
 #if defined(KYNOPLAN_GNSS_STREAM)
     kynoplanGattBegin(meshBleService); // not advertised; logs its own failure
+    kynoplanServiceChangedBegin();
 #endif
     // Setup the advertising packet(s)
     LOG_INFO("Set up the advertising payload(s)");
