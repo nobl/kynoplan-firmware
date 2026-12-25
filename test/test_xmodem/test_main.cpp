@@ -14,7 +14,8 @@
 // deliberate fix has to update it consciously. CAN while idle was the other; it now removes nothing.
 //
 // Last group: under KYNOPLAN_GNSS_STREAM (coverage-kynoplan envs) the BLE bond store under /adafruit/ is refused for
-// GET and PUT, after path normalisation; unflagged (coverage) the same paths stay valid, as upstream has them.
+// GET and PUT, after path normalisation, and so is the Service Changed record /prefs/kynoplan_sc.bin; unflagged
+// (coverage) the same paths stay valid, as upstream has them.
 #include "TestUtil.h"
 #include "xmodem.h"
 #include <unity.h>
@@ -767,6 +768,28 @@ void test_xmodem_kynoplan_long_ordinary_names_transfer(void)
     FSCom.remove(name.c_str());
 }
 
+void test_xmodem_kynoplan_service_changed_record_get_and_put_are_naked(void)
+{
+    // /prefs/kynoplan_sc.bin lists the bonded phones' identity addresses (who is paired) and decides who is told of a
+    // new attribute table: no client may read or replace it, under any spelling. The file exists, so a NAK is a refusal.
+    const char *path = "/prefs/kynoplan_sc.bin";
+    uint8_t rec[24];
+    fillPattern(rec, sizeof(rec), 31);
+    FSCom.mkdir("/prefs");
+    writeAll(path, rec, sizeof(rec));
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_STX, "/PREFS//./kynoplan_sc.bin"));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    TEST_ASSERT_EQUAL_UINT16(0, xm->getForPhone().buffer.size);
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, path));
+    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
+    xm->handlePacket(makeControl(meshtastic_XModem_Control_CAN));
+    TEST_ASSERT_FALSE(xm->isBusy());
+    uint8_t readBack[32];
+    TEST_ASSERT_EQUAL_size_t(sizeof(rec), readAll(path, readBack, sizeof(readBack)));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(rec, readBack, sizeof(rec));
+    FSCom.remove(path);
+}
+
 #else // !KYNOPLAN_GNSS_STREAM
 
 void test_xmodem_bond_store_paths_allowed_unflagged(void)
@@ -868,6 +891,7 @@ void setup()
     RUN_TEST(test_xmodem_kynoplan_bond_store_refused_after_normalisation);
     RUN_TEST(test_xmodem_kynoplan_ordinary_paths_still_transfer);
     RUN_TEST(test_xmodem_kynoplan_long_ordinary_names_transfer);
+    RUN_TEST(test_xmodem_kynoplan_service_changed_record_get_and_put_are_naked);
 #else
     RUN_TEST(test_xmodem_bond_store_paths_allowed_unflagged);
 #endif

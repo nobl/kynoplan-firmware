@@ -38,10 +38,12 @@
 // CCCDs not restored yet), and a damaged or foreign record means "tell everyone again", never "tell nobody".
 // Regressions guarded: an indication on every link or none after a table change; a peer recorded at queue time (a
 // link lost before the confirm would leave its cache stale for good); a new bond indicated or written twice; an
-// unbounded retry loop or a retry on another link's events; a corrupt, short, overfull or other-table record taken
-// as valid; a full ledger growing or dropping the newest peer; the hash insensitive to attribute order.
-// Hardware-only: the table walk, the CCCD restore order, the confirm event and the file write (ServiceChanged.h is
-// the logic, KynoPlanGatt.cpp the glue).
+// unbounded retry loop, a retry on another link's events or on events that cannot clear a refusal (attempts spent on
+// HVN_TX_COMPLETE); a Service Changed CCCD write not recognised (Bluefruit would never store it with the bond); a
+// corrupt, short, overfull or other-table record taken as valid; a full ledger growing or dropping the newest peer;
+// the hash insensitive to attribute order.
+// Hardware-only: the table walk (UUIDs, permissions, declaration values), the CCCD restore order, saveCccd(), the
+// confirm event and the file write (ServiceChanged.h is the logic, KynoPlanGatt.cpp the glue).
 //
 // Regressions guarded: a frame on the other path answered, processed, or answered on its own path; the latch set by a
 // malformed frame or not set by the first decodable one; a secure envelope's ERROR_TRANSPORT counted as an envelope
@@ -960,6 +962,23 @@ void test_sc_unbonded_link_sends_nothing_and_a_new_bond_is_recorded_without_one(
     TEST_ASSERT_TRUE(port.calls.empty());
 }
 
+// Only an event that can clear a refusal spends an attempt: the end of an MTU exchange or a write to the Service
+// Changed CCCD (which the glue also stores with the bond). HVN_TX_COMPLETE (0x57) and other writes do not.
+void test_sc_retry_points_and_cccd_write_are_only_the_events_that_can_clear_a_refusal(void)
+{
+    const uint16_t cccd = 0x000E;
+    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_EXCHANGE_MTU_REQUEST, 0, cccd));
+    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_GATTS_WRITE, cccd, cccd));
+    TEST_ASSERT_TRUE(scCccdWrite(SC_EVT_GATTS_WRITE, cccd, cccd));
+    TEST_ASSERT_FALSE(scRetryPoint(SC_EVT_GATTS_WRITE, cccd + 1, cccd));
+    TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_GATTS_WRITE, cccd + 1, cccd));
+    TEST_ASSERT_FALSE(scRetryPoint(0x57, cccd, cccd));
+    TEST_ASSERT_FALSE(scCccdWrite(0x57, cccd, cccd));
+    TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_EXCHANGE_MTU_REQUEST, cccd, cccd));
+    TEST_ASSERT_FALSE(scRetryPoint(SC_EVT_GATTS_WRITE, 0, 0)); // no CCCD found: no write matches
+    TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_GATTS_WRITE, 0, 0));
+}
+
 void test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap(void)
 {
     ServiceChangedTracker t;
@@ -1052,6 +1071,7 @@ void setup()
     RUN_TEST(test_sc_link_lost_before_the_confirm_is_told_again_on_the_next_link);
     RUN_TEST(test_sc_unbonded_link_sends_nothing_and_a_new_bond_is_recorded_without_one);
     RUN_TEST(test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap);
+    RUN_TEST(test_sc_retry_points_and_cccd_write_are_only_the_events_that_can_clear_a_refusal);
 #endif
 #if defined(KYNOPLAN_GATT_TESTS)
     const int result = UNITY_END();

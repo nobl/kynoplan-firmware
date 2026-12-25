@@ -1,9 +1,11 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "EnrollmentStore.h"
+#include "ServiceChanged.h"
 #include "configuration.h"
 #include <ErriezCRC32.h>
 #include <ctype.h>
+#include <initializer_list>
 #include <string.h>
 
 #include "FSCommon.h"
@@ -619,9 +621,11 @@ bool EnrollmentStore::isProtectedPath(const char *path)
     char norm[PROTECTED_PATH_NORM_MAX];
     if (!normalisePath(path, norm))
         return true;
-    // Prefix match so the ".tmp" write copy is covered too.
-    const char *protectedPath = ENROLLMENT_FILE_PATH + 1;
-    return strncmp(norm, protectedPath, strlen(protectedPath)) == 0;
+    // Prefix match so the ".tmp" write copy is covered too; the Service Changed record lists bonded identities.
+    for (const char *p : {ENROLLMENT_FILE_PATH, SC_FILE_PATH})
+        if (strncmp(norm, p + 1, strlen(p + 1)) == 0)
+            return true;
+    return false;
 }
 
 bool EnrollmentStore::isBondStorePath(const char *path)

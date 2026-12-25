@@ -40,6 +40,8 @@
 //  - the file is not reachable by name through XModem or admin delete_file_request (isProtectedPath), including any
 //    spelling with a ".." segment, while every other client path up to delete_file_request's 200 characters is judged
 //    by its name; the PhoneAPI file manifest does not list the bond store;
+//  - the Service Changed record /prefs/kynoplan_sc.bin (bonded identity addresses) is protected the same way, and the
+//    factory reset's rmDir("/prefs") still removes it;
 //  - admin delete_file_request (through isValidFilename) also refuses Bluefruit's BLE bond store /adafruit/ (isBondStorePath)
 //    under every spelling the host filesystem resolves to a real bond file, while /adafruit_notes.bin and /adafruitx/
 //    still delete.
@@ -79,6 +81,7 @@ extern "C" void kpProbeDefaultEnrollmentStorage() __asm__("_ZN8kynoplan24default
 #include "mesh/NodeDB.h"
 #include "modules/AdminModule.h"
 #include "modules/optional/KynoPlanGnss/EnrollmentStore.h"
+#include "modules/optional/KynoPlanGnss/ServiceChanged.h"
 #include "support/AdminModuleTestShim.h"
 #include "xmodem.h"
 #include <ErriezCRC32.h>
@@ -1495,6 +1498,20 @@ void test_protected_path_covers_file_and_tmp(void)
     TEST_ASSERT_FALSE(EnrollmentStore::isProtectedPath(nullptr));
 }
 
+// The Service Changed record (ServiceChanged.h, SC_FILE_PATH) lists the bonded phones' identity addresses: a client
+// must neither read it (who is paired) nor rewrite it (suppress the indication), under any spelling.
+void test_protected_path_covers_the_service_changed_record(void)
+{
+    TEST_ASSERT_TRUE(EnrollmentStore::isProtectedPath(SC_FILE_PATH));
+    TEST_ASSERT_TRUE(EnrollmentStore::isProtectedPath("prefs/kynoplan_sc.bin"));
+    TEST_ASSERT_TRUE(EnrollmentStore::isProtectedPath("/prefs//./KYNOPLAN_SC.BIN"));
+    TEST_ASSERT_TRUE(EnrollmentStore::isProtectedPath("\\PREFS\\.\\kynoplan_sc.bin"));
+    TEST_ASSERT_TRUE(EnrollmentStore::isProtectedPath("//./prefs/kynoplan_sc.bin.tmp"));
+    TEST_ASSERT_FALSE(EnrollmentStore::isProtectedPath("/prefs/kynoplan_sc.bi"));
+    TEST_ASSERT_FALSE(isValidFilename("/Prefs//kynoplan_SC.bin"));
+    TEST_ASSERT_TRUE(isValidFilename("/prefs/kynoplan_s.bin"));
+}
+
 static std::string longPath(const char *prefix, size_t normalisedLen)
 {
     std::string p = prefix;
@@ -1654,6 +1671,25 @@ void test_admin_delete_file_refuses_identity_file(void)
     TEST_ASSERT_TRUE(FSCom.exists("/prefs/kynoplan_gnss.bin.tmp"));
     TEST_ASSERT_FALSE(FSCom.exists("/prefs/unrelated.bin"));
     rmDir("/prefs");
+}
+
+// The Service Changed record: refused to admin delete under every spelling; the factory reset's rmDir("/prefs")
+// (not a client path, no isValidFilename) still removes it.
+void test_admin_delete_file_refuses_the_service_changed_record(void)
+{
+    rmDir("/prefs");
+    FSCom.mkdir("/prefs");
+    channels.initDefaults();
+    AdminModuleTestShim admin;
+    writeFile(SC_FILE_PATH);
+    writeFile("/prefs/unrelated.bin");
+    adminDelete(admin, SC_FILE_PATH);
+    adminDelete(admin, "/PREFS//./kynoplan_sc.bin");
+    adminDelete(admin, "/prefs/unrelated.bin");
+    TEST_ASSERT_TRUE(FSCom.exists(SC_FILE_PATH));
+    TEST_ASSERT_FALSE(FSCom.exists("/prefs/unrelated.bin"));
+    rmDir("/prefs");
+    TEST_ASSERT_FALSE(FSCom.exists(SC_FILE_PATH));
 }
 
 // Bluefruit's bond store (/adafruit/bond_prph, bond_cntr) holds every bonded phone's LTK and IRK. A PIN-paired phone
@@ -2036,11 +2072,13 @@ void setup()
     RUN_TEST(test_read_enrollment_file_needs_positive_evidence_for_missing);
     RUN_TEST(test_wipe_removes_everything_and_failed_wipe_keeps_state);
     RUN_TEST(test_protected_path_covers_file_and_tmp);
+    RUN_TEST(test_protected_path_covers_the_service_changed_record);
     RUN_TEST(test_protected_path_boundaries);
 #ifdef FSCom
     RUN_TEST(test_filesystem_format_rewrites_the_store_from_ram);
     RUN_TEST(test_xmodem_refuses_identity_file);
     RUN_TEST(test_admin_delete_file_refuses_identity_file);
+    RUN_TEST(test_admin_delete_file_refuses_the_service_changed_record);
     RUN_TEST(test_admin_delete_file_refuses_bond_store);
     RUN_TEST(test_file_manifest_hides_the_bond_store);
     RUN_TEST(test_nodedb_factory_reset_wipes_and_latches_enrollment_store);

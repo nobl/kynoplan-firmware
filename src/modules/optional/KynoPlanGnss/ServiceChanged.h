@@ -17,7 +17,7 @@ constexpr uint32_t SC_FILE_MAGIC = 0x3143534b; // "KSC1"
 constexpr size_t SC_FILE_BYTES = 4 + 4 + 1 + SC_LEDGER_PEERS * SC_PEER_BYTES;
 constexpr const char *SC_FILE_PATH = "/prefs/kynoplan_sc.bin"; // a factory reset removes it with /prefs
 constexpr uint8_t SC_MAX_ATTEMPTS = 8;                         // per link: the stack refuses while an MTU exchange runs
-// Bump for a change the UUID walk cannot see (properties or permissions only).
+// Bump for a change the table walk cannot see (UUIDs, permissions and declaration values are hashed).
 constexpr uint8_t GATT_LAYOUT_REV = 1;
 constexpr uint32_t SC_HASH_SEED = 2166136261u;
 
@@ -25,6 +25,20 @@ constexpr uint32_t SC_HASH_SEED = 2166136261u;
 constexpr uint32_t SC_ERR_INVALID_STATE = 0x8; // also: the peer has not enabled the indication
 constexpr uint32_t SC_ERR_BUSY = 0x11;
 constexpr uint32_t SC_ERR_SYS_ATTR_MISSING = 0x3401;
+constexpr uint16_t SC_EVT_GATTS_WRITE = 0x50; // BLE_GATTS_EVT_WRITE
+constexpr uint16_t SC_EVT_EXCHANGE_MTU_REQUEST = 0x55;
+
+// A write to the Service Changed CCCD: Bluefruit does not store it with the bond, the glue does.
+constexpr bool scCccdWrite(uint16_t evtId, uint16_t writeHandle, uint16_t scCccdHandle)
+{
+    return evtId == SC_EVT_GATTS_WRITE && scCccdHandle != 0 && writeHandle == scCccdHandle;
+}
+
+// The events after which a refused indication can go out: the MTU exchange ended, or the peer enabled indications.
+constexpr bool scRetryPoint(uint16_t evtId, uint16_t writeHandle, uint16_t scCccdHandle)
+{
+    return evtId == SC_EVT_EXCHANGE_MTU_REQUEST || scCccdWrite(evtId, writeHandle, scCccdHandle);
+}
 
 inline uint32_t scHashStep(uint32_t h, const uint8_t *p, size_t n) // FNV-1a
 {
