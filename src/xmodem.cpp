@@ -49,43 +49,15 @@
  **********************************************************************************************************************/
 
 #include "xmodem.h"
+#include "NodeDB.h"
 #include "SPILock.h"
 #include <cstring>
-#if defined(KYNOPLAN_GNSS_STREAM)
-#include "modules/optional/KynoPlanGnss/EnrollmentStore.h"
-#endif
 
 #ifdef FSCom
 
 XModemAdapter xModem;
 
 XModemAdapter::XModemAdapter() {}
-
-bool XModemAdapter::isValidFilename(const char *name)
-{
-    if (!name || name[0] == '\0')
-        return false;
-#if defined(KYNOPLAN_GNSS_STREAM)
-    // Neither the enhanced-GNSS identity key file nor the BLE bond store may be read or written over file transfer.
-    if (kynoplan::EnrollmentStore::isProtectedPath(name) || kynoplan::EnrollmentStore::isBondStorePath(name))
-        return false;
-#endif
-    const bool driveLetter = (name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z');
-    if (driveLetter && name[1] == ':')
-        return false;
-    // Reject any ".." path component. Absolute paths and subdirectories are fine; they stay within
-    // the filesystem root, so only traversal out of it needs blocking.
-    for (const char *seg = name; *seg;) {
-        const char *slash = strpbrk(seg, "/\\");
-        const size_t len = slash ? (size_t)(slash - seg) : strlen(seg);
-        if (len == 2 && seg[0] == '.' && seg[1] == '.')
-            return false;
-        if (!slash)
-            break;
-        seg = slash + 1;
-    }
-    return true;
-}
 
 /**
  * Calculates the CRC-16 CCITT checksum of the given buffer.
@@ -174,20 +146,25 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
             }
         }
         if ((xmodemPacket.seq == 0) && !isReceiving && !isTransmitting) {
-            // NULL packet has the destination filename
-            strncpy(filename, (const char *)xmodemPacket.buffer.bytes, sizeof(filename) - 1);
-            filename[sizeof(filename) - 1] = '\0';
+            // NULL packet has the destination filename. Checked before it replaces filename, which a later CAN removes.
+            char requested[sizeof(filename)];
+            strncpy(requested, (const char *)xmodemPacket.buffer.bytes, sizeof(requested) - 1);
+            requested[sizeof(requested) - 1] = '\0';
 
             // The filename is attacker-controlled; refuse a ".." that could write/read/delete
             // outside the filesystem root (real host paths on the posix daemon).
-            if (!isValidFilename(filename)) {
+            if (!isValidFilename(requested)) {
                 LOG_WARN("XModem: rejecting unsafe filename");
-#if defined(KYNOPLAN_GNSS_STREAM)
-                filename[0] = '\0'; // a following CAN must not remove the refused path
-#endif
                 sendControl(meshtastic_XModem_Control_NAK);
                 break;
             }
+            // Managed mode refuses local config changes, and a write could replace /prefs outright.
+            if (xmodemPacket.control == meshtastic_XModem_Control_SOH && config.security.is_managed) {
+                LOG_WARN("XModem: refusing a file write while managed");
+                sendControl(meshtastic_XModem_Control_NAK);
+                break;
+            }
+            memcpy(filename, requested, sizeof(filename));
 
             if (xmodemPacket.control == meshtastic_XModem_Control_SOH) { // Receive this file and put to Flash
                 // FILE_O_WRITE on Adafruit_LittleFS is append, not truncate - remove first.
@@ -277,13 +254,13 @@ void XModemAdapter::handlePacket(meshtastic_XModem xmodemPacket)
         isReceiving = false;
         break;
     case meshtastic_XModem_Control_CAN:
-        // Cancel transmission and remove file
+        // Cancel: remove the partial file of the receive in progress. Otherwise filename names a finished or outgoing file.
         sendControl(meshtastic_XModem_Control_ACK);
         spiLock->lock();
         file.flush();
         file.close();
-
-        FSCom.remove(filename);
+        if (isReceiving)
+            FSCom.remove(filename);
         spiLock->unlock();
         isReceiving = false;
         break;

@@ -35,7 +35,7 @@
 //    (GPREGRET2 on the device) before its first filesystem operation; a load() that finds it deletes the file first and,
 //    while that delete fails, loads nothing and fails closed (READ_ERROR), keeping the flag; the first delete that holds
 //    clears it. A power cycle clears it too (the residual: with a persistent fault the old identity loads again);
-//  - after NodeDB::saveToDisk() formats the filesystem (onFilesystemFormatted()), the next tick() writes the RAM
+//  - after NodeDB::formatAndResave() formats the filesystem (onFilesystemFormatted()), the next tick() writes the RAM
 //    identity and slots back, a bounded number of times, never over a latched factory reset;
 //  - the file is not reachable by name through XModem or admin delete_file_request (isProtectedPath), including any
 //    spelling with a ".." segment, while every other client path up to delete_file_request's 200 characters is judged
@@ -74,6 +74,7 @@ extern "C" void kpProbeDefaultEnrollmentStorage() __asm__("_ZN8kynoplan24default
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "SPILock.h"
+#include "UptimeClock.h"
 #include "mesh/Channels.h"
 #include "mesh/NodeDB.h"
 #include "modules/AdminModule.h"
@@ -83,10 +84,13 @@ extern "C" void kpProbeDefaultEnrollmentStorage() __asm__("_ZN8kynoplan24default
 #include <ErriezCRC32.h>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdint.h>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unity.h>
 #include <vector>
 
@@ -361,6 +365,7 @@ void tearDown(void)
     factoryResetFixtureDown(); // also after a failed assertion
     bondFixtureDown();
 #endif
+    Time::useRealClock();
     // The factory-reset latch is process-wide (it lasts until reboot on a device); later cases need a fresh one.
     EnrollmentStore::setFactoryResetTarget(nullptr);
     EnrollmentStore::clearFactoryResetLatchForTest();
@@ -1602,10 +1607,10 @@ void test_filesystem_format_rewrites_the_store_from_ram(void)
 // key file under every spelling (SPEC 6.1), while ordinary files stay transferable.
 void test_xmodem_refuses_identity_file(void)
 {
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/prefs/kynoplan_gnss.bin"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/prefs/kynoplan_gnss.bin.tmp"));
-    TEST_ASSERT_FALSE(XModemAdapter::isValidFilename("/prefs//./KYNOPLAN_GNSS.BIN"));
-    TEST_ASSERT_TRUE(XModemAdapter::isValidFilename("/prefs/config.proto"));
+    TEST_ASSERT_FALSE(isValidFilename("/prefs/kynoplan_gnss.bin"));
+    TEST_ASSERT_FALSE(isValidFilename("/prefs/kynoplan_gnss.bin.tmp"));
+    TEST_ASSERT_FALSE(isValidFilename("/prefs//./KYNOPLAN_GNSS.BIN"));
+    TEST_ASSERT_TRUE(isValidFilename("/prefs/config.proto"));
 }
 
 static void writeFile(const char *path)
@@ -1808,6 +1813,75 @@ void test_nodedb_factory_reset_wipes_and_latches_enrollment_store(void)
     TEST_ASSERT_FALSE(FSCom.exists(ENROLLMENT_FILE_PATH));
 }
 
+// Child side of the formatAndResave() case. On portduino recordCriticalError() exits(2) for flash corruption, which
+// formatAndResave() records on both paths taken here, so the call runs in a forked child and the store's tick runs at its exit.
+static EnrollmentStore *formatStore = nullptr;
+
+static void tickAtFormatExit()
+{
+    if (FSCom.exists(ENROLLMENT_FILE_PATH))
+        _exit(43); // the file was there before the tick
+    formatStore->tick();
+    _exit(FSCom.exists(ENROLLMENT_FILE_PATH) ? 40 : 41);
+}
+
+static int formatAndResaveInChild()
+{
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    TEST_ASSERT_NOT_EQUAL(-1, pid);
+    if (pid == 0) {
+        atexit(tickAtFormatExit);
+        nodeDB->formatAndResave();
+        _exit(42); // returned without recording the critical error
+    }
+    int status = 0;
+    TEST_ASSERT_EQUAL(pid, waitpid(pid, &status, 0));
+    TEST_ASSERT_TRUE_MESSAGE(WIFEXITED(status), "the child did not exit");
+    return WEXITSTATUS(status);
+}
+
+// NodeDB::formatAndResave() is the one format path for both saveToDisk() and the nRF52 loop-time LittleFS repair
+// (repairLittleFSIfCorrupt). Its format takes the identity file, so it must tell the store (onFilesystemFormatted) and
+// the next tick writes RAM back. A refused format (backoff after the first one) must not count as a format: the file,
+// removed by hand, stays gone. Exit codes from the child: 40 file rewritten, 41 not rewritten, 43 format left the
+// file, 42 no critical error. Kills a missing hook in formatAndResave() and a hook that runs without a format.
+void test_nodedb_format_and_resave_rewrites_the_store(void)
+{
+    rmDir("/prefs");
+    messagesFileExisted = FSCom.exists(MESSAGES_FILE);
+    savedNodeDB = nodeDB;
+    nodeDB = new NodeDB();
+    factoryResetFixtureUp = true;
+    // Clear the format backoff that an earlier case's fsFormat() armed.
+    Time::setTestMillis(fsLastFormatMs() + FS_FORMAT_BACKOFF_MS + 1000);
+    TEST_ASSERT_EQUAL(NodeDB::FormatBlock::NONE, nodeDB->formatBlock());
+
+    EnrollmentStore st; // default storage: the real file on the portduino FS
+    TEST_ASSERT_EQUAL(LoadStatus::MISSING, st.load());
+    setIdentityOn(st);
+    TEST_ASSERT_EQUAL(EnrollResult::OK, st.addSlot(makeSlot(1, "one"), false));
+    TEST_ASSERT_TRUE(FSCom.exists(ENROLLMENT_FILE_PATH));
+    formatStore = &st;
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(40, formatAndResaveInChild(), "the tick after formatAndResave() wrote the store back");
+    {
+        EnrollmentStore after;
+        TEST_ASSERT_EQUAL(LoadStatus::OK, after.load());
+        expectOriginalIdentity(after, "the identity after formatAndResave()");
+        TEST_ASSERT_EQUAL(1, after.slotsUsed());
+    }
+
+    // Inside the backoff the format is refused: nothing was formatted, so the tick writes nothing.
+    fsNoteFormat();
+    TEST_ASSERT_EQUAL(NodeDB::FormatBlock::RECENT_FORMAT, nodeDB->formatBlock());
+    TEST_ASSERT_TRUE(FSCom.remove(ENROLLMENT_FILE_PATH));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(41, formatAndResaveInChild(), "a refused format counted as a format");
+    formatStore = nullptr;
+    Time::useRealClock();
+}
+
 // Real filesystem path: AtomicFileStorage over FSCom and spiLock on the portduino FS, the same code the device runs.
 void test_real_fs_roundtrip_size_and_factory_reset_removal(void)
 {
@@ -1970,6 +2044,7 @@ void setup()
     RUN_TEST(test_admin_delete_file_refuses_bond_store);
     RUN_TEST(test_file_manifest_hides_the_bond_store);
     RUN_TEST(test_nodedb_factory_reset_wipes_and_latches_enrollment_store);
+    RUN_TEST(test_nodedb_format_and_resave_rewrites_the_store);
     RUN_TEST(test_real_fs_roundtrip_size_and_factory_reset_removal);
     RUN_TEST(test_real_fs_factory_reset_during_write_leaves_no_file);
     RUN_TEST(test_real_fs_stale_tmp_and_truncated_file);
