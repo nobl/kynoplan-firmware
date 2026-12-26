@@ -1683,8 +1683,9 @@ void test_admin_delete_file_refuses_the_service_changed_record(void)
     AdminModuleTestShim admin;
     writeFile(SC_FILE_PATH);
     writeFile("/prefs/unrelated.bin");
+    TEST_ASSERT_TRUE(FSCom.exists("/prefs//./kynoplan_sc.bin")); // the spelling reaches the real file here
+    adminDelete(admin, "/prefs//./kynoplan_sc.bin");
     adminDelete(admin, SC_FILE_PATH);
-    adminDelete(admin, "/PREFS//./kynoplan_sc.bin");
     adminDelete(admin, "/prefs/unrelated.bin");
     TEST_ASSERT_TRUE(FSCom.exists(SC_FILE_PATH));
     TEST_ASSERT_FALSE(FSCom.exists("/prefs/unrelated.bin"));

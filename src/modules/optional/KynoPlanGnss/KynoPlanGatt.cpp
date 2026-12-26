@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM) && defined(ARCH_NRF52)
 
+#include "BondCccdFile.h"
 #include "FSCommon.h"
 #include "GattCarrier.h"
 #include "KynoPlanGatt.h"
@@ -9,6 +10,7 @@
 #include "SPILock.h"
 #include "ServiceChanged.h"
 #include <atomic>
+#include <utility/bonding.h>
 
 namespace
 {
@@ -61,6 +63,8 @@ static_assert(kynoplan::SC_ERR_INVALID_STATE == NRF_ERROR_INVALID_STATE && kynop
                   kynoplan::SC_ERR_SYS_ATTR_MISSING == BLE_ERROR_GATTS_SYS_ATTR_MISSING,
               "SoftDevice codes");
 static_assert(kynoplan::SC_EVT_GATTS_WRITE == BLE_GATTS_EVT_WRITE &&
+                  kynoplan::SC_EVT_RW_AUTHORIZE_REQUEST == BLE_GATTS_EVT_RW_AUTHORIZE_REQUEST &&
+                  kynoplan::SC_EVT_HVC == BLE_GATTS_EVT_HVC &&
                   kynoplan::SC_EVT_EXCHANGE_MTU_REQUEST == BLE_GATTS_EVT_EXCHANGE_MTU_REQUEST,
               "SoftDevice events");
 kynoplan::ServiceChangedTracker scTracker;
@@ -92,6 +96,7 @@ void logSc(uint32_t outcome, uint32_t err)
 {
     const char *what = outcome == (uint32_t)kynoplan::ScOutcome::SENT      ? "sent"
                        : outcome == (uint32_t)kynoplan::ScOutcome::GAVE_UP ? "not sent"
+                       : outcome == (uint32_t)kynoplan::ScOutcome::REFUSED ? "refused, retrying"
                                                                            : "confirmed";
     LOG_INFO("KynoPlan GNSS: Service Changed %s (0x%x)", what, (unsigned)err);
 }
@@ -243,18 +248,54 @@ void kynoplanGattOnBleEvent(ble_evt_t *evt)
         return;
     default: {
         const uint16_t id = evt->header.evt_id;
-        const uint16_t wr = id == BLE_GATTS_EVT_WRITE ? evt->evt.gatts_evt.params.write.handle : 0;
-        if (!kynoplan::scRetryPoint(id, wr, scCccd))
+        if (!kynoplan::scRetryPoint(id))
             return;
+        const uint16_t wr = id == BLE_GATTS_EVT_WRITE ? evt->evt.gatts_evt.params.write.handle : 0;
+        const bool scWrite = kynoplan::scCccdWrite(id, wr, scCccd);
         BLEConnection *c = Bluefruit.Connection(conn);
-        if (kynoplan::scCccdWrite(id, wr, scCccd) && c && c->bonded())
-            c->saveCccd(); // as BLEGatt does for its own CCCDs: compared, then written on the callback task
-        out = scTracker.onLinkEvent(conn, scPort);
+        if (scWrite && c && c->secured() && c->bonded())
+            c->saveCccd(); // as BLEGatt does for its own CCCDs; the file work runs on the callback task
+        out = scTracker.onLinkEvent(conn, scPort, scWrite);
         break;
     }
     }
-    if (out == kynoplan::ScOutcome::SENT || out == kynoplan::ScOutcome::GAVE_UP)
+    if (out == kynoplan::ScOutcome::SENT || out == kynoplan::ScOutcome::REFUSED || out == kynoplan::ScOutcome::GAVE_UP)
         ada_callback(NULL, 0, logSc, (uint32_t)out, scTracker.lastError());
+}
+
+// Bluefruit's CCCD save, corrected (BondCccdFile.h); callback task, as the original. Never creates a bond file.
+static void kpSaveCccdDfr(uint8_t role, uint16_t connHandle, const ble_gap_addr_t *id)
+{
+    uint8_t blob[0xFF];
+    uint16_t len = sizeof(blob);
+    if (sd_ble_gatts_sys_attr_get(connHandle, blob, &len,
+                                  BLE_GATTS_SYS_ATTR_FLAG_SYS_SRVCS | BLE_GATTS_SYS_ATTR_FLAG_USR_SRVCS) != NRF_SUCCESS)
+        return;
+    char name[40];
+    const uint8_t *m = id->addr;
+    snprintf(name, sizeof(name), role == BLE_GAP_ROLE_PERIPH ? BOND_FNAME_PRPH : BOND_FNAME_CNTR, m[0], m[1], m[2], m[3], m[4],
+             m[5]);
+    kynoplan::BondCccdSave r = kynoplan::BondCccdSave::REFUSED;
+    {
+        concurrency::LockGuard guard(spiLock);
+        if (InternalFS.exists(name)) {
+            Adafruit_LittleFS_Namespace::File f(name, Adafruit_LittleFS_Namespace::FILE_O_WRITE, InternalFS);
+            if (f) {
+                r = kynoplan::bondCccdRewrite(f, sizeof(bond_keys_t), blob, len);
+                f.close();
+            }
+        }
+    }
+    if (r == kynoplan::BondCccdSave::REFUSED)
+        LOG_WARN("KynoPlan GNSS: bond CCCDs not stored");
+}
+
+// Every bond_save_cccd() call, BLEGatt's included: the X1 env links with -Wl,--wrap on its mangled name.
+bool kpWrapBondSaveCccd(uint8_t role, uint16_t connHandle,
+                        const ble_gap_addr_t *id) __asm__("__wrap__Z14bond_save_cccdhtPK14ble_gap_addr_t") __attribute__((used));
+bool kpWrapBondSaveCccd(uint8_t role, uint16_t connHandle, const ble_gap_addr_t *id)
+{
+    return ada_callback(id, sizeof(*id), kpSaveCccdDfr, role, connHandle, id);
 }
 
 #endif

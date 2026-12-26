@@ -38,12 +38,17 @@
 // CCCDs not restored yet), and a damaged or foreign record means "tell everyone again", never "tell nobody".
 // Regressions guarded: an indication on every link or none after a table change; a peer recorded at queue time (a
 // link lost before the confirm would leave its cache stale for good); a new bond indicated or written twice; an
-// unbounded retry loop, a retry on another link's events or on events that cannot clear a refusal (attempts spent on
-// HVN_TX_COMPLETE); a Service Changed CCCD write not recognised (Bluefruit would never store it with the bond); a
-// corrupt, short, overfull or other-table record taken as valid; a full ledger growing or dropping the newest peer;
-// the hash insensitive to attribute order.
-// Hardware-only: the table walk (UUIDs, permissions, declaration values), the CCCD restore order, saveCccd(), the
-// confirm event and the file write (ServiceChanged.h is the logic, KynoPlanGatt.cpp the glue).
+// unbounded retry loop, a retry on another link's events or at notification rate (HVN_TX_COMPLETE), none on the
+// peer's next request; a link spent before the peer enabled indications never sending; a Service Changed CCCD write not
+// recognised (Bluefruit would never store it with the bond); a corrupt, short, overfull or other-table record taken as valid; a
+// full ledger growing or dropping the newest peer; the hash insensitive to attribute order. Bluefruit's bond_save_cccd_dfr()
+// writes a CCCD blob of a new length one byte too far (the length read moves the position), so every later load fails and the
+// Service Changed CCCD is never restored. bondCccdRewrite() (BondCccdFile.h, linked in its place by -Wl,--wrap) must repair such
+// a file and write blobs of any length so that Bluefruit's loader reads them, never touch the key and name fields, skip an
+// unchanged blob and refuse a file whose fields do not parse. Regressions guarded: the misplaced field kept, a tail left behind a
+// shorter blob, the keys or name rewritten, a write for an unchanged blob, a write into an unparseable file. Hardware-only: the
+// table walk (UUIDs, permissions, declaration values), the CCCD restore order, saveCccd(), the confirm event and the file write
+// (ServiceChanged.h is the logic, KynoPlanGatt.cpp the glue).
 //
 // Regressions guarded: a frame on the other path answered, processed, or answered on its own path; the latch set by a
 // malformed frame or not set by the first decodable one; a secure envelope's ERROR_TRANSPORT counted as an envelope
@@ -71,6 +76,7 @@ extern "C" void kpProbeGattWrite() __asm__("_Z23kynoplanGnssOnGattWritePKhmtb") 
 #include "GpioLogic.h"
 #include "PhoneAPI.h"
 #include "gps/GPS.h"
+#include "modules/optional/KynoPlanGnss/BondCccdFile.h"
 #include "modules/optional/KynoPlanGnss/GattCarrier.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssModule.h"
 #include "modules/optional/KynoPlanGnss/ServiceChanged.h"
@@ -962,21 +968,22 @@ void test_sc_unbonded_link_sends_nothing_and_a_new_bond_is_recorded_without_one(
     TEST_ASSERT_TRUE(port.calls.empty());
 }
 
-// Only an event that can clear a refusal spends an attempt: the end of an MTU exchange or a write to the Service
-// Changed CCCD (which the glue also stores with the bond). HVN_TX_COMPLETE (0x57) and other writes do not.
-void test_sc_retry_points_and_cccd_write_are_only_the_events_that_can_clear_a_refusal(void)
+// A retry point is the peer's next request or confirmation or the end of the MTU exchange, never a notification-rate
+// event; only a write to the Service Changed CCCD itself is one the glue also stores with the bond.
+void test_sc_retry_points_are_requests_confirmations_and_mtu_never_notifications(void)
 {
+    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_GATTS_WRITE));
+    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_RW_AUTHORIZE_REQUEST));
+    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_HVC));
+    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_EXCHANGE_MTU_REQUEST));
+    TEST_ASSERT_FALSE(scRetryPoint(0x57)); // BLE_GATTS_EVT_HVN_TX_COMPLETE
+    TEST_ASSERT_FALSE(scRetryPoint(0x54)); // SC_CONFIRM, handled on its own
+    TEST_ASSERT_FALSE(scRetryPoint(0x56)); // GATTS timeout
     const uint16_t cccd = 0x000E;
-    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_EXCHANGE_MTU_REQUEST, 0, cccd));
-    TEST_ASSERT_TRUE(scRetryPoint(SC_EVT_GATTS_WRITE, cccd, cccd));
     TEST_ASSERT_TRUE(scCccdWrite(SC_EVT_GATTS_WRITE, cccd, cccd));
-    TEST_ASSERT_FALSE(scRetryPoint(SC_EVT_GATTS_WRITE, cccd + 1, cccd));
     TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_GATTS_WRITE, cccd + 1, cccd));
-    TEST_ASSERT_FALSE(scRetryPoint(0x57, cccd, cccd));
-    TEST_ASSERT_FALSE(scCccdWrite(0x57, cccd, cccd));
-    TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_EXCHANGE_MTU_REQUEST, cccd, cccd));
-    TEST_ASSERT_FALSE(scRetryPoint(SC_EVT_GATTS_WRITE, 0, 0)); // no CCCD found: no write matches
-    TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_GATTS_WRITE, 0, 0));
+    TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_RW_AUTHORIZE_REQUEST, cccd, cccd));
+    TEST_ASSERT_FALSE(scCccdWrite(SC_EVT_GATTS_WRITE, 0, 0)); // no CCCD found: no write matches
 }
 
 void test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap(void)
@@ -986,8 +993,8 @@ void test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap(void)
     FakeScPort port;
     uint8_t rec[SC_FILE_BYTES];
     port.results = {SC_ERR_INVALID_STATE, SC_ERR_BUSY};
-    TEST_ASSERT_TRUE(ScOutcome::RETRY == t.onSecured(1, SC_PEER_A, port));
-    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(2, port)); // another link's event
+    TEST_ASSERT_TRUE(ScOutcome::REFUSED == t.onSecured(1, SC_PEER_A, port)); // logged once per link
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(2, port));             // another link's event
     TEST_ASSERT_TRUE(ScOutcome::RETRY == t.onLinkEvent(1, port));
     TEST_ASSERT_TRUE(ScOutcome::SENT == t.onLinkEvent(1, port));
     TEST_ASSERT_TRUE(t.onConfirmed(1, rec));
@@ -1017,8 +1024,180 @@ void test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap(void)
     other.results = {0x3002};
     TEST_ASSERT_TRUE(ScOutcome::GAVE_UP == fatal.onSecured(1, SC_PEER_A, other));
     TEST_ASSERT_TRUE(ScOutcome::NONE == fatal.onLinkEvent(1, other));
+    TEST_ASSERT_TRUE(ScOutcome::NONE == fatal.onLinkEvent(1, other, true)); // not a refusal that indications clear
     TEST_ASSERT_EQUAL(1, other.calls.size());
 }
+
+// Indications off at the peer until it writes the Service Changed CCCD: a spent link gets exactly one more try then,
+// so a late CCCD write still sends; any other retry point does not re-arm it.
+void test_sc_cccd_write_rearms_a_spent_link_once(void)
+{
+    ServiceChangedTracker t;
+    t.begin(SC_HASH, nullptr, 0);
+    FakeScPort port;
+    for (int i = 0; i < SC_MAX_ATTEMPTS; i++)
+        port.results.push_back(SC_ERR_INVALID_STATE);
+    TEST_ASSERT_TRUE(ScOutcome::REFUSED == t.onSecured(1, SC_PEER_A, port));
+    for (int i = 1; i < SC_MAX_ATTEMPTS - 1; i++)
+        TEST_ASSERT_TRUE(ScOutcome::RETRY == t.onLinkEvent(1, port));
+    TEST_ASSERT_TRUE(ScOutcome::GAVE_UP == t.onLinkEvent(1, port));
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(1, port));
+    TEST_ASSERT_EQUAL(SC_MAX_ATTEMPTS, port.calls.size());
+    TEST_ASSERT_TRUE(ScOutcome::SENT == t.onLinkEvent(1, port, true));
+    TEST_ASSERT_EQUAL(SC_MAX_ATTEMPTS + 1, port.calls.size());
+    TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(1, port, true)); // sent: never twice
+}
+
+// Bond CCCD field (BondCccdFile.h) over an in-memory file with the Adafruit LittleFS File calls it uses.
+struct MemFile {
+    Bytes d;
+    uint32_t pos = 0;
+    int writes = 0;
+    bool seek(uint32_t p) // past the end is allowed, as in LittleFS
+    {
+        pos = p;
+        return true;
+    }
+    uint32_t position() { return pos; }
+    uint32_t size() { return (uint32_t)d.size(); }
+    int read() { return pos < d.size() ? d[pos++] : -1; }
+    size_t write(uint8_t b)
+    {
+        writes++;
+        if (pos > d.size())
+            d.resize(pos);
+        if (pos < d.size())
+            d[pos] = b;
+        else
+            d.push_back(b);
+        pos++;
+        return 1;
+    }
+    size_t write(const uint8_t *b, size_t n)
+    {
+        for (size_t i = 0; i < n; i++)
+            write(b[i]);
+        return n;
+    }
+    bool truncate(uint32_t n)
+    {
+        d.resize(n);
+        if (pos > n)
+            pos = n;
+        return true;
+    }
+};
+static constexpr size_t BOND_KEYS = 80; // sizeof(bond_keys_t)
+
+// [80][keys][len][name]: Bluefruit's bond_save_keys_dfr() layout, before any CCCD field.
+static Bytes bondHead()
+{
+    Bytes f(1, BOND_KEYS);
+    for (size_t i = 0; i < BOND_KEYS; i++)
+        f.push_back((uint8_t)(0xA0 + i));
+    const char name[] = "Pixel";
+    f.push_back(sizeof(name));
+    f.insert(f.end(), name, name + sizeof(name));
+    return f;
+}
+static Bytes blobOf(size_t n, uint8_t seed)
+{
+    Bytes b;
+    for (size_t i = 0; i < n; i++)
+        b.push_back((uint8_t)(seed + i));
+    return b;
+}
+// What Bluefruit's bond_load_cccd() hands the SoftDevice: skip two fields, then one length-prefixed blob.
+static Bytes bluefruitLoad(Bytes d)
+{
+    MemFile f;
+    f.d = d;
+    for (int i = 0; i < 2; i++) {
+        const int n = f.read();
+        f.seek(f.position() + n);
+    }
+    const int n = f.read();
+    Bytes out;
+    for (int i = 0; i < n; i++)
+        out.push_back((uint8_t)f.read());
+    return out;
+}
+
+void test_bond_cccd_rewrite_repairs_bluefruits_misaligned_field_and_keeps_keys_and_name(void)
+{
+    // Bluefruit's bug: a 14-byte blob saved over a 20-byte one lands behind the old length byte.
+    const Bytes head = bondHead(), oldBlob = blobOf(20, 1), newBlob = blobOf(14, 50);
+    Bytes broken = head;
+    broken.push_back(20);
+    broken.push_back(14);
+    broken.insert(broken.end(), newBlob.begin(), newBlob.end());
+    broken.insert(broken.end(), oldBlob.begin() + 15, oldBlob.end()); // the old tail behind it
+    TEST_ASSERT_FALSE(bluefruitLoad(broken) == newBlob);              // control: unreadable as it is
+
+    MemFile f;
+    f.d = broken;
+    TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, newBlob.data(), newBlob.size()));
+    TEST_ASSERT_TRUE(bluefruitLoad(f.d) == newBlob);
+    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + newBlob.size(), f.d.size());
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(head.data(), f.d.data(), head.size()); // keys and name untouched
+
+    // Shorter to longer and longer to shorter on a well-formed file: always exactly one field, nothing behind it.
+    const Bytes longer = blobOf(26, 90);
+    TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, longer.data(), longer.size()));
+    TEST_ASSERT_TRUE(bluefruitLoad(f.d) == longer);
+    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + longer.size(), f.d.size());
+    TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, newBlob.data(), newBlob.size()));
+    TEST_ASSERT_TRUE(bluefruitLoad(f.d) == newBlob);
+    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + newBlob.size(), f.d.size());
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(head.data(), f.d.data(), head.size());
+}
+
+void test_bond_cccd_rewrite_appends_the_first_field_and_skips_an_unchanged_one(void)
+{
+    const Bytes head = bondHead(), blob = blobOf(14, 7);
+    MemFile f;
+    f.d = head;
+    TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, blob.data(), blob.size()));
+    TEST_ASSERT_TRUE(bluefruitLoad(f.d) == blob);
+    f.writes = 0;
+    TEST_ASSERT_TRUE(BondCccdSave::UNCHANGED == bondCccdRewrite(f, BOND_KEYS, blob.data(), blob.size()));
+    TEST_ASSERT_EQUAL_INT(0, f.writes); // no flash write for the same blob
+    Bytes other = blob;
+    other.back() ^= 1; // same length, other value
+    TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, other.data(), other.size()));
+    TEST_ASSERT_TRUE(bluefruitLoad(f.d) == other);
+    f.d.push_back(0x55); // a stale tail behind an equal field: rewritten without it
+    TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, other.data(), other.size()));
+    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + other.size(), f.d.size());
+}
+
+void test_bond_cccd_rewrite_refuses_a_file_whose_keys_or_name_do_not_parse(void)
+{
+    const Bytes blob = blobOf(14, 7);
+    const Bytes good = bondHead();
+    Bytes keyLen = {6, 1, 2, 3, 4, 5, 6}; // a well-formed field, but not a bond_keys_t
+    keyLen.insert(keyLen.end(), good.begin() + 1 + BOND_KEYS, good.end());
+    Bytes noName = good;
+    noName[1 + BOND_KEYS] = 0; // an empty name field
+    Bytes shortName = good;
+    shortName.resize(good.size() - 2); // the name runs past the end
+    const Bytes empty;
+    const Bytes *cases[] = {&keyLen, &noName, &shortName, &empty};
+    for (const Bytes *d : cases) {
+        MemFile f;
+        f.d = *d;
+        TEST_ASSERT_TRUE(BondCccdSave::REFUSED == bondCccdRewrite(f, BOND_KEYS, blob.data(), blob.size()));
+        TEST_ASSERT_TRUE(f.d == *d);
+        TEST_ASSERT_EQUAL_INT(0, f.writes);
+    }
+    MemFile f;
+    f.d = good;
+    const Bytes tooLong = blobOf(256, 0);
+    TEST_ASSERT_TRUE(BondCccdSave::REFUSED == bondCccdRewrite(f, BOND_KEYS, tooLong.data(), tooLong.size()));
+    TEST_ASSERT_TRUE(BondCccdSave::REFUSED == bondCccdRewrite(f, BOND_KEYS, blob.data(), 0));
+    TEST_ASSERT_TRUE(f.d == good);
+}
+
 #endif // KYNOPLAN_GATT_TESTS
 
 #if !defined(KYNOPLAN_GNSS_STREAM)
@@ -1071,7 +1250,11 @@ void setup()
     RUN_TEST(test_sc_link_lost_before_the_confirm_is_told_again_on_the_next_link);
     RUN_TEST(test_sc_unbonded_link_sends_nothing_and_a_new_bond_is_recorded_without_one);
     RUN_TEST(test_sc_refused_indication_is_retried_on_later_events_up_to_the_cap);
-    RUN_TEST(test_sc_retry_points_and_cccd_write_are_only_the_events_that_can_clear_a_refusal);
+    RUN_TEST(test_sc_retry_points_are_requests_confirmations_and_mtu_never_notifications);
+    RUN_TEST(test_sc_cccd_write_rearms_a_spent_link_once);
+    RUN_TEST(test_bond_cccd_rewrite_repairs_bluefruits_misaligned_field_and_keeps_keys_and_name);
+    RUN_TEST(test_bond_cccd_rewrite_appends_the_first_field_and_skips_an_unchanged_one);
+    RUN_TEST(test_bond_cccd_rewrite_refuses_a_file_whose_keys_or_name_do_not_parse);
 #endif
 #if defined(KYNOPLAN_GATT_TESTS)
     const int result = UNITY_END();

@@ -26,6 +26,8 @@ constexpr uint32_t SC_ERR_INVALID_STATE = 0x8; // also: the peer has not enabled
 constexpr uint32_t SC_ERR_BUSY = 0x11;
 constexpr uint32_t SC_ERR_SYS_ATTR_MISSING = 0x3401;
 constexpr uint16_t SC_EVT_GATTS_WRITE = 0x50; // BLE_GATTS_EVT_WRITE
+constexpr uint16_t SC_EVT_RW_AUTHORIZE_REQUEST = 0x51;
+constexpr uint16_t SC_EVT_HVC = 0x53;
 constexpr uint16_t SC_EVT_EXCHANGE_MTU_REQUEST = 0x55;
 
 // A write to the Service Changed CCCD: Bluefruit does not store it with the bond, the glue does.
@@ -34,10 +36,11 @@ constexpr bool scCccdWrite(uint16_t evtId, uint16_t writeHandle, uint16_t scCccd
     return evtId == SC_EVT_GATTS_WRITE && scCccdHandle != 0 && writeHandle == scCccdHandle;
 }
 
-// The events after which a refused indication can go out: the MTU exchange ended, or the peer enabled indications.
-constexpr bool scRetryPoint(uint16_t evtId, uint16_t writeHandle, uint16_t scCccdHandle)
+// The peer's next request or confirmation, or the end of the MTU exchange: never a notification-rate event.
+constexpr bool scRetryPoint(uint16_t evtId)
 {
-    return evtId == SC_EVT_EXCHANGE_MTU_REQUEST || scCccdWrite(evtId, writeHandle, scCccdHandle);
+    return evtId == SC_EVT_GATTS_WRITE || evtId == SC_EVT_RW_AUTHORIZE_REQUEST || evtId == SC_EVT_HVC ||
+           evtId == SC_EVT_EXCHANGE_MTU_REQUEST;
 }
 
 inline uint32_t scHashStep(uint32_t h, const uint8_t *p, size_t n) // FNV-1a
@@ -111,7 +114,7 @@ struct ServiceChangedPort {
     virtual uint32_t indicate(uint16_t connHandle) = 0; // sd_ble_gatts_service_changed over the whole user table
 };
 
-enum class ScOutcome : uint8_t { NONE, SENT, RETRY, GAVE_UP };
+enum class ScOutcome : uint8_t { NONE, SENT, REFUSED, RETRY, GAVE_UP }; // REFUSED: a link's first refusal
 
 // One peripheral link at a time, BLE task only. Only a confirmation is recorded.
 class ServiceChangedTracker
@@ -131,10 +134,18 @@ class ServiceChangedTracker
         memcpy(peer_, bondedPeer, SC_PEER_BYTES);
         attemptsLeft_ = SC_MAX_ATTEMPTS;
         sent_ = false;
+        refused_ = false;
         return attempt(port);
     }
-    // Any later event of the link: a refused indication is tried again.
-    ScOutcome onLinkEvent(uint16_t conn, ServiceChangedPort &port) { return conn == conn_ ? attempt(port) : ScOutcome::NONE; }
+    // A retry point of the link; indicationsOn (the peer wrote the Service Changed CCCD) earns a spent link one more try.
+    ScOutcome onLinkEvent(uint16_t conn, ServiceChangedPort &port, bool indicationsOn = false)
+    {
+        if (conn != conn_)
+            return ScOutcome::NONE;
+        if (indicationsOn && attemptsLeft_ == 0 && refused_)
+            attemptsLeft_ = 1;
+        return attempt(port);
+    }
     // True: out holds the record to store.
     bool onConfirmed(uint16_t conn, uint8_t out[SC_FILE_BYTES])
     {
@@ -164,11 +175,17 @@ class ServiceChangedTracker
             sent_ = true;
             return ScOutcome::SENT;
         }
-        const bool transient =
-            lastError_ == SC_ERR_INVALID_STATE || lastError_ == SC_ERR_BUSY || lastError_ == SC_ERR_SYS_ATTR_MISSING;
-        if (!transient)
+        if (!transient())
             attemptsLeft_ = 0;
-        return attemptsLeft_ ? ScOutcome::RETRY : ScOutcome::GAVE_UP;
+        if (!attemptsLeft_)
+            return ScOutcome::GAVE_UP;
+        const bool first = !refused_;
+        refused_ = true;
+        return first ? ScOutcome::REFUSED : ScOutcome::RETRY;
+    }
+    bool transient() const
+    {
+        return lastError_ == SC_ERR_INVALID_STATE || lastError_ == SC_ERR_BUSY || lastError_ == SC_ERR_SYS_ATTR_MISSING;
     }
     bool record(const uint8_t *peer, uint8_t out[SC_FILE_BYTES])
     {
@@ -182,6 +199,7 @@ class ServiceChangedTracker
     uint8_t peer_[SC_PEER_BYTES] = {};
     uint8_t attemptsLeft_ = 0;
     bool sent_ = false;
+    bool refused_ = false; // this link had a refusal
     uint32_t lastError_ = 0;
 };
 

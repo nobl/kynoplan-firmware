@@ -777,10 +777,15 @@ void test_xmodem_kynoplan_service_changed_record_get_and_put_are_naked(void)
     fillPattern(rec, sizeof(rec), 31);
     FSCom.mkdir("/prefs");
     writeAll(path, rec, sizeof(rec));
-    xm->handlePacket(makeStart(meshtastic_XModem_Control_STX, "/PREFS//./kynoplan_sc.bin"));
-    TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
-    TEST_ASSERT_EQUAL_UINT16(0, xm->getForPhone().buffer.size);
-    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, path));
+    // Each spelling resolves to the real file here, so only the protection can refuse it.
+    const char *spellings[] = {path, "//prefs/./kynoplan_sc.bin", "/prefs//kynoplan_sc.bin"};
+    for (const char *name : spellings) {
+        TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(name), name);
+        xm->handlePacket(makeStart(meshtastic_XModem_Control_STX, name));
+        TEST_ASSERT_EQUAL_MESSAGE(meshtastic_XModem_Control_NAK, xm->getForPhone().control, name);
+        TEST_ASSERT_EQUAL_UINT16(0, xm->getForPhone().buffer.size);
+    }
+    xm->handlePacket(makeStart(meshtastic_XModem_Control_SOH, "/./prefs//kynoplan_sc.bin"));
     TEST_ASSERT_EQUAL(meshtastic_XModem_Control_NAK, xm->getForPhone().control);
     xm->handlePacket(makeControl(meshtastic_XModem_Control_CAN));
     TEST_ASSERT_FALSE(xm->isBusy());
