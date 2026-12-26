@@ -1079,13 +1079,7 @@ struct MemFile {
             write(b[i]);
         return n;
     }
-    bool truncate(uint32_t n)
-    {
-        d.resize(n);
-        if (pos > n)
-            pos = n;
-        return true;
-    }
+    // No truncate() on purpose: on the device it destroys a file cut to a 128-byte block boundary.
 };
 static constexpr size_t BOND_KEYS = 80; // sizeof(bond_keys_t)
 
@@ -1138,17 +1132,14 @@ void test_bond_cccd_rewrite_repairs_bluefruits_misaligned_field_and_keeps_keys_a
     f.d = broken;
     TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, newBlob.data(), newBlob.size()));
     TEST_ASSERT_TRUE(bluefruitLoad(f.d) == newBlob);
-    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + newBlob.size(), f.d.size());
     TEST_ASSERT_EQUAL_HEX8_ARRAY(head.data(), f.d.data(), head.size()); // keys and name untouched
 
-    // Shorter to longer and longer to shorter on a well-formed file: always exactly one field, nothing behind it.
+    // Shorter to longer and back: the loader gets exactly the new blob, whatever tail is left behind it.
     const Bytes longer = blobOf(26, 90);
     TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, longer.data(), longer.size()));
     TEST_ASSERT_TRUE(bluefruitLoad(f.d) == longer);
-    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + longer.size(), f.d.size());
     TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, newBlob.data(), newBlob.size()));
     TEST_ASSERT_TRUE(bluefruitLoad(f.d) == newBlob);
-    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + newBlob.size(), f.d.size());
     TEST_ASSERT_EQUAL_HEX8_ARRAY(head.data(), f.d.data(), head.size());
 }
 
@@ -1166,9 +1157,10 @@ void test_bond_cccd_rewrite_appends_the_first_field_and_skips_an_unchanged_one(v
     other.back() ^= 1; // same length, other value
     TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, other.data(), other.size()));
     TEST_ASSERT_TRUE(bluefruitLoad(f.d) == other);
-    f.d.push_back(0x55); // a stale tail behind an equal field: rewritten without it
-    TEST_ASSERT_TRUE(BondCccdSave::WRITTEN == bondCccdRewrite(f, BOND_KEYS, other.data(), other.size()));
-    TEST_ASSERT_EQUAL_UINT32(head.size() + 1 + other.size(), f.d.size());
+    f.d.push_back(0x55); // a stale tail behind an equal field: no flash write either
+    f.writes = 0;
+    TEST_ASSERT_TRUE(BondCccdSave::UNCHANGED == bondCccdRewrite(f, BOND_KEYS, other.data(), other.size()));
+    TEST_ASSERT_EQUAL_INT(0, f.writes);
 }
 
 void test_bond_cccd_rewrite_refuses_a_file_whose_keys_or_name_do_not_parse(void)
