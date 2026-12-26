@@ -565,6 +565,19 @@ void test_empty_kprx_write_latches_nothing(void)
     expectLatch(true, Carrier::PORT300, "the first real frame latches");
 }
 
+// 3.11: an empty port-300 payload is dropped like an empty write: no answer, no latch. Kills the empty payload
+// reaching the engine (it would latch port 300).
+void test_empty_port300_payload_latches_nothing(void)
+{
+    meshtasticAppConfig();
+    port300Send(Bytes{});
+    pump();
+    TEST_ASSERT_EQUAL(0, kynoFrames.size());
+    expectLatch(false, Carrier::PORT300, "an empty payload latches nothing");
+    gattSend(caps(4));
+    expectLatch(true, Carrier::GATT, "the first real frame latches");
+}
+
 // 3.11: a malformed first frame is answered on its own path and latches nothing; the next decodable frame decides.
 // Kills a latch taken before the decode.
 void test_malformed_first_kprx_frame_is_answered_on_kptx_and_latches_nothing(void)
@@ -1221,6 +1234,7 @@ void setup()
     RUN_TEST(test_undecodable_envelopes_on_port300_are_dropped_and_do_not_end_a_gatt_session);
     RUN_TEST(test_undecodable_kprx_frame_on_a_port300_latch_is_dropped);
     RUN_TEST(test_empty_kprx_write_latches_nothing);
+    RUN_TEST(test_empty_port300_payload_latches_nothing);
     RUN_TEST(test_malformed_first_kprx_frame_is_answered_on_kptx_and_latches_nothing);
     RUN_TEST(test_gatt_latch_flushes_an_unread_port300_answer);
     RUN_TEST(test_want_config_and_toradio_disconnect_leave_a_gatt_session_alone);

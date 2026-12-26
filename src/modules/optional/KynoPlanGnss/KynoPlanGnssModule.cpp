@@ -253,6 +253,8 @@ ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
 // the main loop takes after a link event is recognised as stale.
 void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
 {
+    if (!len)
+        return; // 3.11: an empty payload is no frame: no answer, no latch
     const uint32_t link = linkGen.load(); // link before bleUp and conn: see onBleLinkEvent()
     if (!bleUp.load() || linkDropped()) {
         linkDownDrops++; // no want_config since the close, or a drop requested: nothing may change
