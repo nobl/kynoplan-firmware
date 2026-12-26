@@ -1214,6 +1214,8 @@ bool GPS::setup()
             _serial_gps->write("$CFGMSG,6,1,0\r\n");
             delay(250);
         } else if (IS_ONE_OF(gnssModel, GNSS_MODEL_AG3335, GNSS_MODEL_AG3352)) {
+            // Detection from the boot banner has not sent a wake, and a sleeping receiver ignores the commands below.
+            sendAirohaWakeCommand(_serial_gps);
 
             if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_IN ||
                 config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_NP_865) {

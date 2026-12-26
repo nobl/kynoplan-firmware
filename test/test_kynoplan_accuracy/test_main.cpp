@@ -30,9 +30,9 @@
 //    retried, a missing answer gets a second command; the answer is read from the bytes fed to onByte() (never
 //    awaited), and only from a $PAIR001,062 line begun after the command;
 //  - ReceiverGstSession (one receiver power session): due RECEIVER_GST_SETTLE_MS after arm(), wrap-safe; a pair left
-//    unanswered is due once more RECEIVER_GST_RETRY_MS later, once per session; a refusal is final; clear() (sleep)
-//    ends the estimates, any pending retry and any command waiting for its answer. GPS.cpp's use of it (and the save
-//    order) is pinned in test_kynoplan_gps_tap.
+//    unanswered is due once more RECEIVER_GST_RETRY_MS later, then every RECEIVER_GST_SLOW_RETRY_MS until answered; an
+//    acceptance or a refusal ends the retries; clear() (sleep) ends the estimates, any pending retry and any command
+//    waiting for its answer. GPS.cpp's use of it (and the save order) is pinned in test_kynoplan_gps_tap.
 //
 // Regressions guarded: a derivation in floating point or through the 2-decimal parser (0.249 read as a tie); a cap,
 // floor or empty-field rule missing; a GST compared as text, matched to another second, matched a day later, attached
@@ -1005,10 +1005,37 @@ static void test_gst_session_is_due_after_the_settle_across_the_wrap(void)
     }
 }
 
-// An unanswered pair is due once more RECEIVER_GST_RETRY_MS after it started, and only once per power session; a
-// refusal is final; arm() (the next power session) brings the retry back and clear() (sleep) cancels a pending one
-// and a command waiting for its answer.
-static void test_gst_session_retries_an_unanswered_pair_once_per_power_session(void)
+// After the early retry, unanswered pairs repeat every RECEIVER_GST_SLOW_RETRY_MS, also across the 32-bit wrap, until
+// one is accepted or refused; nothing is sent after that.
+static void test_gst_session_keeps_retrying_slowly_until_answered(void)
+{
+    for (uint32_t armAt : {0u, 0xFFFF0000u}) { // the second wraps between two slow retries
+        for (char result : {'0', '3'}) {
+            SessionRig r;
+            r.s.arm(armAt);
+            uint32_t at = armAt + RECEIVER_GST_SETTLE_MS;
+            for (unsigned pair = 1; pair <= 5; pair++) {
+                r.service(at - 1);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE((pair - 1) * RECEIVER_GST_ATTEMPTS, r.writes.size(), "retried too early");
+                for (unsigned i = 0; i <= RECEIVER_GST_ATTEMPTS; i++)
+                    r.service(at + i * RECEIVER_GST_ACK_WAIT_MS);
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(pair * RECEIVER_GST_ATTEMPTS, r.writes.size(), "the retries stopped");
+                at += pair == 1 ? RECEIVER_GST_RETRY_MS : RECEIVER_GST_SLOW_RETRY_MS;
+            }
+            r.service(at);
+            r.read(gstAnswer(result));
+            TEST_ASSERT_EQUAL(result == '0', r.s.accepted);
+            const size_t sent = r.writes.size();
+            r.service(at + RECEIVER_GST_SLOW_RETRY_MS);
+            r.service(at + 10 * RECEIVER_GST_SLOW_RETRY_MS);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(sent, r.writes.size(), "retried after an answer");
+        }
+    }
+}
+
+// A refusal is final; arm() (the next power session) brings the early retry back and clear() (sleep) cancels a
+// pending retry and a command waiting for its answer.
+static void test_gst_session_retries_end_with_the_power_session(void)
 {
     const uint32_t wait = RECEIVER_GST_ACK_WAIT_MS;
     SessionRig r;
@@ -1022,14 +1049,15 @@ static void test_gst_session_retries_an_unanswered_pair_once_per_power_session(v
     TEST_ASSERT_FALSE(r.s.due(500 + RECEIVER_GST_RETRY_MS - 1));
     TEST_ASSERT_TRUE_MESSAGE(r.s.due(500 + RECEIVER_GST_RETRY_MS), "no retry after an unanswered pair");
     unansweredPair(500 + RECEIVER_GST_RETRY_MS);
-    TEST_ASSERT_FALSE_MESSAGE(r.s.due(500 + 10 * RECEIVER_GST_RETRY_MS), "a second retry");
     TEST_ASSERT_EQUAL_UINT32(2 * RECEIVER_GST_ATTEMPTS, r.writes.size());
 
     r.s.arm(100000);
     unansweredPair(100500);
-    TEST_ASSERT_TRUE_MESSAGE(r.s.due(100500 + RECEIVER_GST_RETRY_MS), "a new power session gets its retry back");
+    TEST_ASSERT_TRUE_MESSAGE(r.s.due(100500 + RECEIVER_GST_RETRY_MS), "a new power session gets its early retry back");
+    unansweredPair(100500 + RECEIVER_GST_RETRY_MS);
     r.s.clear();
-    TEST_ASSERT_FALSE_MESSAGE(r.s.due(100500 + RECEIVER_GST_RETRY_MS), "a sleep keeps the retry pending");
+    TEST_ASSERT_FALSE_MESSAGE(r.s.due(100500 + RECEIVER_GST_RETRY_MS + RECEIVER_GST_SLOW_RETRY_MS),
+                              "a sleep keeps the retry pending");
 
     r.s.arm(200000);
     r.service(200500);
@@ -1095,7 +1123,8 @@ void setup()
     RUN_TEST(test_enable_refusal_turns_estimates_off_without_retry);
     RUN_TEST(test_enable_no_answer_retried_once_then_off);
     RUN_TEST(test_gst_session_is_due_after_the_settle_across_the_wrap);
-    RUN_TEST(test_gst_session_retries_an_unanswered_pair_once_per_power_session);
+    RUN_TEST(test_gst_session_keeps_retrying_slowly_until_answered);
+    RUN_TEST(test_gst_session_retries_end_with_the_power_session);
     RUN_TEST(test_enable_answer_counts_only_from_a_line_begun_after_the_command);
     RUN_TEST(test_unflagged_probe_symbol_resolves_here);
     exit(UNITY_END());

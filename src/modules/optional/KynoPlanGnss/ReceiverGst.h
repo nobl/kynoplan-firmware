@@ -18,17 +18,18 @@ constexpr uint8_t RECEIVER_GST_ACK_PREFIX_LEN = sizeof(RECEIVER_GST_ACK_PREFIX) 
 constexpr uint32_t RECEIVER_GST_ACK_WAIT_MS = 500;
 constexpr unsigned RECEIVER_GST_ATTEMPTS = 2; // a second command only when the first got no answer
 constexpr uint32_t RECEIVER_SAVE_ACK_WAIT_MS = 1000;
-constexpr uint32_t RECEIVER_GST_SETTLE_MS = 500; // from the receiver's power-up (or setup's save) to the GST command
-constexpr uint32_t RECEIVER_GST_RETRY_MS = 5000; // one more pair after an unanswered one, this long after it
+constexpr uint32_t RECEIVER_GST_SETTLE_MS = 500;       // from the receiver's power-up (or setup's save) to the GST command
+constexpr uint32_t RECEIVER_GST_RETRY_MS = 5000;       // from the first unanswered pair's start to the second pair
+constexpr uint32_t RECEIVER_GST_SLOW_RETRY_MS = 30000; // between the starts of all later pairs, until one is answered
 
 enum class GstAnswer : uint8_t { ACCEPTED, REFUSED, UNANSWERED };
 
 // One power session's GST, non-blocking: service() sends, onByte() reads the answer from the GPS drain. Due
-// RECEIVER_GST_SETTLE_MS after arm(), an unanswered pair once more RECEIVER_GST_RETRY_MS later. GPS thread only.
+// RECEIVER_GST_SETTLE_MS after arm(); unanswered pairs repeat until an answer or clear(). GPS thread only.
 struct ReceiverGstSession {
     bool pending = false;  // a pair is due at dueMs
     bool awaiting = false; // a command is out; its answer window ends at dueMs
-    bool retried = false;  // this session's one retry is spent
+    bool retried = false;  // the early retry is spent: later ones are slow
     bool accepted = false; // the receiver acknowledged GST this session
     GstAnswer last = GstAnswer::UNANSWERED;
     uint8_t sent = 0;  // commands of the current pair
@@ -94,10 +95,10 @@ struct ReceiverGstSession {
         awaiting = false;
         last = a;
         accepted = a == GstAnswer::ACCEPTED;
-        pending = a == GstAnswer::UNANSWERED && !retried;
+        pending = a == GstAnswer::UNANSWERED;
         if (pending) {
+            dueMs = pairMs + (retried ? RECEIVER_GST_SLOW_RETRY_MS : RECEIVER_GST_RETRY_MS);
             retried = true;
-            dueMs = pairMs + RECEIVER_GST_RETRY_MS;
         }
     }
 
