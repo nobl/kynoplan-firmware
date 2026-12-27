@@ -5,20 +5,45 @@
 # KynoPlan (seeed_mesh_tracker_X1): Bluefruit's bond_save_cccd() writes a CCCD blob of a new length one byte too far,
 # so the bond's CCCDs never load again. KynoPlanGatt.cpp defines the corrected save as its -Wl,--wrap replacement.
 # Whole-image LTO would inline the library function into BLEConnection::saveCccd() before the linker can redirect
-# the call, so bonding.cpp is compiled without LTO. A post-link guard fails the build if the library's save is still
-# in the ELF or the replacement is not.
+# the call, so bonding.cpp is compiled without LTO. The build fails if bonding.cpp is not the reviewed source, or
+# after the link if the library's save is still in the ELF or the replacement is not.
 import glob
+import hashlib
 import os
 import subprocess
+import sys
 
 Import("env")
 
 SYM = "_Z14bond_save_cccdhtPK14ble_gap_addr_t"
 LIBRARY_SAVE = "_ZL18bond_save_cccd_dfrhtPK14ble_gap_addr_t"  # static, only bond_save_cccd() schedules it
+# The library source the replacement was written against (bond file layout, save and load), LF line endings.
+BONDING_SHA256 = "3ae72b37557e194195e5787000a26109083f1e6cceb92c25ff8e9874f8c6324a"
 
 env.Append(LINKFLAGS=["-Wl,--wrap=" + SYM])
 
 _fw = env.PioPlatform().get_package_dir("framework-arduinoadafruitnrf52") or ""
+
+
+def _require_reviewed_bonding_source():
+    path = os.path.join(_fw, "libraries", "Bluefruit52Lib", "src", "utility", "bonding.cpp")
+    try:
+        with open(path, "rb") as f:
+            found = hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()
+    except OSError as exc:
+        found = "unreadable: %s" % exc
+    if found != BONDING_SHA256:
+        sys.stderr.write(
+            "\n*** kynoplan_bond_cccd: Bluefruit's bonding.cpp changed (sha256 %s, expected %s).\n"
+            "*** Check BondCccdFile.h and kpSaveCccdDfr() against the new source, then update BONDING_SHA256. ***\n"
+            % (found, BONDING_SHA256)
+        )
+        env.Exit(1)
+
+
+_require_reviewed_bonding_source()
+env.Append(CPPDEFINES=["KYNOPLAN_BOND_CCCD_WRAP"])  # KynoPlanGatt.cpp does not compile without it
+
 _inc = []
 for _d in sorted(glob.glob(os.path.join(_fw, "libraries", "*"))):
     if os.path.isdir(_d):
@@ -45,8 +70,6 @@ if not os.path.isfile(_NM):
 
 
 def _assert_corrected_cccd_save(source, target, env):
-    import sys
-
     from SCons.Script import Exit
 
     try:

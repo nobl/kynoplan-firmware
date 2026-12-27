@@ -123,22 +123,12 @@ extern "C" void kpProbeModuleRunOnce() __asm__("_ZN18KynoPlanGnssModule7runOnceE
 #include "PhoneAPI.h"
 #include "platform/portduino/PortduinoGlue.h"
 #include "support/AuthPipelineHarness.h"
+#include "support/KynoPlanPhone.h"
 #include <algorithm>
 #include <deque>
 
 static constexpr int PHONE_QUEUE_SLOTS = 8; // MeshService's toPhoneQueue capacity in this suite
 static constexpr uint32_t T0 = 1000000;
-
-/// A BLE (or serial) PhoneAPI whose link drops only when a case clears linkUp (what checkIsConnected() reports).
-class TestPhone : public PhoneAPI
-{
-  public:
-    explicit TestPhone(bool ble = true) { api_type = ble ? TYPE_BLE : TYPE_SERIAL; }
-    bool linkUp = true;
-
-  protected:
-    bool checkIsConnected() override { return linkUp; }
-};
 
 typedef std::vector<uint8_t> Bytes;
 static TestPhone *ble = nullptr;
@@ -160,14 +150,6 @@ static std::deque<Bytes> kynoFrames;                      // port-300 payloads t
 static std::vector<meshtastic_MeshPacket> meshFrames;     // every other packet the phone read
 static std::vector<uint32_t> readPorts;                   // the port of every packet the phone read, in reading order
 static std::vector<meshtastic_QueueStatus> queueStatuses; // every QueueStatus pump() read
-
-static void writeToRadio(PhoneAPI &api, const meshtastic_ToRadio &tr)
-{
-    uint8_t buf[meshtastic_ToRadio_size];
-    const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_ToRadio_msg, &tr);
-    TEST_ASSERT_GREATER_THAN(0, len);
-    api.handleToRadio(buf, len);
-}
 
 static void writePacket(PhoneAPI &api, const meshtastic_MeshPacket &p)
 {
@@ -292,7 +274,10 @@ static void stockClientControl(void (*whileConnected)())
 #include "modules/optional/KynoPlanGnss/LedHeartbeat.h"
 #include "support/FakeGpsSerial.h"
 #include "support/KpProtocolVectorsV1.h"
+#include "support/KynoPlanGpsShim.h"
+#include "support/KynoPlanMemStorage.h"
 #include "support/KynoPlanTestClient.h"
+#include "support/NmeaSentence.h"
 #include <memory>
 #include <string>
 
@@ -306,51 +291,7 @@ typedef kynoplan_gnss_v1_StreamSample Sample;
 
 extern ButtonThread *UserButtonThread;
 
-/// GPS.h befriends this name: the suite drives the real GPS thread to sleep for the kick case.
-class GpsTestShim : public GPS
-{
-  public:
-    static void setSerial(HardwareSerial *serial) { _serial_gps = serial; }
-    void prime()
-    {
-        gnssModel = GNSS_MODEL_MTK; // no standby pin on native: hard sleep, as the X1
-        GPSInitFinished = true;
-    }
-    int32_t tick() { return runOnce(); }
-    unsigned long scheduledInterval() const { return interval; }
-    void scheduleIn(unsigned long ms) { setInterval(ms); }
-    GPSPowerState state() const { return powerState; }
-};
-
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    Bytes data;
-    bool exists = false;
-    uint32_t writeHoldsMs = 0; // a slow flash: each write advances the test clock this much
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        if (!exists)
-            return ReadStatus::MISSING;
-        n = data.size() < cap ? data.size() : cap;
-        memcpy(buf, data.data(), n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t len) override
-    {
-        Time::advanceTestMillis(writeHoldsMs);
-        data.assign(buf, buf + len);
-        exists = true;
-        return true;
-    }
-    bool remove() override
-    {
-        data.clear();
-        exists = false;
-        return true;
-    }
-};
+using kptest::MemStorage;
 
 static MemStorage *storage = nullptr;
 static KynoPlanGnssModule *kpModule = nullptr;
@@ -453,16 +394,6 @@ static void enrolledClient(bool connect = true)
     TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(s, false));
     if (connect)
         client->connect(kpModule->storeForTest().identityPublic());
-}
-
-static std::string nmea(const std::string &body)
-{
-    uint8_t cs = 0;
-    for (char c : body)
-        cs ^= (uint8_t)c;
-    char tail[8];
-    snprintf(tail, sizeof(tail), "*%02X\r\n", cs);
-    return "$" + body + tail;
 }
 
 /// One receiver epoch (a 3D fix, 1 Jan 2030) through the GPS tap as GPS::runOnce() delivers it, 1 s of clock per epoch
@@ -863,7 +794,7 @@ static void sendHelloOnly(KpClient &cl)
 
 // Review DEF-101 as amended by contract v1.0 (plan Q7): a ToRadio disconnect ends the session and is reported as
 // CLOSED, which keeps the throttles in the engine (test_kynoplan_session); through the BLE PhoneAPI nothing reaches the
-// engine after it until the next want_config (frames are dropped at ingress), and that config restart resets the
+// engine after it until the next want_config (the module drops the frames), and that config restart resets the
 // failure count (SPEC 3.4), so the lock is gone for the next Hello. No v1 fixture has a Hello after a close without a restart.
 void test_todisconnect_ends_the_session_and_the_next_want_config_resets_the_throttles(void)
 {
@@ -874,6 +805,7 @@ void test_todisconnect_ends_the_session_and_the_next_want_config_resets_the_thro
     runModule();
     TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().sessionLive(), "a ToRadio disconnect must end the session");
     sendHelloOnly(*client);
+    runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "nothing reaches the engine before want_config");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, kpModule->engineForTest().helloFailuresForTest(), "the close kept the count");
     connectPhone(*ble);
@@ -900,7 +832,7 @@ void test_physical_reconnect_resets_the_throttles(void)
 // Review DEF-101 defence in depth: a ClientHello whose challenge could not be queued (the side queue holds three unread
 // answers, so linkUp() is false) gets no key generation or sign, and no pending handshake or
 // spacing. Frames that arrive after a ToRadio disconnect, before the next want_config (the PhoneAPI then delivers
-// nothing), are dropped at ingress and change nothing. Control: with room again the same client's Hello is answered.
+// nothing), are dropped by the module and change nothing. Control: with room again the same client's Hello is answered.
 void test_no_hello_crypto_while_the_link_is_down(void)
 {
     client.reset(new KpClient(deviceSend, deviceRecv));
@@ -920,8 +852,9 @@ void test_no_hello_crypto_while_the_link_is_down(void)
 
     disconnectPhone(*ble);
     sendHelloOnly(*client);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "dropped at ingress after the close");
-    TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "dropped after the close");
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->engineForTest().handshakePending(), "the dropped Hello started nothing");
 
     connectPhone(*ble);
     kptest::Frame dc = client->hello();
@@ -1544,8 +1477,8 @@ void test_coalesced_link_events_reach_the_engine_in_order(void)
     physicalConnect();
     const uint32_t downBefore = kpModule->linkDownDropsForTest();
     writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 42))));
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(downBefore + 1, kpModule->linkDownDropsForTest(), "no want_config on this link yet");
     runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(downBefore + 1, kpModule->linkDownDropsForTest(), "no want_config on this link yet");
     expectNoKynoFrame("the frame before the new link's want_config is not answered");
     connectPhone(*ble);
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_capabilities_tag,
@@ -1594,6 +1527,7 @@ void test_late_close_of_an_earlier_link_never_ends_the_newer_one(void)
     // Control: C's own close, nothing owed, ends it (and a DISCONNECTED whose close comes in order changes nothing).
     ble->close();
     writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 84))));
+    runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "control: a genuine close ends the link");
     TEST_ASSERT_EQUAL_UINT32(0, kpModule->sideQueueDepthForTest());
     connectPhone(*ble);
@@ -1645,6 +1579,7 @@ void test_late_disconnect_callback_leaves_the_newer_link_delivering(void)
 
     disconnectPhone(*ble);
     writePacket(*ble, port300Packet(encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 92))));
+    runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "control: B's ToRadio disconnect ends it");
 
     // Control: a DISCONNECTED that made no in-order close (no PhoneAPI then) leaves the close to the callback.
@@ -3055,6 +2990,21 @@ class LogSink : public Print
 static LogSink *logSink = nullptr;
 static portduino_log_level savedLogLevel = level_debug;
 
+// A kpRx write refused for the MTU or the CCCD is dropped without an answer, so the periodic drop line of the DIAG log is
+// the only trace of it. Kills gattRefused left out of the line or of the count that triggers it.
+void test_refused_kprx_writes_are_in_the_drop_log(void)
+{
+    runModule();
+    Time::advanceTestMillis(61000); // past the line's interval
+    const uint8_t frame[] = {1};
+    kynoplanGnssOnGattWrite(frame, sizeof(frame), 23, true);
+    startLogCapture();
+    kpModule->runOnceForTest();
+    const std::string log = stopLogCapture();
+    TEST_ASSERT_EQUAL_UINT32(1, kpModule->gattRefusedForTest());
+    TEST_ASSERT_EQUAL((KYNOPLAN_GNSS_DIAG != 0), log.find("kpRx refused 1)") != std::string::npos);
+}
+
 static void startLogCapture()
 {
     logSink = new LogSink();
@@ -3440,7 +3390,7 @@ void test_priv1_diagnostics_never_log_identifiers(void)
          {"KynoPlan GNSS: enrollment transaction challenged -> waiting_for_hold", "KynoPlan GNSS: enrollment committed",
           "KynoPlan GNSS: link hold ignored (stream running)", "KynoPlan GNSS: link session ended (released by button)",
           "KynoPlan GNSS: link drop link (released by button)", "KynoPlan GNSS: handover window open",
-          "KynoPlan GNSS: BLE link drop due (side queue delivered)", "KynoPlan GNSS: BLE link dropped",
+          "KynoPlan GNSS: BLE link drop due (frames delivered)", "KynoPlan GNSS: BLE link dropped",
           "KynoPlan GNSS: link drop link (admission timeout)", "KynoPlan GNSS: link drop link (released peer)",
           "KynoPlan GNSS: link drop link (released key_id)", "KynoPlan GNSS: handover window closed",
           "KynoPlan GNSS: link event connected", "KynoPlan GNSS: InternalFS ", "KynoPlan GNSS: bond read at the HOLD took "})
@@ -3687,6 +3637,7 @@ void setup()
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);
+    RUN_TEST(test_refused_kprx_writes_are_in_the_drop_log);
     RUN_TEST(test_accepted_port300_frame_goes_no_further_than_the_tap);
     RUN_TEST(test_availability_matches_the_router_port_filter_in_every_mode);
     RUN_TEST(test_cross_task_wake_during_run_is_never_lost);

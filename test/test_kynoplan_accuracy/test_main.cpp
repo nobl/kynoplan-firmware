@@ -68,6 +68,7 @@ extern "C" void kpProbeGstEstimate() __asm__("_ZN8kynoplan11gstEstimateEPKcmS1_m
 #include <vector>
 // After the generated .pb.h (FrameCodec.h): the vectors fill its structs.
 #include "support/KpProtocolVectorsV1.h"
+#include "support/NmeaSentence.h"
 #include <unity.h>
 
 using namespace kynoplan;
@@ -81,16 +82,6 @@ constexpr uint32_t T0 = 50000; // drain stamp of the first epoch
 template <typename T, size_t N> constexpr size_t countOf(const T (&)[N])
 {
     return N;
-}
-
-std::string nmea(const std::string &body)
-{
-    uint8_t sum = 0;
-    for (char c : body)
-        sum ^= (uint8_t)c;
-    char tail[8];
-    snprintf(tail, sizeof(tail), "*%02X\r\n", sum);
-    return "$" + body + tail;
 }
 
 std::string gga(const char *time, int quality = 1)

@@ -2,6 +2,10 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM) && defined(ARCH_NRF52)
 
+#if !defined(KYNOPLAN_BOND_CCCD_WRAP)
+#error "KynoPlan GNSS: this env needs extra_scripts/kynoplan_bond_cccd.py, which links the corrected bond CCCD save"
+#endif
+
 #include "BondCccdFile.h"
 #include "FSCommon.h"
 #include "GattCarrier.h"
@@ -47,13 +51,58 @@ void refuseKpTxRead(uint16_t connHandle, BLECharacteristic *, ble_gatts_evt_read
     sd_ble_gatts_rw_authorize_reply(connHandle, &reply);
 }
 
+// The queue-slot semaphore of Bluefruit's own notify(), which is private and otherwise only reachable through a 100 ms
+// wait. Access checks do not apply to an explicit instantiation's arguments.
+SemaphoreHandle_t hvnSlots(BLEConnection &conn);
+template <SemaphoreHandle_t BLEConnection::*Member> struct HvnSlots {
+    friend SemaphoreHandle_t hvnSlots(BLEConnection &conn) { return conn.*Member; }
+};
+template struct HvnSlots<&BLEConnection::_hvn_sem>;
+
+// The BLE task deletes the BLEConnection at a disconnect, so the main loop reads one only with the scheduler suspended:
+// no wait, allocation, lock or log line in between. SoftDevice calls work, as interrupts stay on.
+struct BluefruitHvnStack {
+    void pause() { vTaskSuspendAll(); }
+    void resume() { xTaskResumeAll(); }
+    // Null also while the BLE task is inside the delete: connected() is false from the event's start.
+    BLEConnection *live(uint16_t connHandle)
+    {
+        BLEConnection *conn = Bluefruit.Connection(connHandle);
+        return conn && conn->connected() ? conn : nullptr;
+    }
+    uint16_t mtu(uint16_t connHandle)
+    {
+        BLEConnection *conn = live(connHandle);
+        return conn ? conn->getMtu() : 0;
+    }
+    unsigned freeSlots(uint16_t connHandle) { return uxSemaphoreGetCount(hvnSlots(*live(connHandle))); }
+    bool takeSlot(uint16_t connHandle) { return xSemaphoreTake(hvnSlots(*live(connHandle)), 0) == pdTRUE; }
+    void giveSlot(uint16_t connHandle) { xSemaphoreGive(hvnSlots(*live(connHandle))); }
+    bool send(uint16_t connHandle, const uint8_t *frame, size_t len)
+    {
+        uint16_t n = (uint16_t)len;
+        ble_gatts_hvx_params_t p = {};
+        p.handle = kpTx.handles().value_handle;
+        p.type = BLE_GATT_HVX_NOTIFICATION;
+        p.p_len = &n;
+        p.p_data = frame;
+        return sd_ble_gatts_hvx(connHandle, &p) == NRF_SUCCESS;
+    }
+} hvnStack;
+
 struct BluefruitGattLink : kynoplan::GattLink {
-    bool notifyEnabled(uint16_t connHandle) override { return kpTx.notifyEnabled(connHandle); }
-    // Through Bluefruit's queue slots, which every characteristic shares: at MTU >= 236 one packet (no split), and it
-    // waits up to BLE_GENERIC_TIMEOUT (100 ms) only while all slots are taken, as Meshtastic's own notify() does.
+    // The SoftDevice's CCCD value: kpTx.notifyEnabled() would read the BLEConnection.
+    bool notifyEnabled(uint16_t connHandle) override
+    {
+        uint8_t cccd[2] = {};
+        ble_gatts_value_t v = {sizeof(cccd), 0, cccd};
+        return sd_ble_gatts_value_get(connHandle, kpTx.handles().cccd_handle, &v) == NRF_SUCCESS &&
+               (cccd[0] & BLE_GATT_HVX_NOTIFICATION);
+    }
+    bool slotFree(uint16_t connHandle) override { return kynoplan::gattSlotFree(hvnStack, connHandle); }
     bool notify(uint16_t connHandle, const uint8_t *frame, size_t len) override
     {
-        return kpTx.notify(connHandle, frame, (uint16_t)len);
+        return kynoplan::gattNotifyNow(hvnStack, connHandle, frame, len);
     }
 };
 BluefruitGattLink gattLink;
@@ -67,6 +116,13 @@ static_assert(kynoplan::SC_EVT_GATTS_WRITE == BLE_GATTS_EVT_WRITE &&
                   kynoplan::SC_EVT_HVC == BLE_GATTS_EVT_HVC &&
                   kynoplan::SC_EVT_EXCHANGE_MTU_REQUEST == BLE_GATTS_EVT_EXCHANGE_MTU_REQUEST,
               "SoftDevice events");
+static_assert(kynoplan::SC_UUID_SERVICE_PRIMARY == BLE_UUID_SERVICE_PRIMARY &&
+                  kynoplan::SC_UUID_SERVICE_SECONDARY == BLE_UUID_SERVICE_SECONDARY &&
+                  kynoplan::SC_UUID_CHARACTERISTIC == BLE_UUID_CHARACTERISTIC &&
+                  kynoplan::SC_UUID_CCCD == BLE_UUID_DESCRIPTOR_CLIENT_CHAR_CONFIG &&
+                  kynoplan::SC_UUID_SERVICE_CHANGED == BLE_UUID_GATT_CHARACTERISTIC_SERVICE_CHANGED,
+              "SIG UUIDs");
+static_assert(sizeof(ble_gatts_attr_md_t) <= sizeof(kynoplan::ScAttribute::metadata), "attribute metadata");
 kynoplan::ServiceChangedTracker scTracker;
 std::atomic<bool> scReady{false};
 uint16_t scFirst = 0, scLast = 0; // the user attributes, the range the indication names
@@ -75,6 +131,31 @@ uint16_t scCccd = 0;              // the Service Changed CCCD, 0 = not found
 struct SdServiceChanged : kynoplan::ServiceChangedPort {
     uint32_t indicate(uint16_t connHandle) override { return sd_ble_gatts_service_changed(connHandle, scFirst, scLast); }
 } scPort;
+
+struct SdAttributeTable : kynoplan::AttributeTableReader {
+    bool attribute(uint16_t handle, kynoplan::ScAttribute &out) override
+    {
+        ble_uuid_t uuid;
+        ble_gatts_attr_md_t md;
+        memset(&md, 0, sizeof(md));
+        if (sd_ble_gatts_attr_get(handle, &uuid, &md) != NRF_SUCCESS)
+            return false;
+        if (sd_ble_uuid_encode(&uuid, &out.uuidLen, out.uuid) != NRF_SUCCESS)
+            out.uuidLen = 0;
+        out.sigUuid = uuid.type == BLE_UUID_TYPE_BLE ? uuid.uuid : 0;
+        memcpy(out.metadata, &md, sizeof(md));
+        out.metadataLen = sizeof(md);
+        return true;
+    }
+    bool value(uint16_t handle, uint8_t *buf, size_t cap, size_t &len) override
+    {
+        ble_gatts_value_t v = {(uint16_t)cap, 0, buf};
+        if (sd_ble_gatts_value_get(BLE_CONN_HANDLE_INVALID, handle, &v) != NRF_SUCCESS)
+            return false;
+        len = v.len;
+        return true;
+    }
+};
 
 // A plain rewrite: a lost or torn record only costs one more indication per bond. Never appended to an old file.
 void storeScRecord(uint8_t *rec)
@@ -165,37 +246,10 @@ void kynoplanServiceChangedBegin()
 {
     if (scReady.load() || sd_ble_gatts_initial_user_handle_get(&scFirst) != NRF_SUCCESS)
         return;
-    uint32_t h = kynoplan::scHashStep(kynoplan::SC_HASH_SEED, &kynoplan::GATT_LAYOUT_REV, 1);
-    unsigned decls = 0;
-    bool afterScValue = false;
-    for (uint16_t hdl = 1; hdl != 0; hdl++) {
-        ble_uuid_t uuid;
-        ble_gatts_attr_md_t md;
-        memset(&md, 0, sizeof(md));
-        uint8_t bytes[20]; // a declaration: properties, value handle, a 128-bit UUID
-        uint8_t len = 0;
-        if (sd_ble_gatts_attr_get(hdl, &uuid, &md) != NRF_SUCCESS)
-            break;
-        if (sd_ble_uuid_encode(&uuid, &len, bytes) != NRF_SUCCESS)
-            len = 0;
-        h = kynoplan::scHashStep(kynoplan::scHashStep(kynoplan::scHashStep(h, &len, 1), bytes, len), (uint8_t *)&md, sizeof(md));
-        const bool sig = uuid.type == BLE_UUID_TYPE_BLE;
-        if (sig && (uuid.uuid == BLE_UUID_SERVICE_PRIMARY || uuid.uuid == BLE_UUID_SERVICE_SECONDARY ||
-                    uuid.uuid == BLE_UUID_CHARACTERISTIC)) {
-            ble_gatts_value_t v = {sizeof(bytes), 0, bytes};
-            if (sd_ble_gatts_value_get(BLE_CONN_HANDLE_INVALID, hdl, &v) == NRF_SUCCESS) {
-                h = kynoplan::scHashStep(h, bytes, v.len < sizeof(bytes) ? v.len : sizeof(bytes));
-                decls++;
-            }
-        }
-        if (afterScValue && sig && uuid.uuid == BLE_UUID_DESCRIPTOR_CLIENT_CHAR_CONFIG) {
-            scCccd = hdl;
-            afterScValue = false;
-        }
-        if (sig && uuid.uuid == BLE_UUID_GATT_CHARACTERISTIC_SERVICE_CHANGED)
-            afterScValue = true;
-        scLast = hdl;
-    }
+    SdAttributeTable reader;
+    const kynoplan::ScTable table = kynoplan::scWalkTable(reader, kynoplan::scHashSeed(optstr(APP_VERSION)));
+    scLast = table.last;
+    scCccd = table.cccd;
     if (scLast < scFirst)
         return;
     uint8_t buf[kynoplan::SC_FILE_BYTES];
@@ -208,10 +262,11 @@ void kynoplanServiceChangedBegin()
             f.close();
         }
     }
-    scTracker.begin(h, buf, n > 0 ? (size_t)n : 0);
+    scTracker.begin(table.hash, buf, n > 0 ? (size_t)n : 0);
     scReady = true;
-    LOG_DEBUG("KynoPlan GNSS: GATT table 0x%08x (%u decl), handles %u-%u, SC CCCD %u, %u peers told", (unsigned)h, decls,
-              (unsigned)scFirst, (unsigned)scLast, (unsigned)scCccd, (unsigned)scTracker.ledger().count());
+    LOG_DEBUG("KynoPlan GNSS: GATT table 0x%08x (%u decl), handles %u-%u, SC CCCD %u, %u peers told", (unsigned)table.hash,
+              (unsigned)table.declarations, (unsigned)scFirst, (unsigned)scLast, (unsigned)scCccd,
+              (unsigned)scTracker.ledger().count());
 }
 
 void kynoplanGattOnBleEvent(ble_evt_t *evt)
@@ -250,12 +305,12 @@ void kynoplanGattOnBleEvent(ble_evt_t *evt)
         const uint16_t id = evt->header.evt_id;
         if (!kynoplan::scRetryPoint(id))
             return;
-        const uint16_t wr = id == BLE_GATTS_EVT_WRITE ? evt->evt.gatts_evt.params.write.handle : 0;
-        const bool scWrite = kynoplan::scCccdWrite(id, wr, scCccd);
+        const ble_gatts_evt_write_t &wr = evt->evt.gatts_evt.params.write; // valid for a write event only
+        const bool scWrite = id == BLE_GATTS_EVT_WRITE && kynoplan::scCccdWrite(id, wr.handle, scCccd);
         BLEConnection *c = Bluefruit.Connection(conn);
         if (scWrite && c && c->secured() && c->bonded())
             c->saveCccd(); // as BLEGatt does for its own CCCDs; the file work runs on the callback task
-        out = scTracker.onLinkEvent(conn, scPort, scWrite);
+        out = scTracker.onLinkEvent(conn, scPort, scWrite && kynoplan::scIndicationsOn(wr.data, wr.len));
         break;
     }
     }

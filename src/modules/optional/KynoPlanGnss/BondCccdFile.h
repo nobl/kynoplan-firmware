@@ -12,9 +12,8 @@ namespace kynoplan
 
 enum class BondCccdSave : uint8_t { WRITTEN, UNCHANGED, REFUSED };
 
-// Writes only from the CCCD field on; REFUSED, nothing written, if keys or name do not parse. An old tail stays: the
+// f is open read-write. Writes only from the CCCD field on; REFUSED if keys or name do not parse. An old tail stays: the
 // loader ignores it, and truncate() of littlefs 1.7 destroys a file cut to a 128-byte block boundary.
-// File: an open read-write Adafruit LittleFS File on the device.
 template <class File> BondCccdSave bondCccdRewrite(File &f, size_t keyLen, const uint8_t *blob, size_t len)
 {
     if (len == 0 || len > 0xFF || !f.seek(0))

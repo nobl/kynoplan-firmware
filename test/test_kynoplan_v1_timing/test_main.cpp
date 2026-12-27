@@ -72,6 +72,7 @@ extern "C" void kpProbeEngineOnFrame() __asm__("_ZN8kynoplan14ProtocolEngine7onF
 #include <vector>
 // After the generated .pb.h (FrameCodec.h): the vectors fill its structs.
 #include "support/KpProtocolVectorsV1.h"
+#include "support/KynoPlanMemStorage.h"
 #include <unity.h>
 
 using namespace kynoplan;
@@ -104,33 +105,7 @@ void setTime(uint32_t tMs)
     Time::setTestMillis(BASE_MS + tMs);
 }
 
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    Bytes data;
-    bool exists = false;
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        if (!exists)
-            return ReadStatus::MISSING;
-        n = data.size() < cap ? data.size() : cap;
-        memcpy(buf, data.data(), n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t len) override
-    {
-        data.assign(buf, buf + len);
-        exists = true;
-        return true;
-    }
-    bool remove() override
-    {
-        data.clear();
-        exists = false;
-        return true;
-    }
-};
+using kptest::MemStorage;
 
 // Clock::nowMs() and monotonicMs() as the glue reads them, both from the test clock.
 struct TraceClock : Clock {

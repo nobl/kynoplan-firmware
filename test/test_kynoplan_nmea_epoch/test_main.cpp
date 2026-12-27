@@ -53,6 +53,7 @@ extern "C" void kpProbeSelectForPeriod() __asm__("_ZN8kynoplan15selectForPeriodE
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/NmeaEpochAssembler.h"
+#include "support/NmeaSentence.h"
 #include <TinyGPS++.h>
 #include <cstdio>
 #include <cstdlib>
@@ -70,16 +71,6 @@ constexpr int64_t DAY_2026_11_27 = 20784; // days since 1970-01-01
 constexpr int64_t DAY_2026_12_31 = 20818;
 constexpr int64_t DAY_2027_01_01 = 20819;
 constexpr const char *LATLON = "4807.038247,N,01131.000000,E";
-
-std::string nmea(const std::string &body)
-{
-    uint8_t sum = 0;
-    for (char c : body)
-        sum ^= (uint8_t)c;
-    char tail[8];
-    snprintf(tail, sizeof(tail), "*%02X\r\n", sum);
-    return "$" + body + tail;
-}
 
 std::string gga(const char *time, const char *latlon = LATLON, int quality = 1)
 {

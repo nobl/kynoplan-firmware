@@ -32,7 +32,7 @@ constexpr bool gattNotifyFits(uint16_t mtu, size_t len)
     return mtu >= GATT_MIN_MTU && len <= MAX_FRAME_BYTES && len + 3 <= mtu;
 }
 
-// The connection's notification queue (Bluefruit configPrphBandwidth(BANDWIDTH_MAX)), shared by every characteristic.
+// The connection's notification queue, shared by every characteristic: NRF52Bluetooth::setup() configures this depth.
 constexpr uint8_t GATT_HVN_QUEUE = 3;
 
 // kpTx notifications handed to the stack; the main loop takes, the BLE task completes. HVN_TX_COMPLETE counts every
@@ -81,9 +81,35 @@ class GattInFlight
 struct GattLink {
     virtual ~GattLink() {}
     virtual bool notifyEnabled(uint16_t connHandle) = 0;
-    // One notification of exactly len bytes in a slot of the shared queue (may wait for one); false: not queued.
+    // The shared queue has room now. Another characteristic can still take it before notify().
+    virtual bool slotFree(uint16_t connHandle) = 0;
+    // One notification of exactly len bytes in a slot of the shared queue, never waiting for one; false: not queued.
     virtual bool notify(uint16_t connHandle, const uint8_t *frame, size_t len) = 0;
 };
+
+// The shared queue's slots, as GattLink uses them. Stack: pause()/resume() keep the task that frees connections out, and
+// between them nothing waits: mtu() (0: not connected), freeSlots(), takeSlot(), giveSlot(), send().
+template <class Stack> bool gattSlotFree(Stack &stack, uint16_t connHandle)
+{
+    stack.pause();
+    const bool room = stack.mtu(connHandle) != 0 && stack.freeSlots(connHandle) != 0;
+    stack.resume();
+    return room;
+}
+
+// The slot goes back if the stack refuses the notification; an accepted one frees it at its HVN_TX_COMPLETE.
+template <class Stack> bool gattNotifyNow(Stack &stack, uint16_t connHandle, const uint8_t *frame, size_t len)
+{
+    stack.pause();
+    bool queued = false;
+    if (gattNotifyFits(stack.mtu(connHandle), len) && stack.takeSlot(connHandle)) {
+        queued = stack.send(connHandle, frame, len);
+        if (!queued)
+            stack.giveSlot(connHandle);
+    }
+    stack.resume();
+    return queued;
+}
 
 } // namespace kynoplan
 

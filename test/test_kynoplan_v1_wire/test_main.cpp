@@ -137,6 +137,7 @@ extern "C" const char kpProbeFrameMsg __asm__("kynoplan_gnss_v1_Frame_msg") __at
 #include <vector>
 // After the generated .pb.h (FrameCodec.h): the vectors fill its structs.
 #include "support/KpProtocolVectorsV1.h"
+#include "support/KynoPlanMemStorage.h"
 #include <unity.h>
 
 using namespace kynoplan;
@@ -940,37 +941,7 @@ static void test_senderPadding_negative_refused(void)
 
 namespace
 {
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    uint8_t data[1024];
-    size_t len = 0;
-    bool exists = false;
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        if (!exists)
-            return ReadStatus::MISSING;
-        n = len < cap ? len : cap;
-        memcpy(buf, data, n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t n) override
-    {
-        if (n > sizeof(data))
-            return false;
-        memcpy(data, buf, n);
-        len = n;
-        exists = true;
-        return true;
-    }
-    bool remove() override
-    {
-        exists = false;
-        len = 0;
-        return true;
-    }
-};
+using kptest::MemStorage;
 
 // Stands still: no test here depends on time passing outside the trace replays, which use TraceClock.
 struct FixedClock : Clock {

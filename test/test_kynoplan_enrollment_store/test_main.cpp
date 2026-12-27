@@ -83,6 +83,7 @@ extern "C" void kpProbeDefaultEnrollmentStorage() __asm__("_ZN8kynoplan24default
 #include "modules/optional/KynoPlanGnss/EnrollmentStore.h"
 #include "modules/optional/KynoPlanGnss/ServiceChanged.h"
 #include "support/AdminModuleTestShim.h"
+#include "support/KynoPlanMemStorage.h"
 #include "xmodem.h"
 #include <ErriezCRC32.h>
 #include <cstddef>
@@ -120,47 +121,7 @@ struct V1Image {
 } __attribute__((packed));
 static_assert(sizeof(V1Image) == V1_FILE_SIZE, "v1 layout");
 
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    std::vector<uint8_t> data;
-    bool exists = false;
-    bool failWrite = false;
-    bool failRemove = false;
-    bool failRead = false;
-    int writes = 0;
-    int attempts = 0; // every write call, failed or not
-
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        if (!exists)
-            return ReadStatus::MISSING;
-        if (failRead)
-            return ReadStatus::ERROR;
-        n = data.size() < cap ? data.size() : cap;
-        memcpy(buf, data.data(), n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t len) override
-    {
-        attempts++;
-        if (failWrite)
-            return false; // like AtomicFileStorage: the previous file is untouched
-        data.assign(buf, buf + len);
-        exists = true;
-        writes++;
-        return true;
-    }
-    bool remove() override
-    {
-        if (failRemove)
-            return false;
-        data.clear();
-        exists = false;
-        return true;
-    }
-};
+using kptest::MemStorage;
 
 MemStorage mem;
 

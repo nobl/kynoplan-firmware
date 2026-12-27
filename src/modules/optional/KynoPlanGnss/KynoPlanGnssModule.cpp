@@ -249,32 +249,40 @@ ProcessMessage KynoPlanGnssModule::handleReceived(const meshtastic_MeshPacket &)
     return ProcessMessage::STOP;
 }
 
-// BLE task (or the main loop on portduino): a copy only, no decode or crypto, no logging. Stamped at ingress, so a frame
-// the main loop takes after a link event is recognised as stale.
-void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
+// For logStacks(): the task a client frame arrives on, the BLE task on nRF52.
+void KynoPlanGnssModule::noteBleTask()
 {
-    if (!len)
-        return; // 3.11: an empty payload is no frame: no answer, no latch
-    const uint32_t link = linkGen.load(); // link before bleUp and conn: see onBleLinkEvent()
-    if (!bleUp.load() || linkDropped()) {
-        linkDownDrops++; // no want_config since the close, or a drop requested: nothing may change
-        return;
-    }
-    const uint32_t conn = connGen.load();
-    if (mailbox.push(data, len, link, conn))
-        wake();
-    else
-        fullDrops++;
 #if KYNOPLAN_GNSS_DIAG
     void *task = currentTask();
     if (task != loopTask)
-        bleTask = task; // for logStacks(); the BLE task on nRF52
+        bleTask = task;
 #endif
+}
+
+// BLE task (or the main loop on portduino): a copy only, no decode or crypto, no logging. Stamped at ingress, so the main
+// loop, which knows the path latch, recognises a stale frame and one from before the want_config.
+void KynoPlanGnssModule::onClientFrame(const uint8_t *data, size_t len)
+{
+    noteBleTask();
+    if (!len)
+        return;                           // 3.11: an empty payload is no frame: no answer, no latch
+    const uint32_t link = linkGen.load(); // link before bleUp, physUp and conn: see onBleLinkEvent()
+    const bool phoneUp = bleUp.load();
+    if (!physUp.load() || linkDropped()) {
+        linkDownDrops++; // no connection, or a drop requested: nothing may change
+        return;
+    }
+    const uint32_t conn = connGen.load();
+    if (mailbox.push(data, len, link, conn, kynoplan::Carrier::PORT300, phoneUp))
+        wake();
+    else
+        fullDrops++;
 }
 
 // BLE task: as onClientFrame(), on the GATT generation, which a want_config leaves alone (3.11).
 void KynoPlanGnssModule::onGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled)
 {
+    noteBleTask();
     if (!kynoplan::gattWriteAdmitted(mtu, kpTxEnabled, len)) {
         gattRefused++; // 3.1a, 3.11: no response, no latch
         return;
@@ -464,13 +472,23 @@ void KynoPlanGnssModule::syncLink()
     syncAwake();
 }
 
+// rxFrame is on the other path of a GATT-latched connection: it gets ERROR_TRANSPORT (3.11) whatever a want_config or a
+// ToRadio.disconnect did, as neither has a KynoPlan effect there.
+bool KynoPlanGnssModule::otherPathOfGattLatch() const
+{
+    return rxFrame.carrier == kynoplan::Carrier::PORT300 && engine.gattLatched() && processedPhysUp &&
+           rxFrame.connGen == processedConnGen;
+}
+
 bool KynoPlanGnssModule::handleOneFrame()
 {
     if (!mailbox.pop(rxFrame))
         return false;
     syncLink(); // a link event after the pop's frame was stamped makes it stale
     const bool gatt = rxFrame.carrier == kynoplan::Carrier::GATT;
-    if (rxFrame.linkGen == (gatt ? processedGattGen : processedLinkGen)) {
+    const bool configured = gatt || rxFrame.phoneUp;
+    const bool current = rxFrame.linkGen == (gatt ? processedGattGen : processedLinkGen);
+    if ((configured && current) || otherPathOfGattLatch()) {
         const uint32_t startMs = Time::getMillis();
         engine.onFrame(rxFrame.data, rxFrame.len, rxFrame.connGen, rxFrame.ingressMs, rxFrame.carrier);
         noteHeld(startMs, true);
@@ -480,6 +498,8 @@ bool KynoPlanGnssModule::handleOneFrame()
             LOG_DEBUG("KynoPlan GNSS: frame held the main loop %u ms (handshake %d, session %d)", (unsigned)heldMs,
                       (int)engine.handshakePending(), (int)engine.sessionLive());
 #endif
+    } else if (!configured) {
+        linkDownDrops++; // no want_config since the close: nothing may change
     } else {
         staleDrops++;
     }
@@ -550,8 +570,8 @@ int32_t KynoPlanGnssModule::runOnce()
     return RUN_SAME;
 }
 
-// The drop waits until the phone has received what the side queue held (SessionEnded / CANCELLED) or the grace ends,
-// whichever is first; dropBleLink() skips a connection that is gone or replaced.
+// The drop waits until the phone has received what the side queue or kpTx held (SessionEnded / CANCELLED) or the grace
+// ends, whichever is first; dropBleLink() skips a connection that is gone or replaced.
 uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
 {
     if (!dropPending.load())
@@ -560,7 +580,7 @@ uint32_t KynoPlanGnssModule::serviceDrop(uint32_t nowMs)
     if (!done && !Throttle::deadlinePassedAt(nowMs, dropDeadlineMs))
         return dropDeadlineMs - nowMs; // takeForPhone() or a tx complete wakes the module once it is delivered
 #if KYNOPLAN_GNSS_DIAG
-    LOG_DEBUG("KynoPlan GNSS: BLE link drop due (%s)", done ? "side queue delivered" : "grace ended");
+    LOG_DEBUG("KynoPlan GNSS: BLE link drop due (%s)", done ? "frames delivered" : "grace ended");
 #endif
     dropPending = false;
     dropBleLink();
@@ -725,10 +745,11 @@ void KynoPlanGnssModule::logStacks()
 void KynoPlanGnssModule::logDrops()
 {
 #if KYNOPLAN_GNSS_DIAG
-    const uint32_t drops = fullDrops.load() + linkDownDrops.load() + staleDrops;
+    const uint32_t drops = fullDrops.load() + linkDownDrops.load() + staleDrops + gattRefused.load();
     if (drops != loggedDrops && Throttle::hasElapsed(lastDropLogMs, DROP_LOG_INTERVAL_MS)) {
-        LOG_DEBUG("KynoPlan GNSS: %u frames dropped (mailbox full %u, link down %u, stale link %u)", (unsigned)drops,
-                  (unsigned)fullDrops.load(), (unsigned)linkDownDrops.load(), (unsigned)staleDrops);
+        LOG_DEBUG("KynoPlan GNSS: %u frames dropped (mailbox full %u, link down %u, stale link %u, kpRx refused %u)",
+                  (unsigned)drops, (unsigned)fullDrops.load(), (unsigned)linkDownDrops.load(), (unsigned)staleDrops,
+                  (unsigned)gattRefused.load());
         loggedDrops = drops;
         lastDropLogMs = Time::getMillis();
     }
@@ -875,12 +896,13 @@ bool KynoPlanGnssModule::Adapters::ephemeralKeyPair(uint8_t priv[32], uint8_t pu
     return kynoplan::crypto::p256GenerateKeyPair(priv, pub);
 }
 
-// BLE link up and not dropped, no link event the engine has not seen (SPEC 3.10, 5), and side-queue room, so nothing
-// is sealed for a frame that cannot be queued. Down: nothing sealed, a pending sample stays (counted at StopStream).
+// BLE link up and not dropped, no link event the engine has not seen (SPEC 3.10, 5), and room in the side queue or a kpTx
+// slot, so nothing is sealed for a frame that cannot be queued: a pending sample stays (counted at StopStream).
 bool KynoPlanGnssModule::Adapters::linkUp()
 {
     if (module.carrier == kynoplan::Carrier::GATT)
-        return gattUp() && module.gattInFlight.count() < kynoplan::GATT_MAX_IN_FLIGHT;
+        return gattUp() && module.gattInFlight.count() < kynoplan::GATT_MAX_IN_FLIGHT &&
+               gattLink()->slotFree(module.liveHandle.load());
     return service && module.bleUp.load() && !module.linkDropped() && module.linkGen.load() == module.processedLinkGen &&
            module.sideQueue.hasSpace();
 }

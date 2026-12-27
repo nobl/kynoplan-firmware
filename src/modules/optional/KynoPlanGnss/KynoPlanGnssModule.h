@@ -24,12 +24,12 @@
 #define KYNOPLAN_GNSS_DIAG 0
 #endif
 
-// Device glue for ProtocolEngine (SPEC 3.4, 3.10, 5, 9.6, 11): the BLE task only copies port-300 frames in and takes
-// queued answers out; the main loop does the rest. Answers reach the BLE PhoneAPI only, after the shared toPhoneQueue.
+// Device glue for ProtocolEngine: the BLE task only copies port-300 and kpRx frames in, the main loop does the rest.
+// Answers take the connection's path (3.11): kpTx, or the BLE PhoneAPI's side queue after the shared toPhoneQueue.
 class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThread
 {
   public:
-    // requestDrop(): how long the side queue may drain (SessionEnded, CANCELLED) before the link is dropped anyway.
+    // requestDrop(): how long the side queue or kpTx may drain (SessionEnded, CANCELLED) before the link drops anyway.
     static constexpr uint32_t DROP_GRACE_MS = 1000;
 
     explicit KynoPlanGnssModule(kynoplan::EnrollmentStorage &storage = kynoplan::defaultEnrollmentStorage());
@@ -45,7 +45,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     void onBleLinkEvent(KynoplanBleLinkEvent ev, const KynoplanBlePeer *peer = nullptr);
     // Main loop: the peer address the processed connection had at its CONNECTED. False: no connection.
     static bool linkPeerAddress(kynoplan::BleAddress &out);
-    // BLE ingress (MeshService::handleToRadio()): a copy stamped with the current link, or dropped while the link is down.
+    // BLE ingress (MeshService::handleToRadio()): a copy stamped with the current link, or dropped without a connection.
     void onClientFrame(const uint8_t *data, size_t len);
     // BLE task, kpRx (v1.2 3.1a): a copy stamped with the connection's GATT generation, needing no want_config.
     void onGattWrite(const uint8_t *data, size_t len, uint16_t mtu, bool kpTxEnabled);
@@ -149,8 +149,9 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     };
 
     void wake();
-    // Drain-then-drop (main loop): the physical drop once the side queue is delivered or the grace is over. Returns the
-    // ms until it must be looked at again (UINT32_MAX: nothing pending).
+    void noteBleTask();
+    // Drain-then-drop (main loop): the physical drop once everything queued is delivered or the grace is over. Returns
+    // the ms until it must be looked at again (UINT32_MAX: nothing pending).
     uint32_t serviceDrop(uint32_t nowMs);
     // Disconnects the requested connection, only if it is still the live one (checked under linkLock).
     void dropBleLink();
@@ -159,6 +160,7 @@ class KynoPlanGnssModule : public SinglePortModule, private concurrency::OSThrea
     void releasePhonePackets();
     // One queued frame, judged against the link it arrived on, at its ingress instant. False: the mailbox was empty.
     bool handleOneFrame();
+    bool otherPathOfGattLatch() const;
     void syncLink();
     void syncAwake();
     // The GPS thread's GST flag, read once and given to the assembler's wait and GetCapabilities alike.

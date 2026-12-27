@@ -91,6 +91,8 @@ extern "C" void kpProbeStreamSampleSent() __asm__("_ZN8kynoplan6Stream10sampleSe
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
+#include "support/KynoPlanMemStorage.h"
+#include "support/NmeaSentence.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -121,33 +123,7 @@ constexpr uint32_t STREAM_ID = 0x51A7E001;
 const Availability AVAILABLE = kynoplan_gnss_v1_Availability_AVAILABILITY_AVAILABLE;
 const Availability NO_GNSS = kynoplan_gnss_v1_Availability_AVAILABILITY_NO_GNSS;
 
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    Bytes data;
-    bool exists = false;
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        if (!exists)
-            return ReadStatus::MISSING;
-        n = data.size() < cap ? data.size() : cap;
-        memcpy(buf, data.data(), n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t len) override
-    {
-        data.assign(buf, buf + len);
-        exists = true;
-        return true;
-    }
-    bool remove() override
-    {
-        data.clear();
-        exists = false;
-        return true;
-    }
-};
+using kptest::MemStorage;
 
 struct FakeClock : Clock {
     uint32_t ms = T0;
@@ -940,16 +916,6 @@ static void test_no_fix_fields_never_position_altitude_speed_course(void)
     TEST_ASSERT_EQUAL_UINT32(2, st.epochs_total);
     TEST_ASSERT_EQUAL_UINT32(2, st.invalid_epochs_total);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_ReceiverState_RECEIVER_STATE_ACQUIRING, st.receiver_state);
-}
-
-std::string nmea(const std::string &body)
-{
-    uint8_t sum = 0;
-    for (char c : body)
-        sum ^= (uint8_t)c;
-    char tail[8];
-    snprintf(tail, sizeof(tail), "*%02X\r\n", sum);
-    return "$" + body + tail;
 }
 
 // 9.3 through the real assembler: dead reckoning (quality 6, mode E), manual (7, M) and simulated (8, S) positions are

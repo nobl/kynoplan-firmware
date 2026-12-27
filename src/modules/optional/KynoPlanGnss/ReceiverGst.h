@@ -27,10 +27,10 @@ enum class GstAnswer : uint8_t { ACCEPTED, REFUSED, UNANSWERED };
 // One power session's GST, non-blocking: service() sends, onByte() reads the answer from the GPS drain. Due
 // RECEIVER_GST_SETTLE_MS after arm(); unanswered pairs repeat until an answer or clear(). GPS thread only.
 struct ReceiverGstSession {
-    bool pending = false;  // a pair is due at dueMs
-    bool awaiting = false; // a command is out; its answer window ends at dueMs
-    bool retried = false;  // the early retry is spent: later ones are slow
-    bool accepted = false; // the receiver acknowledged GST this session
+    bool pending = false;         // a pair is due at dueMs
+    bool awaiting = false;        // a command is out; its answer window ends at dueMs
+    bool earlyRetrySpent = false; // later retries are slow
+    bool accepted = false;        // the receiver acknowledged GST this session
     GstAnswer last = GstAnswer::UNANSWERED;
     uint8_t sent = 0;  // commands of the current pair
     uint8_t ackAt = 0; // characters of the answer line matched; 0 outside one begun after the command
@@ -97,8 +97,8 @@ struct ReceiverGstSession {
         accepted = a == GstAnswer::ACCEPTED;
         pending = a == GstAnswer::UNANSWERED;
         if (pending) {
-            dueMs = pairMs + (retried ? RECEIVER_GST_SLOW_RETRY_MS : RECEIVER_GST_RETRY_MS);
-            retried = true;
+            dueMs = pairMs + (earlyRetrySpent ? RECEIVER_GST_SLOW_RETRY_MS : RECEIVER_GST_RETRY_MS);
+            earlyRetrySpent = true;
         }
     }
 

@@ -55,6 +55,8 @@
 #include "gps/GPS.h"
 #include "gps/RTC.h"
 #include "mesh/NodeDB.h"
+#include "support/KynoPlanGpsShim.h"
+#include "support/NmeaSentence.h"
 #include <HardwareSerial.h>
 #include <cstdio>
 #include <string>
@@ -63,42 +65,6 @@
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
 #include "modules/optional/KynoPlanGnss/ReceiverGst.h"
 #endif
-
-class GpsTestShim : public GPS
-{
-  public:
-    static void setSerial(HardwareSerial *serial) { _serial_gps = serial; }
-    void prime()
-    {
-        gnssModel = GNSS_MODEL_MTK; // neither u-blox nor Airoha, and native has no standby pin: hard sleep, as the X1
-        GPSInitFinished = true;
-    }
-    void primeAiroha()
-    {
-        gnssModel = GNSS_MODEL_AG3335; // the X1's receiver; preset, so setup() skips the probe
-        detectedBaud = 0;              // not a probe result: setup() writes no probe cache file
-        GPSInitFinished = true;
-    }
-    bool runSetup() { return setup(); }
-    GnssModel_t probeAirohaStep()
-    {
-        currentStep = 3; // the probe's Airoha family step
-        return probe(9600);
-    }
-    void power(GPSPowerState s) { setPowerState(s); }
-    int32_t tick() { return runOnce(); }
-    unsigned long scheduledInterval() const { return interval; }
-    void scheduleIn(unsigned long ms) { setInterval(ms); }
-    GPSPowerState state() const { return powerState; }
-    uint32_t readerChars() const
-    {
-#ifndef TINYGPS_OPTION_NO_STATISTICS
-        return reader.charsProcessed();
-#else
-        return 0;
-#endif
-    }
-};
 
 namespace
 {
@@ -172,16 +138,6 @@ class ScriptedSerial : public HardwareSerial
     uint32_t heldAtMs = 0;
     size_t pos = 0;
 };
-
-std::string nmea(const std::string &body)
-{
-    uint8_t cs = 0;
-    for (char c : body)
-        cs ^= (uint8_t)c;
-    char tail[8];
-    snprintf(tail, sizeof(tail), "*%02X\r\n", cs);
-    return "$" + body + tail;
-}
 
 // One second of receiver output: a fixed 3D fix, UTC 12:00:00 + second, 1 Jan 2030 (past any BUILD_EPOCH).
 std::string burst(uint32_t second)

@@ -665,6 +665,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
     case meshtastic_AdminMessage_delete_file_request_tag: {
         LOG_DEBUG("Client requests delete file: %s", r->delete_file_request);
+
 #ifdef FSCom
         // Same guard as XModem: on meshtasticd FSCom is the host filesystem, and ".." would leave the node's storage.
         if (!isValidFilename(r->delete_file_request)) {

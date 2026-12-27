@@ -155,7 +155,8 @@ bool isValidFilename(const char *name)
     if (!name || name[0] == '\0')
         return false;
 #if defined(KYNOPLAN_GNSS_STREAM)
-    // Neither the enhanced-GNSS identity key file nor the BLE bond store may be read, written or deleted by a client.
+    // No client may read, write or delete the enhanced-GNSS identity key file, the Service Changed record (it lists
+    // bonded identities) or the BLE bond store.
     if (kynoplan::EnrollmentStore::isProtectedPath(name) || kynoplan::EnrollmentStore::isBondStorePath(name))
         return false;
 #endif

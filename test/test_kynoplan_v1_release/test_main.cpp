@@ -70,6 +70,7 @@ extern "C" void kpProbeLinkPolicyAdvance() __asm__("_ZN8kynoplan10LinkPolicy7adv
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
 #include "modules/optional/KynoPlanGnss/generated/kynoplan_gnss.pb.h" // the vector header's message types
 #include "support/KpProtocolVectorsV1.h"
+#include "support/KynoPlanMemStorage.h"
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -504,33 +505,7 @@ Frame frameOf(pb_size_t tag, uint32_t requestId)
     return f;
 }
 
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    Bytes data;
-    bool exists = false;
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        if (!exists)
-            return ReadStatus::MISSING;
-        n = data.size() < cap ? data.size() : cap;
-        memcpy(buf, data.data(), n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t len) override
-    {
-        data.assign(buf, buf + len);
-        exists = true;
-        return true;
-    }
-    bool remove() override
-    {
-        data.clear();
-        exists = false;
-        return true;
-    }
-};
+using kptest::MemStorage;
 
 struct FakeClock : Clock {
     uint32_t ms = 0;

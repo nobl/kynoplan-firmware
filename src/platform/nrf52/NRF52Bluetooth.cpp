@@ -13,6 +13,7 @@
 #include <bluefruit.h>
 #include <utility/bonding.h>
 #if defined(KYNOPLAN_GNSS_STREAM)
+#include "modules/optional/KynoPlanGnss/GattCarrier.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGatt.h"
 #include "modules/optional/KynoPlanGnss/KynoPlanGnssHooks.h"
 #endif
@@ -418,6 +419,10 @@ void NRF52Bluetooth::setup()
     LOG_INFO("Init the Bluefruit nRF52 module");
     Bluefruit.autoConnLed(false);
     Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
+#if defined(KYNOPLAN_GNSS_STREAM)
+    // BANDWIDTH_MAX with the notification queue depth that kpTx's flow control counts on.
+    Bluefruit.configPrphConn(247, 100, kynoplan::GATT_HVN_QUEUE, BLE_GATTC_WRITE_CMD_TX_QUEUE_SIZE_DEFAULT);
+#endif
     if (!Bluefruit.begin()) {
         // Without this check the node would silently run without BLE. The usual cause on nRF52 is
         // sd_ble_enable() rejecting our RAM base: the linker RAM ORIGIN

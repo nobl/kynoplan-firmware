@@ -45,7 +45,7 @@ void kynoplanGnssReceiverPoweredUp(uint32_t nowMs);
 // When any receiver leaves ACTIVE/IDLE: its power session's GST ends, and a waiting command with it.
 void kynoplanGnssReceiverPoweredDown();
 // runOnce(), right after a drain that fed every byte to kynoplanGnssOnNmeaByte(): sends a due GST command or ends an
-// unanswered one, never waiting; an unanswered pair is retried once.
+// unanswered one, never waiting; unanswered pairs repeat until the receiver answers.
 void kynoplanGnssReceiverService(const KynoplanReceiverIo &io, uint32_t nowMs);
 // An IDLE drain without a stream, while a GST command waits for its answer: each byte goes only to the answer matcher.
 bool kynoplanGnssReceiverAwaitsAnswer();

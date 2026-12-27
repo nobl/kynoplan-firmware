@@ -10,7 +10,7 @@
 //     nothing in flight.
 //   - KynoPlanGnssModule (KynoPlanGnssModule.cpp): onGattWrite() (the kpRx ingress: MTU >= 236, kpTx enabled, at most
 //     244 bytes, no want_config needed, stamped with the GATT generation that a want_config does not bump), the
-//     KPTX_UNSUBSCRIBED link event, the Adapters on the GATT carrier (linkUp: kpTx on and fewer than 2 in flight;
+//     KPTX_UNSUBSCRIBED link event, the Adapters on the GATT carrier (linkUp: kpTx on, fewer than 2 in flight and a free slot;
 //     queueEmpty: none in flight; sendFrame: one GattLink::notify, never the side queue), useCarrier()'s side-queue
 //     flush at a GATT latch, onGattTxComplete() (a wake only for kpTx's flow or a pending drop), and drain-then-drop
 //     waiting until no kpTx notification can still be queued: HVN_TX_COMPLETE counts every characteristic's
@@ -46,9 +46,12 @@
 // Service Changed CCCD is never restored. bondCccdRewrite() (BondCccdFile.h, linked in its place by -Wl,--wrap) must repair such
 // a file and write blobs of any length so that Bluefruit's loader reads them, never touch the key and name fields, skip an
 // unchanged blob and refuse a file whose fields do not parse. Regressions guarded: the misplaced field kept, a tail left behind a
-// shorter blob, the keys or name rewritten, a write for an unchanged blob, a write into an unparseable file. Hardware-only: the
-// table walk (UUIDs, permissions, declaration values), the CCCD restore order, saveCccd(), the confirm event and the file write
-// (ServiceChanged.h is the logic, KynoPlanGatt.cpp the glue).
+// shorter blob, the keys or name rewritten, a write for an unchanged blob, a write into an unparseable file.
+// scWalkTable() hashes the table and finds the Service Changed CCCD, seeded with the firmware version, so a phone that saw
+// another firmware in between is told again. Regressions guarded: a layout change the hash misses, the wrong CCCD, a CCCD
+// write that turns indications off spending a try. Hardware-only: the SoftDevice's side of the table reader (permissions
+// included), the CCCD restore order, saveCccd(), the event filter, the confirm event and the file write (ServiceChanged.h is
+// the logic, KynoPlanGatt.cpp the glue).
 //
 // Regressions guarded: a frame on the other path answered, processed, or answered on its own path; the latch set by a
 // malformed frame or not set by the first decodable one; a secure envelope's ERROR_TRANSPORT counted as an envelope
@@ -60,8 +63,9 @@
 // 233 bytes; a drop on GATT before its notifications left; a UUID byte off.
 //
 // Hardware-only (not reachable natively): the Bluefruit attribute table (begin() results, security mode, the refused
-// kpTx read, no advertising), the real MTU exchange, BLECharacteristic::notify() and Bluefruit's shared queue slots,
-// and the flow count, which a fromNum completion can still free early (GattInFlight states it; drained() cannot).
+// kpTx read, no advertising), the real MTU exchange, Bluefruit's shared queue slots behind gattSlotFree() and
+// gattNotifyNow() (a fake stack here; the scheduler pause and the semaphore are KynoPlanGatt.cpp's), and the flow count, which a
+// fromNum completion can still free early (GattInFlight states it; drained() cannot).
 //
 // Without KYNOPLAN_GNSS_STREAM the module is not compiled: the suite checks that the GATT ingress is not linked.
 #include "MeshTypes.h" // BEFORE TestUtil.h
@@ -83,7 +87,11 @@ extern "C" void kpProbeGattWrite() __asm__("_Z23kynoplanGnssOnGattWritePKhmtb") 
 #include "platform/portduino/PortduinoGlue.h"
 #include "support/AuthPipelineHarness.h"
 #include "support/FakeGpsSerial.h"
+#include "support/KynoPlanGpsShim.h"
+#include "support/KynoPlanMemStorage.h"
+#include "support/KynoPlanPhone.h"
 #include "support/KynoPlanTestClient.h"
+#include "support/NmeaSentence.h"
 #include <deque>
 #include <memory>
 #include <string>
@@ -100,66 +108,22 @@ static constexpr int PHONE_QUEUE_SLOTS = 8;
 static constexpr uint32_t T0 = 1000000;
 static constexpr uint16_t MTU = 247;
 
-class TestPhone : public PhoneAPI
-{
-  public:
-    TestPhone() { api_type = TYPE_BLE; }
+using kptest::MemStorage;
 
-  protected:
-    bool checkIsConnected() override { return true; }
-};
-
-/// GPS.h befriends this name: a real GPS object, so availability is AVAILABLE and the tap feeds epochs.
-class GpsTestShim : public GPS
-{
-  public:
-    static void setSerial(HardwareSerial *serial) { _serial_gps = serial; }
-    void prime()
-    {
-        gnssModel = GNSS_MODEL_MTK;
-        GPSInitFinished = true;
-    }
-};
-
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    Bytes data;
-    bool exists = false;
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        if (!exists)
-            return ReadStatus::MISSING;
-        n = data.size() < cap ? data.size() : cap;
-        memcpy(buf, data.data(), n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t len) override
-    {
-        data.assign(buf, buf + len);
-        exists = true;
-        return true;
-    }
-    bool remove() override
-    {
-        data.clear();
-        exists = false;
-        return true;
-    }
-};
-
-/// kpTx as the BLE stack offers it: every notification recorded, the CCCD and the stack's acceptance scripted.
+/// kpTx as the BLE stack offers it: every notification recorded; the CCCD, the free queue slot and the stack's
+/// acceptance scripted.
 struct FakeKpTx : GattLink {
     bool enabled = true;
+    bool slot = true;
     bool accepts = true;
     std::deque<Bytes> sent;
     size_t notifies = 0;
     bool notifyEnabled(uint16_t) override { return enabled; }
+    bool slotFree(uint16_t) override { return slot; }
     bool notify(uint16_t, const uint8_t *frame, size_t len) override
     {
         notifies++;
-        if (!accepts)
+        if (!slot || !accepts)
             return false;
         sent.emplace_back(frame, frame + len);
         return true;
@@ -177,14 +141,6 @@ static std::unique_ptr<KpClient> client;
 static std::deque<Bytes> kynoFrames; // port-300 payloads read from FromRadio
 static bool autoComplete = true;     // gattRecv() reports each notification transmitted
 static uint32_t utcSecond = 0;
-
-static void writeToRadio(PhoneAPI &api, const meshtastic_ToRadio &tr)
-{
-    uint8_t buf[meshtastic_ToRadio_size];
-    const size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_ToRadio_msg, &tr);
-    TEST_ASSERT_GREATER_THAN(0, len);
-    api.handleToRadio(buf, len);
-}
 
 static void wantConfig()
 {
@@ -312,16 +268,6 @@ static void gattSession()
     TEST_ASSERT_EQUAL(EnrollResult::OK, kpModule->storeForTest().addSlot(s, false));
     client->connect(kpModule->storeForTest().identityPublic());
     TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
-}
-
-static std::string nmea(const std::string &body)
-{
-    uint8_t cs = 0;
-    for (char c : body)
-        cs ^= (uint8_t)c;
-    char tail[8];
-    snprintf(tail, sizeof(tail), "*%02X\r\n", cs);
-    return "$" + body + tail;
 }
 
 /// One receiver epoch through the GPS tap (1 s of clock), then the module's run.
@@ -457,6 +403,117 @@ void test_gatt_rules_at_their_boundaries(void)
     TEST_ASSERT_FALSE_MESSAGE(d.drained(), "kpTx may be the last of the queue");
     d.completed(1);
     TEST_ASSERT_TRUE(d.drained());
+}
+
+// ---- the notification queue's slots
+
+/// The nRF52 side of gattSlotFree() / gattNotifyNow() scripted: every call between pause and resume is recorded, one
+/// outside fails the case, and so does any use of a connection that is gone.
+struct FakeHvnStack {
+    uint16_t linkMtu = MTU; // 0: the connection is gone
+    unsigned slots = GATT_HVN_QUEUE;
+    bool accepts = true;
+    int paused = 0;
+    std::string calls;
+    Bytes sent;
+
+    void pause()
+    {
+        TEST_ASSERT_EQUAL_MESSAGE(0, paused++, "nested pause");
+        calls += "[";
+    }
+    void resume()
+    {
+        TEST_ASSERT_EQUAL_MESSAGE(1, paused--, "resume without pause");
+        calls += "]";
+    }
+    uint16_t mtu(uint16_t)
+    {
+        TEST_ASSERT_EQUAL_MESSAGE(1, paused, "the connection read while the BLE task may delete it");
+        return linkMtu;
+    }
+    unsigned freeSlots(uint16_t)
+    {
+        use('f');
+        return slots;
+    }
+    bool takeSlot(uint16_t)
+    {
+        use('t');
+        if (!slots)
+            return false;
+        slots--;
+        return true;
+    }
+    void giveSlot(uint16_t)
+    {
+        use('g');
+        slots++;
+    }
+    bool send(uint16_t, const uint8_t *frame, size_t len)
+    {
+        use('s');
+        if (accepts)
+            sent.assign(frame, frame + len);
+        return accepts;
+    }
+
+  private:
+    void use(char c)
+    {
+        TEST_ASSERT_EQUAL_MESSAGE(1, paused, "the connection used while the BLE task may delete it");
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(0, linkMtu, "a connection that is gone was used");
+        calls += c;
+    }
+};
+
+// One notification takes one shared slot and keeps it until its HVN_TX_COMPLETE; a refused one gives it back, or the
+// queue would shrink for every characteristic until the link ends. The connection is only touched between pause and
+// resume. Kills a leaked slot, a second release on success, a send outside the pause and a missing resume.
+void test_gatt_notify_now_keeps_the_slot_only_of_an_accepted_notification(void)
+{
+    const Bytes frame = {1, 2, 3};
+    FakeHvnStack ok;
+    TEST_ASSERT_TRUE(gattNotifyNow(ok, 0, frame.data(), frame.size()));
+    TEST_ASSERT_EQUAL_STRING("[ts]", ok.calls.c_str());
+    TEST_ASSERT_EQUAL(GATT_HVN_QUEUE - 1, ok.slots);
+    TEST_ASSERT_TRUE(ok.sent == frame);
+
+    FakeHvnStack refused;
+    refused.accepts = false;
+    TEST_ASSERT_FALSE(gattNotifyNow(refused, 0, frame.data(), frame.size()));
+    TEST_ASSERT_EQUAL_STRING("[tsg]", refused.calls.c_str());
+    TEST_ASSERT_EQUAL(GATT_HVN_QUEUE, refused.slots);
+}
+
+// No free slot, no connection or an MTU that would split the frame: false at once, with nothing sent and no slot moved.
+// Kills a wait or a send without a slot, and a use of the connection after it was freed.
+void test_gatt_notify_now_and_slot_free_without_slot_link_or_mtu(void)
+{
+    const Bytes frame = {1, 2, 3};
+    FakeHvnStack full;
+    full.slots = 0;
+    TEST_ASSERT_FALSE(gattSlotFree(full, 0));
+    TEST_ASSERT_FALSE(gattNotifyNow(full, 0, frame.data(), frame.size()));
+    TEST_ASSERT_EQUAL_STRING("[f][t]", full.calls.c_str());
+    TEST_ASSERT_EQUAL(0, full.slots);
+
+    FakeHvnStack gone;
+    gone.linkMtu = 0;
+    TEST_ASSERT_FALSE(gattSlotFree(gone, 0));
+    TEST_ASSERT_FALSE(gattNotifyNow(gone, 0, frame.data(), frame.size()));
+    TEST_ASSERT_EQUAL_STRING("[][]", gone.calls.c_str());
+
+    FakeHvnStack narrow;
+    narrow.linkMtu = GATT_MIN_MTU - 1;
+    TEST_ASSERT_FALSE(gattNotifyNow(narrow, 0, frame.data(), frame.size()));
+    TEST_ASSERT_EQUAL_STRING("[]", narrow.calls.c_str());
+
+    FakeHvnStack last;
+    last.slots = 1;
+    TEST_ASSERT_TRUE_MESSAGE(gattSlotFree(last, 0), "control: the last slot is a free one");
+    TEST_ASSERT_EQUAL_STRING("[f]", last.calls.c_str());
+    TEST_ASSERT_EQUAL_MESSAGE(1, last.slots, "a look takes nothing");
 }
 
 // ---- path latch
@@ -605,6 +662,63 @@ void test_gatt_latch_flushes_an_unread_port300_answer(void)
     expectNothingOnFromRadio("the late port-300 answer is gone");
 }
 
+// 3.11: a port-300 frame on a GATT-latched connection gets ERROR_TRANSPORT whatever the Meshtastic app did: with no
+// want_config at all on the link, after a ToRadio.disconnect, and when a want_config overtook the queued frame. Kills
+// the frame dropped as "link down" or as stale: its sender would wait for an answer that never comes.
+void test_port300_frame_on_a_gatt_latch_gets_error_transport_without_a_current_want_config(void)
+{
+    gattSend(caps(1));
+    gattRecv();
+    expectLatch(true, Carrier::GATT, "control: GATT latched");
+    port300Send(caps(2));
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT, 2, "no want_config on the link yet");
+
+    meshtasticAppConfig();
+    toRadioDisconnect();
+    port300Send(caps(3));
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT, 3, "after a ToRadio.disconnect");
+
+    wantConfig();
+    runModule();
+    port300Write(caps(4)); // queued, then made stale before the main loop took it
+    wantConfig();
+    runModule();
+    expectError(gattRecv(), kynoplan_gnss_v1_ErrorCode_ERROR_TRANSPORT, 4, "a want_config overtook the frame");
+
+    TEST_ASSERT_TRUE(kpTx.sent.empty());
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->linkDownDropsForTest());
+    TEST_ASSERT_EQUAL_UINT32(0, kpModule->staleDropsForTest());
+}
+
+// Control of the above: with no latch a port-300 frame before the want_config, or overtaken by one, is dropped, answered
+// nowhere and latches nothing. A frame of an earlier connection gets nothing on the next one's kpTx either. Kills the
+// exception for the GATT latch applied to every connection.
+void test_port300_frame_without_a_latch_or_of_an_earlier_connection_is_dropped(void)
+{
+    port300Send(caps(1));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->linkDownDropsForTest(), "no want_config yet");
+    expectLatch(false, Carrier::PORT300, "a dropped frame latches nothing");
+    wantConfig();
+    runModule();
+    port300Write(caps(2));
+    wantConfig();
+    runModule();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, kpModule->staleDropsForTest(), "overtaken by a want_config");
+    expectLatch(false, Carrier::PORT300, "a stale frame latches nothing");
+    expectNothingOnFromRadio("no answer to a dropped frame");
+
+    gattSend(caps(5));
+    gattRecv();
+    expectLatch(true, Carrier::GATT, "control: this connection latched GATT");
+    port300Write(caps(3)); // of this connection, taken only on the next one
+    kynoplanGnssOnBleDisconnected(ble);
+    kynoplanGnssOnBleLinkEvent(KynoplanBleLinkEvent::CONNECTED);
+    kynoplanGnssOnGattWrite(caps(4).data(), caps(4).size(), MTU, true);
+    runModule();
+    TEST_ASSERT_EQUAL_MESSAGE(1, kpTx.sent.size(), "only the new connection's frame is answered");
+    TEST_ASSERT_EQUAL_UINT32(4, decode(gattRecv()).request_id);
+}
+
 // ---- Meshtastic restarts and the unsubscribe
 
 // 3.11: on a GATT-latched connection a want_config and a ToRadio.disconnect change no KynoPlan state: the session,
@@ -708,6 +822,30 @@ void test_sample_waits_for_an_idle_kptx(void)
     TEST_ASSERT_EQUAL(1, kpTx.sent.size());
     const SecureMessage s = client->open(gattRecv());
     TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_sample_tag, s.which_body);
+}
+
+// The queue slots are shared, so Meshtastic's notifications can hold all of them with nothing of ours in flight: a
+// sample is then neither handed over nor sealed, stays pending, and goes out by itself once a slot is free, with the
+// next envelope counter (client->open() requires it). Kills linkUp() without slotFree(): the sample would be sealed,
+// refused by the stack and lost with its counter.
+void test_sample_waits_unsealed_for_a_free_notification_slot(void)
+{
+    gattSession();
+    client->startStream(1000);
+    TEST_ASSERT_EQUAL_UINT8(0, kpModule->gattInFlightForTest());
+    const size_t before = kpTx.notifies;
+    kpTx.slot = false;
+    feedEpoch();
+    TEST_ASSERT_EQUAL_MESSAGE(before, kpTx.notifies, "nothing handed to a full queue");
+    TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().stream().hasPending(), "the sample is kept");
+    kpTx.slot = true; // no completion of ours announces it
+    const long due = kpModule->dueInForTest();
+    TEST_ASSERT_LESS_OR_EQUAL_MESSAGE(100, due, "looked at again soon, not at the next epoch");
+    Time::advanceTestMillis(due > 0 ? due : 0);
+    kpModule->runOnceForTest();
+    TEST_ASSERT_EQUAL_MESSAGE(before + 1, kpTx.notifies, "sent once a slot is free");
+    TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_sample_tag, client->open(gattRecv()).which_body);
+    TEST_ASSERT_FALSE(kpModule->engineForTest().stream().hasPending());
 }
 
 // 9.6 on GATT: StopStream with a notification in flight drops and counts the pending sample instead of handing it
@@ -1061,6 +1199,156 @@ void test_sc_cccd_write_rearms_a_spent_link_once(void)
     TEST_ASSERT_TRUE(ScOutcome::NONE == t.onLinkEvent(1, port, true)); // sent: never twice
 }
 
+/// An attribute table for scWalkTable(), handles from 1.
+struct FakeTable : AttributeTableReader {
+    struct Row {
+        uint16_t sig;
+        Bytes uuid;
+        Bytes metadata;
+        Bytes value;
+        bool readable;
+    };
+    std::vector<Row> rows;
+    int valuesRead = 0;
+
+    void sig(uint16_t uuid, Bytes value = {}, uint8_t perm = 0x11)
+    {
+        rows.push_back({uuid, {(uint8_t)uuid, (uint8_t)(uuid >> 8)}, {perm, 0x02}, value, true});
+    }
+    void vendor(uint8_t tag, uint8_t perm = 0x11) { rows.push_back({0, Bytes(16, tag), {perm, 0x02}, {}, true}); }
+    bool attribute(uint16_t handle, ScAttribute &out) override
+    {
+        if (handle > rows.size())
+            return false;
+        const Row &r = rows[handle - 1];
+        out.sigUuid = r.sig;
+        out.uuidLen = r.uuid.size();
+        memcpy(out.uuid, r.uuid.data(), r.uuid.size());
+        out.metadataLen = r.metadata.size();
+        memcpy(out.metadata, r.metadata.data(), r.metadata.size());
+        return true;
+    }
+    bool value(uint16_t handle, uint8_t *buf, size_t cap, size_t &len) override
+    {
+        valuesRead++;
+        const Row &r = rows[handle - 1];
+        len = r.value.size(); // the whole length, as the SoftDevice reports it for a short buffer
+        memcpy(buf, r.value.data(), len < cap ? len : cap);
+        return r.readable;
+    }
+};
+
+/// Handles: 1 a service, 2-4 a notifying characteristic with a CCCD, 5-7 Service Changed with its own, 8-10 a vendor
+/// service with a characteristic and one more CCCD (11).
+static FakeTable scTable()
+{
+    FakeTable t;
+    t.sig(SC_UUID_SERVICE_PRIMARY, {0x01, 0x18});
+    t.sig(SC_UUID_CHARACTERISTIC, {0x10, 3, 0, 0x19, 0x2a});
+    t.sig(0x2A19);
+    t.sig(SC_UUID_CCCD);
+    t.sig(SC_UUID_CHARACTERISTIC, {0x20, 6, 0, 0x05, 0x2a});
+    t.sig(SC_UUID_SERVICE_CHANGED);
+    t.sig(SC_UUID_CCCD);
+    t.sig(SC_UUID_SERVICE_PRIMARY, Bytes(16, 0xAD));
+    t.sig(SC_UUID_CHARACTERISTIC, Bytes(19, 0xAE));
+    t.vendor(0xAE);
+    t.sig(SC_UUID_CCCD);
+    return t;
+}
+
+// The walk's three finds: the last handle, the CCCD of Service Changed (neither an earlier nor a later characteristic's),
+// and the declarations, the only values it reads. Kills the first or the last CCCD taken, a last handle off by one, and
+// characteristic values (which change at run time) read into the hash.
+void test_sc_table_walk_finds_the_service_changed_cccd_and_the_last_handle(void)
+{
+    FakeTable t = scTable();
+    const ScTable w = scWalkTable(t, SC_HASH);
+    TEST_ASSERT_EQUAL_UINT16(11, w.last);
+    TEST_ASSERT_EQUAL_UINT16(7, w.cccd);
+    TEST_ASSERT_EQUAL_UINT16(5, w.declarations);
+    TEST_ASSERT_EQUAL_INT(5, t.valuesRead);
+    FakeTable without = scTable();
+    without.rows[5].sig = 0x2A00; // no Service Changed value: no CCCD of it either
+    TEST_ASSERT_EQUAL_UINT16(0, scWalkTable(without, SC_HASH).cccd);
+    FakeTable empty;
+    const ScTable e = scWalkTable(empty, SC_HASH);
+    TEST_ASSERT_EQUAL_UINT16(0, e.last);
+    TEST_ASSERT_EQUAL_UINT16(0, e.cccd);
+    TEST_ASSERT_EQUAL_HEX32(SC_HASH, e.hash);
+    FakeTable unread = scTable();
+    unread.rows[0].readable = false;
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(4, scWalkTable(unread, SC_HASH).declarations, "an unreadable declaration is not counted");
+}
+
+// The hash covers what a phone caches: UUIDs, permissions, declaration values, their order and count, and the seed. The
+// same table gives the same hash; a characteristic's own value does not count. Kills each part left out.
+void test_sc_table_hash_changes_with_everything_a_phone_caches(void)
+{
+    FakeTable t = scTable();
+    const uint32_t h = scWalkTable(t, SC_HASH).hash;
+    TEST_ASSERT_EQUAL_HEX32(h, scWalkTable(t, SC_HASH).hash);
+    FakeTable value = scTable();
+    value.rows[2].value = {99};
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(h, scWalkTable(value, SC_HASH).hash, "a battery level is no layout change");
+    FakeTable uuid = scTable();
+    uuid.rows[9].uuid[12] ^= 1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(h, scWalkTable(uuid, SC_HASH).hash, "a UUID");
+    FakeTable perm = scTable();
+    perm.rows[9].metadata[0] ^= 1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(h, scWalkTable(perm, SC_HASH).hash, "a permission");
+    FakeTable decl = scTable();
+    decl.rows[4].value[0] ^= 1;
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(h, scWalkTable(decl, SC_HASH).hash, "a characteristic's properties");
+    FakeTable order = scTable();
+    std::swap(order.rows[2], order.rows[5]);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(h, scWalkTable(order, SC_HASH).hash, "the order");
+    FakeTable shorter = scTable();
+    shorter.rows.pop_back();
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(h, scWalkTable(shorter, SC_HASH).hash, "a missing attribute");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(h, scWalkTable(t, SC_HASH + 1).hash, "the seed");
+}
+
+// Downgrade to a firmware that never indicates and back: the phone cached the older table in between while the record
+// still says "told". The firmware version seeds the hash, so another version reads the record as empty and tells the
+// peer again; a reboot of the same version does not. Kills a seed without the version.
+void test_sc_another_firmware_version_tells_every_bond_again(void)
+{
+    FakeTable t = scTable();
+    const uint32_t v1 = scWalkTable(t, scHashSeed("2.8.1.abc")).hash;
+    const uint32_t v2 = scWalkTable(t, scHashSeed("2.8.1.abd")).hash;
+    TEST_ASSERT_EQUAL_HEX32(v1, scWalkTable(t, scHashSeed("2.8.1.abc")).hash);
+    TEST_ASSERT_NOT_EQUAL(v1, v2);
+    ServiceChangedLedger l;
+    l.load(nullptr, 0, v1);
+    l.add(SC_PEER_A);
+    uint8_t rec[SC_FILE_BYTES];
+    l.serialize(rec);
+    FakeScPort port;
+    ServiceChangedTracker same;
+    same.begin(v1, rec, sizeof(rec));
+    TEST_ASSERT_TRUE(ScOutcome::NONE == same.onSecured(1, SC_PEER_A, port));
+    ServiceChangedTracker updated;
+    updated.begin(v2, rec, sizeof(rec));
+    TEST_ASSERT_TRUE(ScOutcome::SENT == updated.onSecured(1, SC_PEER_A, port));
+}
+
+// Only a CCCD value that enables indications re-arms a spent link: not one that turns them off, enables notifications
+// only, or has another length. Kills any CCCD write taken as "indications on".
+void test_sc_indications_on_reads_the_written_cccd_value(void)
+{
+    const uint8_t indicate[] = {0x02, 0x00}, both[] = {0x03, 0x00}, off[] = {0x00, 0x00}, notify[] = {0x01, 0x00};
+    const uint8_t high[] = {0x00, 0x02}, longer[] = {0x02, 0x00, 0x00};
+    TEST_ASSERT_TRUE(scIndicationsOn(indicate, 2));
+    TEST_ASSERT_TRUE(scIndicationsOn(both, 2));
+    TEST_ASSERT_FALSE(scIndicationsOn(off, 2));
+    TEST_ASSERT_FALSE(scIndicationsOn(notify, 2));
+    TEST_ASSERT_FALSE(scIndicationsOn(high, 2));
+    TEST_ASSERT_FALSE(scIndicationsOn(indicate, 1));
+    TEST_ASSERT_FALSE(scIndicationsOn(indicate, 0));
+    TEST_ASSERT_FALSE(scIndicationsOn(longer, 3));
+}
+
 // Bond CCCD field (BondCccdFile.h) over an in-memory file with the Adafruit LittleFS File calls it uses.
 struct MemFile {
     Bytes d;
@@ -1228,7 +1516,11 @@ void setup()
     RUN_TEST(test_gatt_ingress_probe_symbol_resolves_here);
     RUN_TEST(test_gatt_uuids_are_the_contract_strings_little_endian);
     RUN_TEST(test_gatt_rules_at_their_boundaries);
+    RUN_TEST(test_gatt_notify_now_keeps_the_slot_only_of_an_accepted_notification);
+    RUN_TEST(test_gatt_notify_now_and_slot_free_without_slot_link_or_mtu);
     RUN_TEST(test_first_kprx_frame_latches_gatt_and_port300_gets_error_transport_on_kptx);
+    RUN_TEST(test_port300_frame_on_a_gatt_latch_gets_error_transport_without_a_current_want_config);
+    RUN_TEST(test_port300_frame_without_a_latch_or_of_an_earlier_connection_is_dropped);
     RUN_TEST(test_port300_latch_answers_a_kprx_frame_with_error_transport_on_fromradio);
     RUN_TEST(test_error_transport_for_a_secure_envelope_changes_no_session_state);
     RUN_TEST(test_undecodable_envelopes_on_port300_are_dropped_and_do_not_end_a_gatt_session);
@@ -1242,6 +1534,7 @@ void setup()
     RUN_TEST(test_kptx_unsubscribe_on_a_port300_session_does_nothing);
     RUN_TEST(test_at_most_two_notifications_in_flight);
     RUN_TEST(test_sample_waits_for_an_idle_kptx);
+    RUN_TEST(test_sample_waits_unsealed_for_a_free_notification_slot);
     RUN_TEST(test_stopstream_with_a_notification_in_flight_drops_the_pending_sample);
     RUN_TEST(test_drop_on_gatt_waits_until_no_kptx_notification_can_be_queued);
     RUN_TEST(test_drop_on_gatt_without_more_completions_happens_at_the_grace);
@@ -1250,6 +1543,10 @@ void setup()
     RUN_TEST(test_kprx_below_mtu_236_or_without_kptx_is_dropped_and_latches_nothing);
     RUN_TEST(test_kprx_over_233_bytes_is_malformed_on_kptx);
     RUN_TEST(test_sc_hash_step_is_fnv1a_and_order_sensitive);
+    RUN_TEST(test_sc_table_walk_finds_the_service_changed_cccd_and_the_last_handle);
+    RUN_TEST(test_sc_table_hash_changes_with_everything_a_phone_caches);
+    RUN_TEST(test_sc_another_firmware_version_tells_every_bond_again);
+    RUN_TEST(test_sc_indications_on_reads_the_written_cccd_value);
     RUN_TEST(test_sc_record_round_trips_and_anything_else_reads_as_empty);
     RUN_TEST(test_sc_full_ledger_evicts_the_oldest_and_never_duplicates);
     RUN_TEST(test_sc_indicated_once_per_bonded_peer_and_recorded_only_on_its_confirm);

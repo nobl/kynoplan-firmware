@@ -25,6 +25,7 @@ class IngressMailbox
         uint8_t data[MAX_FRAME_BYTES + 1]; // one more: an oversized kpRx write keeps a length decodeFrame() refuses
         uint8_t len;
         Carrier carrier;
+        bool phoneUp;       // the BLE PhoneAPI was configured (want_config) when a port-300 frame arrived
         uint32_t linkGen;   // the generation of its carrier the frame arrived on; stale ones are discarded
         uint32_t connGen;   // the BLE connection (per-connection Hello throttles)
         uint32_t ingressMs; // the frame's instant (SPEC 10.4): Time::getMillis() at the push
@@ -33,7 +34,8 @@ class IngressMailbox
 
     // Stamped under the lock, so a reader that saw no frame in oldestIngressMs() sees none stamped before that look.
     // GATT accepts up to GATT_WRITE_MAX_BYTES and keeps the first MAX_FRAME_BYTES + 1 of an oversized one (3.1a).
-    bool push(const uint8_t *data, size_t len, uint32_t linkGen, uint32_t connGen, Carrier carrier = Carrier::PORT300)
+    bool push(const uint8_t *data, size_t len, uint32_t linkGen, uint32_t connGen, Carrier carrier = Carrier::PORT300,
+              bool phoneUp = true)
     {
         if (len > (carrier == Carrier::GATT ? GATT_WRITE_MAX_BYTES : MAX_FRAME_BYTES))
             return false;
@@ -46,6 +48,7 @@ class IngressMailbox
         memcpy(f.data, data, len);
         f.len = (uint8_t)len;
         f.carrier = carrier;
+        f.phoneUp = phoneUp;
         f.linkGen = linkGen;
         f.connGen = connGen;
         f.ingressMs = Time::getMillis();

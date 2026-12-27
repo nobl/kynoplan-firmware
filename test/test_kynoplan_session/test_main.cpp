@@ -105,6 +105,7 @@ extern "C" void kpProbeDeriveSessionKeys() __asm__("_ZN8kynoplan17deriveSessionK
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 #include "modules/optional/KynoPlanGnss/ProtocolEngine.h"
+#include "support/KynoPlanMemStorage.h"
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -125,43 +126,7 @@ constexpr uint32_t T0 = 0xFFFFF000u; // every timer test crosses the 32-bit wrap
 constexpr uint32_t CONN = 7;
 constexpr uint32_t POLL_IDLE = 10000; // poll() with nothing due
 
-class MemStorage : public EnrollmentStorage
-{
-  public:
-    Bytes data;
-    bool exists = false;
-    bool failWrite = false;
-    bool failRead = false;
-    int writes = 0;
-    int reads = 0;
-    ReadStatus read(uint8_t *buf, size_t cap, size_t &n) override
-    {
-        n = 0;
-        reads++;
-        if (failRead)
-            return ReadStatus::ERROR;
-        if (!exists)
-            return ReadStatus::MISSING;
-        n = data.size() < cap ? data.size() : cap;
-        memcpy(buf, data.data(), n);
-        return ReadStatus::OK;
-    }
-    bool write(const uint8_t *buf, size_t len) override
-    {
-        if (failWrite)
-            return false;
-        data.assign(buf, buf + len);
-        exists = true;
-        writes++;
-        return true;
-    }
-    bool remove() override
-    {
-        data.clear();
-        exists = false;
-        return true;
-    }
-};
+using kptest::MemStorage;
 
 struct FakeClock : Clock {
     uint32_t ms = T0;
