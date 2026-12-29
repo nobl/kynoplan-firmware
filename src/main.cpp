@@ -1057,11 +1057,13 @@ void setup()
                 if (gps) {
                     gpsStatus->observe(&gps->newStatus);
 
+#ifndef KYNOPLAN_GNSS_STREAM // the stream works out of the box; LoRa stays silent without a region anyway
                     // If lora region is unset, disable the gps thread
                     if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET &&
                         config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
                         gps->disable();
                     }
+#endif
                 } else {
                     LOG_DEBUG("Run without GPS");
                 }
