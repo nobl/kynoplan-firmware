@@ -39,6 +39,11 @@
 // before a sleep, taken as the command's; the tap's line in progress continued past the bytes setup's save wait read.
 // GPS::setup() runs its Airoha branch once per process (a file static), so the setup case is registered first among these.
 //
+// Airoha wake and park over RTC_INT (GPS::airohaLockAwake(), GPS::airohaEnterSleep(), on the simulated pins GPS.h gives this
+// env): a receiver woken from a park must be told to stay awake ($PAIR382,1) until it acks, or it may sleep again and leave a
+// stream without NMEA. Guarded against: no lock on a wake, or GST armed before it; resends or a reset after the ack; no
+// reset, or more than one, without an ack; a park with the lock still held.
+//
 // KYNOPLAN_GNSS_STREAM reaches GPS.cpp only in [env:coverage-kynoplan]; a #define here could not, as the
 // src objects are compiled once per env. Under plain coverage only the baseline-harness cases run.
 #include "MeshTypes.h" // before TestUtil.h
@@ -58,6 +63,7 @@
 #include "support/KynoPlanGpsShim.h"
 #include "support/NmeaSentence.h"
 #include <HardwareSerial.h>
+#include <PortduinoGPIO.h>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -577,6 +583,8 @@ const char *const GST_ACCEPTED = "$PAIR001,062,0*3F\r\n";
 const char *const GST_REFUSED = "$PAIR001,062,3*3C\r\n";
 std::string gstReply; // the answer to $PAIR062,8,1; empty: none
 size_t linesLost = 0; // kynoplanGnssSetLineLostTap() calls
+const char *const WAKE_LOCK = "$PAIR382,1*2E\r\n";
+uint32_t wakeLocksIgnored = 0; // the receiver leaves this many WAKE_LOCK lines unanswered
 
 void tapOnLineLost()
 {
@@ -591,17 +599,44 @@ std::string answerReceiver(const std::string &line)
         return "$PAIR021,AG3335,S,BASE*00\r\n";
     if (line.rfind(kynoplan::RECEIVER_GST_ON, 0) == 0)
         return gstReply;
+    if (line == WAKE_LOCK) {
+        if (wakeLocksIgnored == 0)
+            return "$PAIR001,382,0*32\r\n";
+        wakeLocksIgnored--;
+    }
+    if (line.rfind("$PAIR650,0", 0) == 0)
+        return "$PAIR001,650,0*38\r\n";
     return "";
+}
+
+size_t writesOf(const char *line)
+{
+    size_t n = 0;
+    for (size_t at = serial.written.find(line); at != std::string::npos; at = serial.written.find(line, at + 1))
+        n++;
+    return n;
 }
 
 size_t gstOnWrites()
 {
-    size_t n = 0;
-    for (size_t at = serial.written.find(kynoplan::RECEIVER_GST_ON); at != std::string::npos;
-         at = serial.written.find(kynoplan::RECEIVER_GST_ON, at + 1))
-        n++;
-    return n;
+    return writesOf(kynoplan::RECEIVER_GST_ON);
 }
+
+// The receiver's simulated RESETB: counts the pulses and notes how much had been written to the port at the last one.
+struct ResetPin : SimGPIOPin {
+    ResetPin() : SimGPIOPin(PIN_GPS_RESET, "GPS reset") {}
+    void writePin(PinStatus s) override
+    {
+        if (s == HIGH) {
+            pulses++;
+            writtenBefore = serial.written.size();
+        }
+    }
+    static size_t pulses;
+    static size_t writtenBefore;
+};
+size_t ResetPin::pulses = 0;
+size_t ResetPin::writtenBefore = 0;
 
 // Clock frozen while the receiver powers and the thread sets up, so the GST settle starts at exactly START_MS; with a
 // delayed save answer, setup()'s wait for it advances the clock by that much instead.
@@ -658,6 +693,78 @@ void powerAt(GpsTestShim *shim, GPSPowerState s, uint32_t elapsedMs)
     Time::setTestMillis(START_MS + elapsedMs);
     shim->power(s);
     serial.ticksWhenEmpty = true;
+}
+
+// Parks the receiver, then wakes it with the clock running and `ignored` wake locks left unanswered. serial.written
+// then holds only what the wake wrote. Returns how long the wake took on the test clock.
+uint32_t wakeParkedReceiver(GpsTestShim *shim, uint32_t elapsedMs, uint32_t ignored)
+{
+    powerAt(shim, GPS_HARDSLEEP, elapsedMs - 10000);
+    serial.written.clear();
+    ResetPin::pulses = 0;
+    wakeLocksIgnored = ignored;
+    Time::setTestMillis(START_MS + elapsedMs);
+    shim->power(GPS_IDLE); // as a stream start does
+    return Time::getMillis() - (START_MS + elapsedMs);
+}
+
+// GPS::airohaLockAwake() from GPS::setPowerState(): the lock goes out until it is acked, and only then does the GST
+// settle start. Regression: no lock, or GST armed before the wait and so commanded while the receiver is still waking.
+void test_wake_locks_the_receiver_awake_before_gst(void)
+{
+    gstReply = GST_ACCEPTED;
+    GpsTestShim *shim = airohaReceiver();
+    kynoplanGnssSetTap(tapOnByte, tapWantsAwake);
+    streamWanted = true;
+    const uint32_t took = wakeParkedReceiver(shim, 20000, 5);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(6, writesOf(WAKE_LOCK), "the lock must be resent until it is acked");
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(2 * DRAIN_MARGIN_MS, took, "test premise: the lock took a while");
+    TEST_ASSERT_EQUAL_UINT32(0, gstOnWrites());
+    tickAt(shim, 20000 + took + kynoplan::RECEIVER_GST_SETTLE_MS - DRAIN_MARGIN_MS);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, gstOnWrites(), "GST was armed before the receiver was locked awake");
+    enableAt(shim, 20000 + took + kynoplan::RECEIVER_GST_SETTLE_MS);
+    TEST_ASSERT_EQUAL_UINT32(1, gstOnWrites());
+    TEST_ASSERT_TRUE(kynoplanGnssReceiverAccuracy());
+    releaseReceiver(shim);
+}
+
+// The ack ends the wake: no further lock and no reset, which would cost the receiver its warm start.
+void test_wake_lock_ack_stops_the_resends(void)
+{
+    GpsTestShim *shim = airohaReceiver();
+    wakeParkedReceiver(shim, 20000, 0);
+    TEST_ASSERT_EQUAL_UINT32(1, writesOf(WAKE_LOCK));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, ResetPin::pulses, "an acked wake must not reset the receiver");
+    releaseReceiver(shim);
+}
+
+// A receiver that never acks is reset once, after the resends, and sent the wake command again. The wait is bounded.
+void test_unacked_wake_lock_resets_the_receiver_once(void)
+{
+    GpsTestShim *shim = airohaReceiver();
+    const uint32_t took = wakeParkedReceiver(shim, 20000, UINT32_MAX);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, ResetPin::pulses, "expected exactly one reset");
+    const size_t lastLock = serial.written.rfind(WAKE_LOCK);
+    TEST_ASSERT_TRUE(lastLock != std::string::npos);
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(1, writesOf(WAKE_LOCK) - 1, "the reset must come after resends");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(ResetPin::writtenBefore, lastLock, "one wake command must follow the reset");
+    TEST_ASSERT_LESS_THAN_UINT32_MESSAGE(2000, took, "the wake must stay bounded");
+    wakeLocksIgnored = 0;
+    releaseReceiver(shim);
+}
+
+// GPS::airohaEnterSleep(): the lock would keep the receiver out of the backup mode $PAIR650 asks for, so it is released
+// first.
+void test_sleep_releases_the_wake_lock_first(void)
+{
+    GpsTestShim *shim = airohaReceiver();
+    serial.written.clear();
+    powerAt(shim, GPS_HARDSLEEP, 10000);
+    const size_t release = serial.written.find("$PAIR382,0*2F\r\n"), park = serial.written.find("$PAIR650,0*25\r\n");
+    TEST_ASSERT_TRUE(park != std::string::npos);
+    TEST_ASSERT_TRUE_MESSAGE(release != std::string::npos && release < park, "parked with the sleep lock held");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, writesOf("$PAIR650,0*25\r\n"), "an acked $PAIR650 was resent");
+    releaseReceiver(shim);
 }
 
 // GPS::setup(), Airoha branch: the saved configuration must not carry a GST turned on earlier in the power session
@@ -958,6 +1065,13 @@ void setup()
     RUN_TEST(test_kick_wakes_the_receiver_at_stream_start_and_keeps_the_schedule);
     RUN_TEST(test_searches_on_a_receiver_kept_warm_do_not_shorten_the_lock_prediction);
     RUN_TEST(test_airoha_setup_saves_without_gst_and_enables_it_after_the_settle); // the run's only real setup()
+    // The GPIO table owns the pin; gpioBind() claims real hardware, but this one is simulated
+    gpioBind(new ResetPin());
+    realHardware = false;
+    RUN_TEST(test_wake_locks_the_receiver_awake_before_gst);
+    RUN_TEST(test_wake_lock_ack_stops_the_resends);
+    RUN_TEST(test_unacked_wake_lock_resets_the_receiver_once);
+    RUN_TEST(test_sleep_releases_the_wake_lock_first);
     RUN_TEST(test_sleep_ends_the_receiver_gst_and_each_wake_enables_it_again);
     RUN_TEST(test_probe_turns_receiver_gst_off_before_it_saves);
     RUN_TEST(test_unanswered_gst_is_retried_once_a_few_seconds_later);

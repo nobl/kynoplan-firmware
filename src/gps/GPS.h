@@ -36,6 +36,12 @@
 #define GPS_RF_EN_ACTIVE HIGH
 #endif
 
+#if defined(PIO_UNIT_TESTING) && defined(KYNOPLAN_NATIVE_HARNESS) && !defined(GPS_RTC_INT)
+// Simulated wake controls, so the native suites run the software-RTC path.
+#define GPS_RTC_INT 40
+#define PIN_GPS_RESET 41
+#endif
+
 // Compile receiver-specific sleep support when the board exposes the required wake controls.
 #if defined(GPS_RTC_INT)
 #define HAS_AIROHA_SOFT_RTC 1
@@ -349,6 +355,10 @@ class GPS : private concurrency::OSThread
     /** Send an Airoha receiver its sleep command before the power cut, if relevant
      */
     void airohaEnterSleep();
+
+    /** Keep an Airoha receiver awake after its RTC_INT wake pulse, resetting it if it does not answer
+     */
+    void airohaLockAwake();
 
     /**
      * Tell users we have new GPS readings

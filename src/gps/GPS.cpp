@@ -57,6 +57,11 @@ static inline void feedWatchdogWhileWaiting()
 #define GPS_RESET_IN_USE true
 #endif
 
+// With RESETB wired as well as RTC_INT, a receiver that does not answer its wake pulse can be reset.
+#if defined(HAS_AIROHA_SOFT_RTC) && defined(PIN_GPS_RESET) && PIN_GPS_RESET != -1
+#define HAS_AIROHA_RESET_FALLBACK 1
+#endif
+
 // A board that knows it has an Airoha fitted can say so, so it is parked and woken as one until the probe names a model.
 #ifndef GPS_AIROHA_FITTED
 #define GPS_AIROHA_FITTED false
@@ -222,12 +227,19 @@ constexpr uint32_t AIROHA_SLEEP_SETTLE_MS = 50;
 constexpr uint32_t AIROHA_POWER_SETTLE_MS = 50;
 constexpr uint32_t AIROHA_RTC_INT_PULSE_MS = 3;
 constexpr uint32_t AIROHA_WAKE_SETTLE_MS = 50;
+constexpr uint32_t AIROHA_LOCK_ACK_MS = 40;
+constexpr uint32_t AIROHA_LOCK_BUDGET_MS = 1000;
 #elif defined(HAS_AIROHA_SLEEP)
 constexpr uint32_t AIROHA_IDLE_INT_LEAD_MS = 50;
 #endif
 #ifdef HAS_AIROHA_RESET_WAKE
 constexpr uint32_t AIROHA_POWER_SETTLE_MS = 50;
+#endif
+#if defined(HAS_AIROHA_RESET_WAKE) || defined(HAS_AIROHA_RESET_FALLBACK)
 constexpr uint32_t AIROHA_RESET_PULSE_MS = 10;
+#endif
+#ifdef HAS_AIROHA_RESET_FALLBACK
+constexpr uint32_t AIROHA_RESET_LOCK_ACK_MS = 500; // the receiver may still be booting
 #endif
 
 struct GPSProbeCacheRecord {
@@ -291,8 +303,8 @@ template <typename T> static bool airohaWentQuiet(T *serialGps)
 }
 #endif
 
-#ifdef HAS_AIROHA_RESET_WAKE
-// Backup mode only ends on RESETB; the core supply must already be up.
+#if defined(HAS_AIROHA_RESET_WAKE) || defined(HAS_AIROHA_RESET_FALLBACK)
+// Without RTC_INT, backup mode only ends on RESETB; the core supply must already be up.
 static void airohaPulseReset()
 {
     delay(AIROHA_POWER_SETTLE_MS);
@@ -1454,8 +1466,11 @@ void GPS::setPowerState(GPSPowerState newState, uint32_t sleepTime)
         powerMon->setState(meshtastic_PowerMon_State_GPS_Active); // Report change for power monitoring (during testing)
         writePinEN(true);                                         // Power (EN pin): on
 #ifdef HAS_AIROHA_SOFT_RTC
-        if (IS_ONE_OF(gnssModel, GNSS_MODEL_AG3335, GNSS_MODEL_AG3352))
+        if (IS_ONE_OF(gnssModel, GNSS_MODEL_AG3335, GNSS_MODEL_AG3352)) {
             airohaPulseRtcInt(); // Airoha: leave software-RTC sleep, now that VCC is back
+            if (didSerialInit)
+                airohaLockAwake();
+        }
 #endif
 #ifdef HAS_AIROHA_RESET_WAKE
         if (isAiroha(gnssModel))
@@ -1678,6 +1693,7 @@ void GPS::airohaEnterSleep()
 #ifdef HAS_AIROHA_SOFT_RTC
     const uint32_t start = Time::getMillis();
     do {
+        _serial_gps->write("$PAIR382,0*2F\r\n"); // release the sleep lock the wake took
         _serial_gps->write(sleepCmd);
         if (getACK(sleepAck, AIROHA_SLEEP_ACK_MS) == GNSS_RESPONSE_OK) {
             airohaSleepMisses = 0;
@@ -1702,6 +1718,35 @@ void GPS::airohaEnterSleep()
 
     airohaSleepMisses++;
     LOG_WARN("GPS: %.8s did not take (%u/%u)", sleepCmd, airohaSleepMisses, AIROHA_SLEEP_MAX_MISSES);
+#endif
+}
+
+// The receiver can fall asleep again right after the wake pulse, so resend the sleep lock until it acks.
+void GPS::airohaLockAwake()
+{
+#ifdef HAS_AIROHA_SOFT_RTC
+    const char *lockAck = "$PAIR001,382,0";
+    const uint32_t start = Time::getMillis();
+    unsigned sends = 0;
+    do {
+        _serial_gps->write("$PAIR382,1*2E\r\n");
+        sends++;
+        if (getACK(lockAck, AIROHA_LOCK_ACK_MS) == GNSS_RESPONSE_OK) {
+            LOG_INFO("GPS: Airoha wake acked after %u sends", sends);
+            return;
+        }
+    } while (Throttle::isWithinTimespanMs(start, AIROHA_LOCK_BUDGET_MS - AIROHA_LOCK_ACK_MS));
+
+#ifdef HAS_AIROHA_RESET_FALLBACK
+    if (GPS_RESET_IN_USE) {
+        airohaPulseReset();
+        sendAirohaWakeCommand(_serial_gps);
+        const bool acked = getACK(lockAck, AIROHA_RESET_LOCK_ACK_MS) == GNSS_RESPONSE_OK;
+        LOG_INFO("GPS: Airoha wake not acked after %u sends, reset fallback %s", sends, acked ? "acked" : "failed");
+        return;
+    }
+#endif
+    LOG_INFO("GPS: Airoha wake failed, not acked after %u sends", sends);
 #endif
 }
 
