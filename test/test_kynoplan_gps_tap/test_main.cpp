@@ -823,6 +823,16 @@ void test_acked_wake_restarts_the_failed_wake_count(void)
         wakeParkedReceiver(shim, at += 20000, ignored);
     wakeParkedReceiver(shim, at += 20000, 1);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, writesOf(WAKE_LOCK), "backed off without three failures in a row");
+    // An ack that only comes after the reset restarts the count too
+    for (unsigned i = 0; i < 2; i++)
+        wakeParkedReceiver(shim, at += 20000, UINT32_MAX);
+    ResetPin::ignoredAfter = 0;
+    wakeParkedReceiver(shim, at += 20000, UINT32_MAX);
+    ResetPin::ignoredAfter = UINT32_MAX;
+    for (unsigned i = 0; i < 2; i++)
+        wakeParkedReceiver(shim, at += 20000, UINT32_MAX);
+    wakeParkedReceiver(shim, at += 20000, 1);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, writesOf(WAKE_LOCK), "a post-reset ack did not restart the count");
     releaseReceiver(shim);
 }
 
