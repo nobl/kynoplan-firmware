@@ -290,6 +290,10 @@ class GPS : private concurrency::OSThread
 #ifdef HAS_AIROHA_SLEEP
     uint8_t airohaSleepMisses = 0; // consecutive sleep commands that went unacked
 #endif
+#ifdef HAS_AIROHA_SOFT_RTC
+    uint8_t airohaWakeMisses = 0;     // consecutive wakes that went unacked
+    uint8_t airohaLockAckMatched = 0; // characters of the lock's ack seen so far
+#endif
 
     uint8_t numSatellites = 0;
 
@@ -356,9 +360,13 @@ class GPS : private concurrency::OSThread
      */
     void airohaEnterSleep();
 
+#ifdef HAS_AIROHA_SOFT_RTC
     /** Keep an Airoha receiver awake after its RTC_INT wake pulse, resetting it if it does not answer
      */
     void airohaLockAwake();
+    bool airohaSendLock(unsigned &sends);
+    void airohaWatchLockAck(char c);
+#endif
 
     /**
      * Tell users we have new GPS readings

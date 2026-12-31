@@ -42,7 +42,8 @@
 // Airoha wake and park over RTC_INT (GPS::airohaLockAwake(), GPS::airohaEnterSleep(), on the simulated pins GPS.h gives this
 // env): a receiver woken from a park must be told to stay awake ($PAIR382,1) until it acks, or it may sleep again and leave a
 // stream without NMEA. Guarded against: no lock on a wake, or GST armed before it; resends or a reset after the ack; no
-// reset, or more than one, without an ack; a park with the lock still held.
+// reset, or more than one, without an ack; a single lock after the reset; waits and resets on every wake of a receiver that
+// never acks; a park with the lock still held.
 //
 // KYNOPLAN_GNSS_STREAM reaches GPS.cpp only in [env:coverage-kynoplan]; a #define here could not, as the
 // src objects are compiled once per env. Under plain coverage only the baseline-harness cases run.
@@ -65,6 +66,7 @@
 #include <HardwareSerial.h>
 #include <PortduinoGPIO.h>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 #if defined(KYNOPLAN_GNSS_STREAM)
@@ -630,19 +632,29 @@ struct ResetPin : SimGPIOPin {
         if (s == HIGH) {
             pulses++;
             writtenBefore = serial.written.size();
+            serial.append(lateAnswer);
+            if (wakeLocksIgnored != 0)
+                wakeLocksIgnored = ignoredAfter;
         }
     }
     static size_t pulses;
     static size_t writtenBefore;
+    static uint32_t ignoredAfter;  // a pulse sets wakeLocksIgnored to this
+    static std::string lateAnswer; // in the port when the receiver is reset
 };
 size_t ResetPin::pulses = 0;
 size_t ResetPin::writtenBefore = 0;
+uint32_t ResetPin::ignoredAfter = UINT32_MAX;
+std::string ResetPin::lateAnswer;
 
 // Clock frozen while the receiver powers and the thread sets up, so the GST settle starts at exactly START_MS; with a
 // delayed save answer, setup()'s wait for it advances the clock by that much instead.
 GpsTestShim *airohaReceiver(uint32_t saveAnswerDelayMs = 0)
 {
     serial.reset();
+    wakeLocksIgnored = 0;
+    ResetPin::ignoredAfter = UINT32_MAX;
+    ResetPin::lateAnswer.clear();
     serial.answer = answerReceiver;
     serial.saveAnswerDelayMs = saveAnswerDelayMs;
     serial.ticksWhenEmpty = saveAnswerDelayMs != 0;
@@ -697,14 +709,14 @@ void powerAt(GpsTestShim *shim, GPSPowerState s, uint32_t elapsedMs)
 
 // Parks the receiver, then wakes it with the clock running and `ignored` wake locks left unanswered. serial.written
 // then holds only what the wake wrote. Returns how long the wake took on the test clock.
-uint32_t wakeParkedReceiver(GpsTestShim *shim, uint32_t elapsedMs, uint32_t ignored)
+uint32_t wakeParkedReceiver(GpsTestShim *shim, uint32_t elapsedMs, uint32_t ignored, GPSPowerState wakeTo = GPS_IDLE)
 {
     powerAt(shim, GPS_HARDSLEEP, elapsedMs - 10000);
     serial.written.clear();
     ResetPin::pulses = 0;
     wakeLocksIgnored = ignored;
     Time::setTestMillis(START_MS + elapsedMs);
-    shim->power(GPS_IDLE); // as a stream start does
+    shim->power(wakeTo); // GPS_IDLE as a stream start does, GPS_ACTIVE as a search does
     return Time::getMillis() - (START_MS + elapsedMs);
 }
 
@@ -738,18 +750,79 @@ void test_wake_lock_ack_stops_the_resends(void)
     releaseReceiver(shim);
 }
 
-// A receiver that never acks is reset once, after the resends, and sent the wake command again. The wait is bounded.
+// A receiver that never acks is reset once, between two runs of resends. The wait is bounded.
 void test_unacked_wake_lock_resets_the_receiver_once(void)
 {
     GpsTestShim *shim = airohaReceiver();
     const uint32_t took = wakeParkedReceiver(shim, 20000, UINT32_MAX);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, ResetPin::pulses, "expected exactly one reset");
-    const size_t lastLock = serial.written.rfind(WAKE_LOCK);
-    TEST_ASSERT_TRUE(lastLock != std::string::npos);
-    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(1, writesOf(WAKE_LOCK) - 1, "the reset must come after resends");
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(ResetPin::writtenBefore, lastLock, "one wake command must follow the reset");
-    TEST_ASSERT_LESS_THAN_UINT32_MESSAGE(2000, took, "the wake must stay bounded");
-    wakeLocksIgnored = 0;
+    const size_t lockLen = strlen(WAKE_LOCK), before = ResetPin::writtenBefore / lockLen;
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(1, before, "the reset must come after resends");
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(before + 1, writesOf(WAKE_LOCK), "the lock must be resent after the reset");
+    TEST_ASSERT_LESS_THAN_UINT32_MESSAGE(2500, took, "the wake must stay bounded");
+    releaseReceiver(shim);
+}
+
+// A receiver still booting after the reset misses the first locks: they are resent until it acks. An ack already in the
+// port at the reset answers an earlier lock. Regression: one lock after the reset, or that late ack counted as its answer.
+void test_wake_lock_is_resent_after_the_reset_until_acked(void)
+{
+    GpsTestShim *shim = airohaReceiver();
+    ResetPin::ignoredAfter = 3;
+    ResetPin::lateAnswer = "$PAIR001,382,0*32\r\n";
+    wakeParkedReceiver(shim, 20000, UINT32_MAX);
+    TEST_ASSERT_EQUAL_UINT32(1, ResetPin::pulses);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(4, writesOf(WAKE_LOCK) - ResetPin::writtenBefore / strlen(WAKE_LOCK),
+                                     "expected three unanswered locks and the acked one after the reset");
+    releaseReceiver(shim);
+}
+
+// Three failed wakes in a row end the waits and resets: each later wake sends one lock and returns, until a drain reads
+// an ack. Regression: every wake of a receiver that never acks blocks the thread, or an answering one never recovers.
+void checkWakeBackoff(GPSPowerState wakeTo)
+{
+    GpsTestShim *shim = airohaReceiver();
+    kynoplanGnssSetTap(tapOnByte, tapWantsAwake);
+    streamWanted = wakeTo == GPS_IDLE;
+    uint32_t at = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        wakeParkedReceiver(shim, at += 20000, UINT32_MAX, wakeTo);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, ResetPin::pulses, "backed off before three failed wakes");
+    }
+    for (unsigned i = 0; i < 2; i++) { // unanswered, so the second is no different
+        const uint32_t took = wakeParkedReceiver(shim, at += 20000, UINT32_MAX, wakeTo);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, writesOf(WAKE_LOCK), "expected a single lock");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, ResetPin::pulses, "expected no reset");
+        TEST_ASSERT_LESS_THAN_UINT32_MESSAGE(DRAIN_MARGIN_MS, took, "the wake waited");
+        tickAt(shim, at + GPS_THREAD_INTERVAL);
+    }
+    wakeParkedReceiver(shim, at += 20000, 0, wakeTo);
+    TEST_ASSERT_EQUAL_UINT32(1, writesOf(WAKE_LOCK));
+    tickAt(shim, at + GPS_THREAD_INTERVAL); // reads the ack
+    wakeParkedReceiver(shim, at += 20000, 1, wakeTo);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, writesOf(WAKE_LOCK), "an ack must bring the resends back");
+    releaseReceiver(shim);
+}
+
+void test_wake_lock_backs_off_until_an_ack_in_a_stream(void)
+{
+    checkWakeBackoff(GPS_IDLE);
+}
+
+void test_wake_lock_backs_off_until_an_ack_in_a_search(void)
+{
+    checkWakeBackoff(GPS_ACTIVE);
+}
+
+// Only failed wakes in a row count: an acked one starts the count again.
+void test_acked_wake_restarts_the_failed_wake_count(void)
+{
+    GpsTestShim *shim = airohaReceiver();
+    uint32_t at = 0;
+    for (const uint32_t ignored : {UINT32_MAX, UINT32_MAX, 0u, UINT32_MAX, UINT32_MAX})
+        wakeParkedReceiver(shim, at += 20000, ignored);
+    wakeParkedReceiver(shim, at += 20000, 1);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, writesOf(WAKE_LOCK), "backed off without three failures in a row");
     releaseReceiver(shim);
 }
 
@@ -1071,6 +1144,10 @@ void setup()
     RUN_TEST(test_wake_locks_the_receiver_awake_before_gst);
     RUN_TEST(test_wake_lock_ack_stops_the_resends);
     RUN_TEST(test_unacked_wake_lock_resets_the_receiver_once);
+    RUN_TEST(test_wake_lock_is_resent_after_the_reset_until_acked);
+    RUN_TEST(test_wake_lock_backs_off_until_an_ack_in_a_stream);
+    RUN_TEST(test_wake_lock_backs_off_until_an_ack_in_a_search);
+    RUN_TEST(test_acked_wake_restarts_the_failed_wake_count);
     RUN_TEST(test_sleep_releases_the_wake_lock_first);
     RUN_TEST(test_sleep_ends_the_receiver_gst_and_each_wake_enables_it_again);
     RUN_TEST(test_probe_turns_receiver_gst_off_before_it_saves);

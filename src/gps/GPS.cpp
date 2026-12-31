@@ -229,6 +229,10 @@ constexpr uint32_t AIROHA_RTC_INT_PULSE_MS = 3;
 constexpr uint32_t AIROHA_WAKE_SETTLE_MS = 50;
 constexpr uint32_t AIROHA_LOCK_ACK_MS = 40;
 constexpr uint32_t AIROHA_LOCK_BUDGET_MS = 1000;
+constexpr const char *AIROHA_LOCK_CMD = "$PAIR382,1*2E\r\n";
+constexpr const char *AIROHA_LOCK_ACK = "$PAIR001,382,0";
+// Stop waiting for a receiver that never acks, rather than blocking for the budget on every wake.
+constexpr uint8_t AIROHA_WAKE_MAX_MISSES = 3;
 #elif defined(HAS_AIROHA_SLEEP)
 constexpr uint32_t AIROHA_IDLE_INT_LEAD_MS = 50;
 #endif
@@ -237,9 +241,6 @@ constexpr uint32_t AIROHA_POWER_SETTLE_MS = 50;
 #endif
 #if defined(HAS_AIROHA_RESET_WAKE) || defined(HAS_AIROHA_RESET_FALLBACK)
 constexpr uint32_t AIROHA_RESET_PULSE_MS = 10;
-#endif
-#ifdef HAS_AIROHA_RESET_FALLBACK
-constexpr uint32_t AIROHA_RESET_LOCK_ACK_MS = 500; // the receiver may still be booting
 #endif
 
 struct GPSProbeCacheRecord {
@@ -1721,34 +1722,61 @@ void GPS::airohaEnterSleep()
 #endif
 }
 
+#ifdef HAS_AIROHA_SOFT_RTC
 // The receiver can fall asleep again right after the wake pulse, so resend the sleep lock until it acks.
+bool GPS::airohaSendLock(unsigned &sends)
+{
+    const uint32_t start = Time::getMillis();
+    do {
+        _serial_gps->write(AIROHA_LOCK_CMD);
+        sends++;
+        if (getACK(AIROHA_LOCK_ACK, AIROHA_LOCK_ACK_MS) == GNSS_RESPONSE_OK)
+            return true;
+    } while (Throttle::isWithinTimespanMs(start, AIROHA_LOCK_BUDGET_MS - AIROHA_LOCK_ACK_MS));
+    return false;
+}
+
 void GPS::airohaLockAwake()
 {
-#ifdef HAS_AIROHA_SOFT_RTC
-    const char *lockAck = "$PAIR001,382,0";
-    const uint32_t start = Time::getMillis();
-    unsigned sends = 0;
-    do {
-        _serial_gps->write("$PAIR382,1*2E\r\n");
-        sends++;
-        if (getACK(lockAck, AIROHA_LOCK_ACK_MS) == GNSS_RESPONSE_OK) {
-            LOG_INFO("GPS: Airoha wake acked after %u sends", sends);
-            return;
-        }
-    } while (Throttle::isWithinTimespanMs(start, AIROHA_LOCK_BUDGET_MS - AIROHA_LOCK_ACK_MS));
+    if (airohaWakeMisses >= AIROHA_WAKE_MAX_MISSES) {
+        airohaLockAckMatched = 0;
+        _serial_gps->write(AIROHA_LOCK_CMD); // airohaWatchLockAck() looks for the answer
+        LOG_WARN("GPS: Airoha wake lock sent without waiting, last %u wakes failed", airohaWakeMisses);
+        return;
+    }
 
+    unsigned sends = 0;
+    if (airohaSendLock(sends)) {
+        airohaWakeMisses = 0;
+        LOG_INFO("GPS: Airoha wake acked after %u sends", sends);
+        return;
+    }
 #ifdef HAS_AIROHA_RESET_FALLBACK
     if (GPS_RESET_IN_USE) {
         airohaPulseReset();
-        sendAirohaWakeCommand(_serial_gps);
-        const bool acked = getACK(lockAck, AIROHA_RESET_LOCK_ACK_MS) == GNSS_RESPONSE_OK;
-        LOG_INFO("GPS: Airoha wake not acked after %u sends, reset fallback %s", sends, acked ? "acked" : "failed");
-        return;
+        clearBuffer(); // an ack from before the reset does not count
+        airohaPulseRtcInt();
+        if (airohaSendLock(sends)) {
+            airohaWakeMisses = 0;
+            LOG_WARN("GPS: Airoha wake acked after a reset, %u sends", sends);
+            return;
+        }
     }
 #endif
-    LOG_INFO("GPS: Airoha wake failed, not acked after %u sends", sends);
-#endif
+    airohaWakeMisses++;
+    LOG_WARN("GPS: Airoha wake failed, not acked after %u sends (%u/%u)", sends, airohaWakeMisses, AIROHA_WAKE_MAX_MISSES);
 }
+
+// Once wakes no longer wait, the ack is only seen among the drained bytes.
+void GPS::airohaWatchLockAck(char c)
+{
+    if (airohaWakeMisses < AIROHA_WAKE_MAX_MISSES)
+        return;
+    airohaLockAckMatched = c == AIROHA_LOCK_ACK[airohaLockAckMatched] ? airohaLockAckMatched + 1 : c == '$';
+    if (AIROHA_LOCK_ACK[airohaLockAckMatched] == '\0')
+        airohaWakeMisses = airohaLockAckMatched = 0;
+}
+#endif
 
 /// Record that we have a GPS
 void GPS::setConnected()
@@ -2912,8 +2940,13 @@ bool GPS::whileActive()
         // Awake for a stream only: the tap gets the bytes, the position and time logic sees nothing new
         if (powerState == GPS_IDLE && tapWanted) {
             const uint32_t tapMs = (uint32_t)Time::getMillisMonotonic();
-            while (_serial_gps->available() > 0)
-                kynoplanGnssOnNmeaByte((char)_serial_gps->read(), tapMs);
+            while (_serial_gps->available() > 0) {
+                const char c = (char)_serial_gps->read();
+#ifdef HAS_AIROHA_SOFT_RTC
+                airohaWatchLockAck(c);
+#endif
+                kynoplanGnssOnNmeaByte(c, tapMs);
+            }
             return false;
         }
         // A search ended right after a GST command: its answer is looked for in the bytes clearBuffer() would drop
@@ -2950,6 +2983,9 @@ bool GPS::whileActive()
 #endif
         while (_serial_gps->available() > 0) {
             int c = _serial_gps->read();
+#ifdef HAS_AIROHA_SOFT_RTC
+            airohaWatchLockAck((char)c);
+#endif
 #if defined(KYNOPLAN_GNSS_STREAM)
             kynoplanGnssOnNmeaByte((char)c, tapMs);
 #endif
