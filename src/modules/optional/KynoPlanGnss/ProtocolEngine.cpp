@@ -445,6 +445,7 @@ static bool holdCancels(const LinkActions &a)
 void ProtocolEngine::holdTick(uint32_t now)
 {
     applyLink(policy_.advance(now)); // a deadline due by now comes before the HOLD, also past a queued frame
+    policy_.tick();
     const LinkPolicy::HoldRule rule = policy_.holdRule();
     if (rule == LinkPolicy::HoldRule::COMMITS && txn_.established()) {
         arbiter_.claimCommit();
@@ -457,8 +458,11 @@ void ProtocolEngine::holdTick(uint32_t now)
 
 bool ProtocolEngine::holdLetGo(uint32_t now)
 {
+    applyLink(policy_.advance(now));
+    if (!policy_.onTickLink())
+        return false;  // no link, or a phone that connected after the tick: not the one this HOLD was for
     PeerIdentity peer; // the released peer, read from the link's bond at the HOLD
-    if (policy_.linkUp() && linkControl_ && !linkControl_->bondedIdentityNow(peer))
+    if (linkControl_ && !linkControl_->bondedIdentityNow(peer))
         peer = PeerIdentity();
     const LinkActions a = policy_.hold(now, peer);
     crypto::secureWipe(&peer, sizeof(peer)); // the bond's IRK: LinkPolicy keeps the released copy only
@@ -476,9 +480,13 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint
         expireTimers(timerHorizon(now, frameQueued, oldestIngressMs));
     syncTransaction(now);
     const Gesture::Event ev = arbiter_.sample(pressed, now, txn_.established());
-    // Before a PRESS in the same sample: that edge sees the link as this HOLD left it, and owns itself afresh.
-    if (arbiter_.letGo() && holdLetGo(now) && ev == Gesture::Event::RELEASE)
-        arbiter_.claimRelease();
+    if (arbiter_.letGo()) {
+        const bool cancelled = holdLetGo(now);
+        if (ev == Gesture::Event::PRESS)
+            arbiter_.pressEdge(txn_.established()); // the next press sees the link as this HOLD left it
+        else if (cancelled)
+            arbiter_.claimRelease();
+    }
     if (ev == Gesture::Event::PRESS)
         applyLink(policy_.press(now)); // the transaction rules use this edge (3.4: the HOLD follows establishment)
     else if (ev == Gesture::Event::TICK)

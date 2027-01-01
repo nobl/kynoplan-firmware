@@ -29,8 +29,8 @@
 //    nothing stored, and a reboot keeps exactly what was durably written;
 //  - ownership: owned on every sample at WAITING_FOR_HOLD and through a committing 4 s hold to its release; not owned
 //    at NONE, and at CHALLENGED only on the sample whose release cancels (a press held on for the stock shutdown never
-//    is); a plain HOLD without a transaction is never owned (Q2) and, with the link
-//    up, releases it with nothing sent (rule 3 through LinkPolicy, stage S5b);
+//    is); a press begun before establishment is owned only once let go before 2 s; a plain HOLD without a transaction is never
+//    owned (Q2) and, with the link up, releases it with nothing sent (rule 3 through LinkPolicy, stage S5b);
 //  - when a HOLD acts: a commit at the 1 000 ms tick; everything that releases or cancels when the button is let go
 //    1 000 to 1 999 ms after the press edge, and never from 2 000 ms on (that press is the stock shutdown's). The tick
 //    still gives the haptic cue to let go;
@@ -2129,6 +2129,102 @@ static void test_hold_let_go_before_a_quick_second_press_still_cancels(void)
     TEST_ASSERT_FALSE(rig->button(true, 9300));
 }
 
+namespace
+{
+// INITIAL Begin, the press 100 ms later at pressAt while CHALLENGED, its Proof 100 ms into the press: established.
+std::unique_ptr<Rig> pressedBeforeEstablishment(uint32_t pressAt)
+{
+    auto rig = emptyRig();
+    const KpV1Flow &f = V1_FLOWS[0];
+    const KpV1Step &begin = V1_STEPS[f.firstStep];
+    rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig->frame(begin.inputFrame, pressAt - 100);
+    TEST_ASSERT_FALSE(rig->button(true, pressAt));
+    rig->frame(V1_STEPS[f.firstStep + 1].inputFrame, pressAt + 100);
+    TEST_ASSERT_TRUE(rig->engine->transactionForTest().established());
+    rig->takeSent();
+    rig->log.clear();
+    return rig;
+}
+} // namespace
+
+// A press that began before its transaction was established, held through the establishment. It never commits (6.2 step
+// 5), and held to 2 000 ms or more it must still reach the stock shutdown: no sample is owned while it is down, nor
+// after its release, where OneButton needs several polls to report the long release; nothing is cancelled. Let go
+// earlier, it is owned from the first released sample (6.2 step 4): the stock click fires only after the release, so it
+// is swallowed, and from the tick on rule 3 cancels. Kills an establishment that takes over a running press, a release
+// sample owned after a shutdown press, and a short press whose click gets through.
+static void test_press_before_establishment_reaches_shutdown_short_one_is_swallowed(void)
+{
+    const uint32_t p = 20000;
+    for (const uint32_t held : {300u, 1500u, 1999u, 2000u, 4500u}) {
+        char msg[40];
+        snprintf(msg, sizeof(msg), "held %u ms", (unsigned)held);
+        auto rig = pressedBeforeEstablishment(p);
+        for (uint32_t t = 110; t < held; t += 10)
+            TEST_ASSERT_FALSE_MESSAGE(rig->button(true, p + t), msg);
+        const bool shutdown = held >= 2000;
+        for (const uint32_t after : {0u, 10u, 20u, 30u, RELEASE_DEBOUNCE_MS})
+            TEST_ASSERT_EQUAL_MESSAGE(!shutdown, rig->button(false, p + held + after), msg);
+        const bool cancels = held >= HOLD_TICK_MS && !shutdown;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(cancels ? 1 : 0, rig->drop.drops, msg);
+        TEST_ASSERT_EQUAL_MESSAGE(!cancels, rig->engine->transactionForTest().established(), msg);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(cancels ? 1 : 0, rig->takeSent().size(), msg);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig->store->slotsUsed(), msg);
+        TEST_ASSERT_EQUAL_MESSAGE(held == 300, rig->button(false, p + held + 100), msg);
+        // The next press is made at WAITING_FOR_HOLD: owned from its edge, as any other.
+        TEST_ASSERT_EQUAL_MESSAGE(!cancels, rig->button(true, p + held + 1000), msg);
+    }
+}
+
+// The second press comes before any sample confirmed the release of a HOLD that began before establishment: the same
+// sample first cancels the transaction, so the new press finds none and is the stock button's to its end. Kills an
+// ownership decided before the cancel, which kept the second press from a click or a shutdown.
+static void test_second_press_after_a_cancelling_hold_is_not_owned(void)
+{
+    const uint32_t p = 20000;
+    auto rig = pressedBeforeEstablishment(p);
+    TEST_ASSERT_FALSE(rig->button(true, p + 1000));
+    rig->button(false, p + 1200);
+    const uint32_t second = p + 1200 + RELEASE_DEBOUNCE_MS;
+    for (uint32_t t = 0; t <= 4500; t += 50)
+        TEST_ASSERT_FALSE_MESSAGE(rig->button(true, second + t), "the second press belongs to the stock button");
+    TEST_ASSERT_FALSE(rig->button(false, second + 4550));
+    const EffectLog want = {"haptic:tick", "send:cancelled", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "the first HOLD cancels once; the second press does nothing");
+}
+
+// A HOLD releases the link it was held on. With no link at the tick (no cue), or with that link gone and another phone
+// connected before the button is let go, the release does nothing: no drop, no window, the new link stays. Control: the
+// same link at tick and release is released. Kills a release that takes whatever link is up, which dropped a phone that
+// had just connected and refused it for 120 s.
+static void test_hold_releases_only_the_link_of_its_tick(void)
+{
+    const Bytes caps = encode(frameOf(kynoplan_gnss_v1_Frame_get_capabilities_tag, 5));
+    for (int c = 0; c < 3; c++) {
+        static const char *const names[] = {"no link at the tick", "another link since the tick", "control: the same link"};
+        auto rig = emptyRig();
+        if (c > 0)
+            rig->frame(caps, 1000);
+        rig->log.clear();
+        rig->button(true, 2000);
+        rig->button(true, 3000);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(c > 0 ? 1 : 0, rig->haptics.cues.size(), names[c]);
+        if (c == 1) {
+            rig->clock.ms = 3100;
+            rig->disconnect();
+        }
+        rig->frame(caps, 3200);
+        TEST_ASSERT_TRUE_MESSAGE(rig->engine->linkPolicyForTest().linkUp(), names[c]);
+        rig->button(false, 3500);
+        rig->button(false, 3500 + RELEASE_DEBOUNCE_MS);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(c == 2 ? 1 : 0, rig->drop.drops, names[c]);
+        TEST_ASSERT_EQUAL_MESSAGE(c == 2, rig->engine->linkPolicyForTest().windowOpen(), names[c]);
+        TEST_ASSERT_EQUAL_MESSAGE(c != 2, rig->engine->linkPolicyForTest().linkUp(), names[c]);
+    }
+}
+
 // SPEC 6.2 step 5 / 3.4: every rule 3 release ticks exactly once at the HOLD tick, before its frames (a session-only
 // release: tick, SessionEnded, drop), while a HOLD that releases nothing stays silent. Rule 4 after a timer drop is the
 // discriminating case: the tick fires the expired admission deadline first (DROP_LINK, ADMISSION_TIMEOUT) and then finds no
@@ -2678,6 +2774,9 @@ void setup()
     RUN_TEST(test_plain_hold_releases_the_link_unowned);
     RUN_TEST(test_hold_releases_only_when_let_go_before_2000_ms);
     RUN_TEST(test_hold_let_go_before_a_quick_second_press_still_cancels);
+    RUN_TEST(test_press_before_establishment_reaches_shutdown_short_one_is_swallowed);
+    RUN_TEST(test_second_press_after_a_cancelling_hold_is_not_owned);
+    RUN_TEST(test_hold_releases_only_the_link_of_its_tick);
     RUN_TEST(test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent);
     RUN_TEST(test_press_edge_on_replaced_transaction_never_commits_the_new_one);
     RUN_TEST(test_release_bounce_after_establishment_never_commits);

@@ -91,6 +91,9 @@ class LinkPolicy
     // or stay silent.
     enum class HoldRule : uint8_t { COMMITS, STREAM_RUNNING, RELEASES, NO_LINK };
     HoldRule holdRule() const;
+    // The HOLD's tick: remembers the connection. Letting go acts only while that link is still up (onTickLink()).
+    void tick() { tickLink_ = link_.serial; }
+    bool onTickLink() const { return link_.up && link_.serial == tickLink_; }
     // The HOLD acts: at the release of the press (a commit acts at the tick instead). peerAtHold: the link's identity
     // read from its bond now (unresolved if none).
     LinkActions hold(uint32_t nowMs, const PeerIdentity &peerAtHold);
@@ -110,6 +113,7 @@ class LinkPolicy
   private:
     struct Link {
         bool up = false;
+        uint32_t serial = 0; // tells connections apart; 0: no link
         bool sessionLive = false;
         uint8_t sessionKey[KEY_ID_BYTES] = {};
         bool rotated = false; // the session's key was rotated: startKey is the one it was established with
@@ -135,6 +139,8 @@ class LinkPolicy
     bool isReleasedKey(const uint8_t keyId[KEY_ID_BYTES]) const;
 
     Link link_;
+    uint32_t lastSerial_ = 0;
+    uint32_t tickLink_ = 0; // link_.serial at the last tick
     PressEdge edge_;
     bool windowOpen_ = false;
     uint32_t windowUntilMs_ = 0;

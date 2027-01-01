@@ -2429,6 +2429,62 @@ void test_press_held_for_the_shutdown_is_never_owned_and_keeps_the_link(void)
     myNodeInfo.device_id = savedId;
 }
 
+// The same with the Proof accepted while the button is down, through the real ButtonThread and OneButton: the press began
+// before establishment, so its stock long press (2 100 ms here) still arrives. ButtonThread's shutdown needs the same
+// press state but also 30 s of uptime, so the long-press event stands in for it. Then a short press of the same kind
+// yields no click. The module's clock follows millis() during the presses. Kills an engine that takes over the running
+// press at establishment (an owned sample resets OneButton) and one that lets the short press's click through.
+void test_press_before_establishment_keeps_the_stock_long_press_not_the_click(void)
+{
+    constexpr uint8_t PIN = 42;
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    testButton = new ButtonThread("UserButton");
+    savedUserButton = UserButtonThread;
+    UserButtonThread = testButton;
+    ButtonConfig cfg(PIN);
+    cfg.activeLow = false;
+    cfg.activePullup = false;
+    cfg.singlePress = INPUT_BROKER_USER_PRESS;
+    cfg.longPress = INPUT_BROKER_ALT_LONG;
+    cfg.longPressTime = 2100;
+    testButton->initButton(cfg);
+    for (int longPress = 0; longPress < 2; longPress++) {
+        digitalWrite(PIN, LOW);
+        client.reset(new KpClient(deviceSend, deviceRecv));
+        const kptest::Frame proof = beginThroughModule();
+        EventCounter counter;
+        CallbackObserver<EventCounter, const InputEvent *> obs(&counter, &EventCounter::onEvent);
+        obs.observe(testButton);
+        const uint32_t clock0 = Time::getMillis();
+        const unsigned long real0 = millis();
+        auto pollUntil = [&](uint32_t ms) {
+            while (millis() - real0 < ms) {
+                Time::setTestMillis(clock0 + (uint32_t)(millis() - real0));
+                testButton->runOnce();
+            }
+        };
+        digitalWrite(PIN, HIGH);
+        pollUntil(20);
+        TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_Frame_enroll_status_tag, client->request(proof).which_body);
+        TEST_ASSERT_TRUE(kpModule->engineForTest().transactionForTest().established());
+        const uint32_t heldMs = longPress ? 2400 : 200;
+        pollUntil(heldMs);
+        digitalWrite(PIN, LOW);
+        pollUntil(heldMs + BUTTON_CLICK_MS + 200);
+        obs.unobserve(testButton);
+        TEST_ASSERT_EQUAL_MESSAGE(longPress, counter.events, longPress ? "the stock long press was lost" : "a click got through");
+        if (longPress)
+            TEST_ASSERT_EQUAL(INPUT_BROKER_ALT_LONG, counter.last);
+        TEST_ASSERT_TRUE_MESSAGE(kpModule->engineForTest().transactionForTest().established(), "nothing was cancelled");
+        TEST_ASSERT_FALSE(kpModule->linkDroppedForTest());
+        Time::advanceTestMillis(ENROLL_TRANSACTION_MS); // the next pass begins without a transaction to replace
+        runModule();
+        pump(*ble);
+        kynoFrames.clear();
+    }
+    myNodeInfo.device_id = savedId;
+}
+
 // SPEC 10.4 at the release: the sample that confirms the release is a released one like an idle sample, but the HOLD
 // acts on it, so the frames that arrived before it count first. A StartStream queued after the button was let go, not
 // yet run, holds the HOLD back (rule 2); without it the same HOLD releases the link. Kills a tap that treats the
@@ -3697,6 +3753,7 @@ void setup()
     RUN_TEST(test_send_with_packet_pool_dry_queues_nothing);
     RUN_TEST(test_hold_release_drains_cancelled_then_drops_the_link);
     RUN_TEST(test_press_held_for_the_shutdown_is_never_owned_and_keeps_the_link);
+    RUN_TEST(test_press_before_establishment_keeps_the_stock_long_press_not_the_click);
     RUN_TEST(test_frame_queued_before_the_confirmed_release_is_handled_first);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);

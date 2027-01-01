@@ -189,7 +189,8 @@ class ProtocolEngine
     void cancelTransaction(kynoplan_gnss_v1_CancelReason reason);
     // The HOLD's tick: rule 1 commits; the haptic cue, also for a HOLD that would release if let go now.
     void holdTick(uint32_t now);
-    // The HOLD let go in time, without a commit: rules 2 to 4 as they stand now. True: it cancelled a transaction.
+    // The HOLD let go in time, without a commit: rules 2 to 4 as they stand now, on the link of its tick only. True: it
+    // cancelled a transaction.
     bool holdLetGo(uint32_t now);
     // 3.4 rule 1: 6.3 re-check, durable write, success haptic, then EnrollResult.
     void commitHold(uint32_t now);

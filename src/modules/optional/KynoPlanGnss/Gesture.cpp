@@ -1,7 +1,6 @@
 #if defined(KYNOPLAN_GNSS_STREAM)
 
 #include "Gesture.h"
-#include "ProtocolConstants.h"
 
 namespace kynoplan
 {
@@ -10,7 +9,7 @@ void Gesture::endPress()
 {
     pressed_ = false;
     releasing_ = false;
-    letGo_ = ticked_ && releasedAtMs_ - pressedAtMs_ < HOLD_MAX_MS; // unsigned: wrap-safe
+    letGo_ = ticked_ && !releasedLong();
 }
 
 Gesture::Event Gesture::sample(bool pressed, uint32_t nowMs)

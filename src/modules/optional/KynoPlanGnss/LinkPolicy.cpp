@@ -56,6 +56,7 @@ LinkActions LinkPolicy::connected(uint32_t nowMs, const PeerIdentity &peer)
         return out;
     }
     link_.up = true;
+    link_.serial = ++lastSerial_;
     if (windowOpen_) {
         link_.admissionArmed = true;
         link_.admissionDeadlineMs = nowMs + ADMISSION_MS;

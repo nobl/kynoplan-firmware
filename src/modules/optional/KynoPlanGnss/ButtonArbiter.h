@@ -15,6 +15,8 @@ class ButtonArbiter
   public:
     // One sample. established: the transaction is at WAITING_FOR_HOLD now (after the timers due at this sample).
     Gesture::Event sample(bool down, uint32_t nowMs, bool established);
+    // Decides the new press's ownership; again after the same sample's letGo() acted, which can end the transaction.
+    void pressEdge(bool established);
     // The tick committed: this press is owned up to and including its release sample, and letting go does nothing more.
     void claimCommit()
     {
@@ -27,8 +29,8 @@ class ButtonArbiter
     void claimRelease() { owned_ = true; }
     // The last sample let go of a HOLD that did not commit (Gesture::letGo()): what releases or cancels acts now.
     bool letGo() const { return letGo_; }
-    // True (6.2 step 4): every sample while a transaction is established, and a press made at WAITING_FOR_HOLD or
-    // claimed, up to its release. A plain HOLD outside a transaction is never owned.
+    // True (6.2 step 4): a press made at WAITING_FOR_HOLD up to its release, a claimed sample, and every released sample
+    // at WAITING_FOR_HOLD, except after a press of HOLD_MAX_MS or more until the next one.
     bool owned() const { return owned_; }
     bool pressed() const { return gesture_.pressed(); }
 

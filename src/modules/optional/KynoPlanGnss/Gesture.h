@@ -2,6 +2,7 @@
 
 #if defined(KYNOPLAN_GNSS_STREAM)
 
+#include "ProtocolConstants.h"
 #include <stdint.h>
 
 // SPEC 6.2 HOLD from (pressed, nowMs) samples: the 1000 ms tick while still pressed, then how the press was let go.
@@ -28,6 +29,8 @@ class Gesture
     // The last sample ended a press that had its tick and lasted less than HOLD_MAX_MS, up to the release edge. True
     // with RELEASE, or with the PRESS that follows a release no sample confirmed.
     bool letGo() const { return letGo_; }
+    // On a released sample: the last press lasted HOLD_MAX_MS or more, from its first released sample on.
+    bool releasedLong() const { return releasedAtMs_ - pressedAtMs_ >= HOLD_MAX_MS; } // wrap-safe
 
   private:
     void endPress();
