@@ -2178,6 +2178,26 @@ static void test_press_before_establishment_reaches_shutdown_short_one_is_swallo
     }
 }
 
+// The same press with a contact bounce at 1 500 ms, below the 2 000 ms limit. The bounced released sample may be owned
+// (it looks like a short release), but the press goes on, so no pressed sample after it is: ButtonThread starts the press
+// afresh there and can still reach the shutdown. Kills an ownership judged by the last release edge alone, which the
+// bounce leaves short until the button is really let go.
+static void test_bounce_in_a_press_before_establishment_keeps_shutdown(void)
+{
+    const uint32_t p = 20000;
+    auto rig = pressedBeforeEstablishment(p);
+    for (uint32_t t = 110; t < 1500; t += 10)
+        TEST_ASSERT_FALSE(rig->button(true, p + t));
+    rig->button(false, p + 1500);
+    for (uint32_t t = 1510; t < 6000; t += 10)
+        TEST_ASSERT_FALSE_MESSAGE(rig->button(true, p + t), "the bounce handed the press to the engine");
+    for (const uint32_t after : {0u, 10u, 20u, 30u, RELEASE_DEBOUNCE_MS})
+        TEST_ASSERT_FALSE_MESSAGE(rig->button(false, p + 6000 + after), "the stock long release was lost");
+    const EffectLog cue = {"haptic:tick"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == cue, "held past 2 s: nothing cancelled");
+    TEST_ASSERT_TRUE(rig->engine->transactionForTest().established());
+}
+
 // The second press comes before any sample confirmed the release of a HOLD that began before establishment: the same
 // sample first cancels the transaction, so the new press finds none and is the stock button's to its end. Kills an
 // ownership decided before the cancel, which kept the second press from a click or a shutdown.
@@ -2214,6 +2234,11 @@ static void test_hold_releases_only_the_link_of_its_tick(void)
         if (c == 1) {
             rig->clock.ms = 3100;
             rig->disconnect();
+            // Not through ensureLink(): it starts a fresh LinkPolicy, which would forget the tick's link by itself.
+            rig->conn++;
+            rig->transport.up = true;
+            rig->linkDown = false;
+            rig->engine->onLinkEvent(ProtocolEngine::LinkEvent::NEW_CONNECTION, 3150);
         }
         rig->frame(caps, 3200);
         TEST_ASSERT_TRUE_MESSAGE(rig->engine->linkPolicyForTest().linkUp(), names[c]);
@@ -2775,6 +2800,7 @@ void setup()
     RUN_TEST(test_hold_releases_only_when_let_go_before_2000_ms);
     RUN_TEST(test_hold_let_go_before_a_quick_second_press_still_cancels);
     RUN_TEST(test_press_before_establishment_reaches_shutdown_short_one_is_swallowed);
+    RUN_TEST(test_bounce_in_a_press_before_establishment_keeps_shutdown);
     RUN_TEST(test_second_press_after_a_cancelling_hold_is_not_owned);
     RUN_TEST(test_hold_releases_only_the_link_of_its_tick);
     RUN_TEST(test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent);
