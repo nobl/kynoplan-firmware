@@ -47,9 +47,11 @@ class ProtocolEngine
     enum class LinkEvent : uint8_t { CLOSED, CONFIG_RESTART, NEW_CONNECTION, DISCONNECTED, KPTX_UNSUBSCRIBED };
     // On a GATT-latched connection CLOSED and CONFIG_RESTART do nothing; KPTX_UNSUBSCRIBED acts only there (3.11).
     void onLinkEvent(LinkEvent ev, uint32_t atMs);
-    // One button sample at its instant, after the deadlines due then: the HOLD commits (rule 1), is ignored (2, 4) or
-    // releases with a tick (3). True: the engine owns the button (an established transaction, or a deciding press).
+    // One button sample at its instant, after the deadlines due then: the HOLD commits at its tick (rule 1), or is ignored
+    // (2, 4) or releases (3) when let go before HOLD_MAX_MS. True: the engine owns the button (6.2 step 4).
     bool onButton(bool pressed, uint32_t nowMs, bool frameQueued = false, uint32_t oldestIngressMs = 0);
+    // A press runs or its release is not confirmed yet: also a released sample can act.
+    bool buttonPressed() const { return arbiter_.pressed(); }
     // The BLE link: peer identities for the handover window and the drop. nullptr: every peer unresolved, no drop.
     void setLinkControl(LinkControl *link) { linkControl_ = link; }
     // One assembled epoch (GPS drain, main loop): produces or replaces the pending sample only; poll() hands it off.
@@ -153,7 +155,7 @@ class ProtocolEngine
     // ---- 3.4 release and handover (LinkPolicy): every link event at its instant; the actions run in order.
     // CONNECTED of the current connection at `at` (the released peer is refused here).
     void connectLink(uint32_t at);
-    // CANCEL_TRANSACTION (TICK, CANCELLED{RELEASED_BY_BUTTON} push), SESSION_ENDED (sealed, then the teardown),
+    // CANCEL_TRANSACTION (CANCELLED{RELEASED_BY_BUTTON} push), SESSION_ENDED (sealed, then the teardown),
     // DROP_LINK (silent teardown, then LinkControl::requestDrop()), in the order given.
     void applyLink(const LinkActions &actions);
     void dropLink();
@@ -185,6 +187,10 @@ class ProtocolEngine
     void expireTransaction(uint32_t now);
     // Plaintext push (request_id 0) EnrollStatus{CANCELLED, reason} of the live transaction, which then ends.
     void cancelTransaction(kynoplan_gnss_v1_CancelReason reason);
+    // The HOLD's tick: rule 1 commits; the haptic cue, also for a HOLD that would release if let go now.
+    void holdTick(uint32_t now);
+    // The HOLD let go in time, without a commit: rules 2 to 4 as they stand now. True: it cancelled a transaction.
+    bool holdLetGo(uint32_t now);
     // 3.4 rule 1: 6.3 re-check, durable write, success haptic, then EnrollResult.
     void commitHold(uint32_t now);
     // Push (request_id 0) EnrollResult{ok = false, error} of the live transaction, which then ends; plays FAILURE.

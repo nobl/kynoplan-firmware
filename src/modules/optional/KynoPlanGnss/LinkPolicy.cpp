@@ -180,27 +180,38 @@ LinkActions LinkPolicy::press(uint32_t nowMs)
     return out;
 }
 
+LinkPolicy::HoldRule LinkPolicy::holdRule() const
+{
+    // Rule 4: no link, nothing released, no window.
+    if (!link_.up)
+        return HoldRule::NO_LINK;
+    // Rule 1, at the press edge: the same transaction was WAITING_FOR_HOLD then and still is.
+    const PressEdge edge = edge_.seen ? edge_ : PressEdge{true, link_.txn, link_.txnGeneration};
+    if (edge.txn == TxnState::WAITING_FOR_HOLD && link_.txn == TxnState::WAITING_FOR_HOLD &&
+        edge.txnGeneration == link_.txnGeneration)
+        return HoldRule::COMMITS;
+    // Rule 2, when the HOLD would act; else rule 3.
+    return link_.stream ? HoldRule::STREAM_RUNNING : HoldRule::RELEASES;
+}
+
 LinkActions LinkPolicy::hold(uint32_t nowMs, const PeerIdentity &peerAtHold)
 {
     LinkActions out;
     expire(nowMs, out);
-    const PressEdge edge = edge_.seen ? edge_ : PressEdge{true, link_.txn, link_.txnGeneration};
+    const HoldRule rule = holdRule();
     edge_ = PressEdge();
-    // Rule 4: no link, nothing released, no window.
-    if (!link_.up) {
+    switch (rule) {
+    case HoldRule::NO_LINK:
         out.add(Kind::HOLD_IGNORED, Why::NO_LINK);
         return out;
-    }
-    // Rule 1, at the press edge: the same transaction was WAITING_FOR_HOLD then and still is.
-    if (edge.txn == TxnState::WAITING_FOR_HOLD && link_.txn == TxnState::WAITING_FOR_HOLD &&
-        edge.txnGeneration == link_.txnGeneration) {
+    case HoldRule::COMMITS:
         out.add(Kind::HOLD_COMMITS, Why::ENROLLMENT_TRANSACTION);
         return out;
-    }
-    // Rule 2, at the tick.
-    if (link_.stream) {
+    case HoldRule::STREAM_RUNNING:
         out.add(Kind::HOLD_IGNORED, Why::STREAM_RUNNING);
         return out;
+    case HoldRule::RELEASES:
+        break;
     }
     // Rule 3: CANCELLED, then SessionEnded, then the drop.
     if (link_.txn != TxnState::NONE)

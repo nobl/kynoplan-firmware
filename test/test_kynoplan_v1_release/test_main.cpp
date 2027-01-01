@@ -17,9 +17,11 @@
 //    ClientAuth before then cancels it; armed only after a SessionEstablished on the link, never on a stock-only link
 //    and not by a BLE config restart;
 //  - HOLD precedence: rule 1 (the same transaction at WAITING_FOR_HOLD at the press edge and still at the tick) before
-//    rule 2 (a stream running at the tick, not at the edge) before rule 3 (release: CANCELLED, then
-//    SessionEnded{RELEASED_BY_BUTTON} if a session is live, then the drop) before rule 4 (no link: nothing, no window);
-//  - the window is 120 000 ms from the HOLD tick, not from the physical drop; the released peer is refused at
+//    rule 2 (a stream running when the HOLD acts, not at the edge) before rule 3 (release: CANCELLED, then
+//    SessionEnded{RELEASED_BY_BUTTON} if a session is live, then the drop) before rule 4 (no link: nothing, no window).
+//    A commit acts at the 1 000 ms tick; rules 2 to 4 act when the button is let go before 2 000 ms, so a press held on
+//    for the shutdown releases nothing (the timing itself is pinned by test_kynoplan_v1_enroll);
+//  - the window is 120 000 ms from the instant the HOLD acts, not from the physical drop; the released peer is refused at
 //    CONNECTED; the released key is the live session's, else the cancelled transaction's candidate, else none (an
 //    ended session releases no key); a ClientHello naming it drops the link with no answer; admission is a ClientAuth
 //    with an enrolled key other than the released one within 30 000 ms of CONNECTED, an enrollment transaction does
@@ -36,7 +38,9 @@
 //    the drop; steps 16, 60: no DeviceChallenge and no Error, only the drop; step 48: the HOLD commits (EnrollResult ok);
 //  - each trace runs twice: at the step instants, and with every frame-like input handled up to 50 ms late after a
 //    poll with it still queued (events at their ingress instants: a ClientAuth at +29 999 popped late still admits).
-// Fixture deviations of the engine replay: the synthetic session keys cannot come from a handshake, so a
+// Fixture deviations of the engine replay: the fixtures put every HOLD at its tick, while the engine releases when the
+// button is let go, so the press edge and the tick of a HOLD that does not commit come RELEASE_DEBOUNCE_MS earlier and its
+// confirmed release falls on the fixture's instant; the synthetic session keys cannot come from a handshake, so a
 // session_established step starts the session through establishSessionForTest() (the ClientAuth success path: the
 // SessionEstablished send and LinkPolicy's sessionEstablished); stream_running / stream_stopped change the stream
 // through setStreamForTest() without a StreamStatus (the fixture's SessionEnded is d2c counter 2, which a real
@@ -51,7 +55,8 @@
 // LinkPolicy's stream; the engine's own peer-identity copies (CONNECTED, HOLD) are wiped before the actions run (the IRK stays in
 // RAM in LinkPolicy only).
 //
-// Regressions guarded: rule order swapped, the stream checked at the press edge, the transaction checked at the tick,
+// Regressions guarded: a release at the tick, rule order swapped, the stream checked at the press edge, the transaction
+// checked at the tick,
 // a released key from an ended session, a candidate key winning over a live session's, admission counted from the
 // HOLD, an enrollment admitting, the idle release armed on a stock link or by a config restart or not cancelled by a
 // ClientAuth, the window started at the physical drop, a window opened by a no-link HOLD, an off-by-one at any of
@@ -748,6 +753,12 @@ std::string effectOf(const char *kind, const char *reason)
     return "";
 }
 
+// Rule 1 acts at the tick, every other HOLD once its release is confirmed.
+bool commitsAtTick(const KpV1ReleaseStep &s)
+{
+    return s.deviceEventCount && strcmp(s.deviceEvent0Reason, "enrollment_transaction") == 0;
+}
+
 struct TimelineEvent {
     uint32_t t;
     int32_t step; // V1_RELEASE_STEPS index, or -1: the press edge of the next HOLD (1 000 ms before its tick)
@@ -779,7 +790,7 @@ void replayThroughEngine(size_t ti, uint32_t lag)
         const uint32_t si = tr.firstStep + k;
         const KpV1ReleaseStep &s = V1_RELEASE_STEPS[si];
         if (s.event == KP_V1_RELEASE_EVENT_HOLD && !(k > 0 && V1_RELEASE_STEPS[si - 1].event == KP_V1_RELEASE_EVENT_PRESS)) {
-            const uint32_t pressAt = s.tMs - HOLD_TICK_MS;
+            const uint32_t pressAt = s.tMs - HOLD_TICK_MS - (commitsAtTick(s) ? 0 : RELEASE_DEBOUNCE_MS);
             size_t pos = 0;
             while (pos < evs.size() && evs[pos].t <= pressAt)
                 pos++;
@@ -890,12 +901,18 @@ void replayThroughEngine(size_t ti, uint32_t lag)
         case KP_V1_RELEASE_EVENT_TRANSACTION_ENDED:
             TEST_ASSERT_FALSE_MESSAGE(rig.engine->transactionForTest().active(), what); // the commit already ended it
             break;
-        case KP_V1_RELEASE_EVENT_HOLD:
-            rig.engine->onButton(true, t);  // the tick
-            rig.engine->onButton(false, t); // and the release
+        case KP_V1_RELEASE_EVENT_HOLD: {
+            const uint32_t tick = commitsAtTick(s) ? t : t - RELEASE_DEBOUNCE_MS;
+            rig.engine->onButton(true, tick);
+            const size_t atTick = rig.log.size();
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(commitsAtTick(s) ? 1 : 0, atTick, what); // only a commit acts at the tick
+            rig.engine->onButton(false, tick);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(atTick, rig.log.size(), what); // nor before the release is confirmed
+            rig.engine->onButton(false, tick + RELEASE_DEBOUNCE_MS);
             break;
-        case KP_V1_RELEASE_EVENT_PRESS:
-            rig.engine->onButton(true, t);
+        }
+        case KP_V1_RELEASE_EVENT_PRESS: // every fixture press edge belongs to a HOLD that does not commit
+            rig.engine->onButton(true, t - RELEASE_DEBOUNCE_MS);
             break;
         case KP_V1_RELEASE_EVENT_CONFIG_RESTART:
             rig.engine->onLinkEvent(ProtocolEngine::LinkEvent::CONFIG_RESTART, t);
@@ -997,6 +1014,16 @@ void replayBothWays(size_t ti)
     replayThroughEngine(ti, LAG_MS);
 }
 
+// A HOLD whose confirmed release - the instant it acts, unless it commits - falls on actAt.
+void holdActingAt(EngineRig &rig, uint32_t actAt)
+{
+    const uint32_t tick = actAt - RELEASE_DEBOUNCE_MS;
+    rig.engine->onButton(true, tick - HOLD_TICK_MS);
+    rig.engine->onButton(true, tick);
+    rig.engine->onButton(false, tick);
+    rig.engine->onButton(false, actAt);
+}
+
 // A's session (s1 of trace 0, synthetic keys) on A's link, released by a HOLD at holdAt: SessionEnded, then the drop.
 void releaseThroughEngine(EngineRig &rig, uint32_t holdAt)
 {
@@ -1006,9 +1033,7 @@ void releaseThroughEngine(EngineRig &rig, uint32_t holdAt)
     shortKeyId(v1Key("client_static").publicKey.data, a);
     TEST_ASSERT_TRUE(rig.engine->establishSessionForTest(s1.sessionId, s1.negotiatedVersion, s1.kC2d.data, s1.kD2c.data, a, 22,
                                                          rig.conn, holdAt - 4000));
-    rig.engine->onButton(true, holdAt - HOLD_TICK_MS);
-    rig.engine->onButton(true, holdAt);
-    rig.engine->onButton(false, holdAt);
+    holdActingAt(rig, holdAt);
     EffectLog l;
     std::vector<Bytes> sent;
     rig.take(l, sent);
@@ -1193,12 +1218,10 @@ static void test_engine_real_client_auth_admits_inside_the_window(void)
 
 static void sessionOnLink(EngineRig &rig, uint32_t t, const PeerIdentity &p, SecureChannel &cl);
 
-// A HOLD from press to tick at `pressAt`, then the release; the effects it produced.
+// A HOLD pressed at `pressAt`, let go at its tick, the release confirmed; the effects it produced.
 static EffectLog holdThroughEngine(EngineRig &rig, uint32_t pressAt)
 {
-    rig.engine->onButton(true, pressAt);
-    rig.engine->onButton(true, pressAt + HOLD_TICK_MS);
-    rig.engine->onButton(false, pressAt + HOLD_TICK_MS);
+    holdActingAt(rig, pressAt + HOLD_TICK_MS + RELEASE_DEBOUNCE_MS);
     EffectLog l;
     std::vector<Bytes> sent;
     rig.take(l, sent);
@@ -1307,7 +1330,7 @@ static void test_engine_config_restart_after_toradio_disconnect_keeps_the_admiss
 }
 
 // SPEC 10.4 (a timer due at an instant fires before the input) and 3.4 ("a session that had already ended (idle)
-// releases no key"): a HOLD whose tick lands at the session's idle deadline with no poll() in between first ends the
+// releases no key"): a HOLD that acts at the session's idle deadline with no poll() in between first ends the
 // session with SessionEnded{IDLE}, then releases the link with no released key. Kills an onButton() that fires only the
 // transaction deadline (the client would get RELEASED_BY_BUTTON and wait 120 s, and its key would be released).
 static void test_engine_hold_at_the_idle_deadline_fires_it_first(void)
@@ -1316,9 +1339,7 @@ static void test_engine_hold_at_the_idle_deadline_fires_it_first(void)
     SecureChannel cl;
     sessionOnLink(rig, 1000, PEER_A, cl); // the session from 1 500: idle at 31 500
     const uint32_t idleAt = 1500 + SESSION_TIMEOUT_MS;
-    rig.engine->onButton(true, idleAt - HOLD_TICK_MS);
-    rig.engine->onButton(true, idleAt);
-    rig.engine->onButton(false, idleAt);
+    holdActingAt(rig, idleAt);
     EffectLog l;
     std::vector<Bytes> sent;
     rig.take(l, sent);
@@ -1442,9 +1463,7 @@ static void test_engine_factory_reset_does_not_arm_the_idle_release(void)
         EffectLog l;
         std::vector<Bytes> sent;
         rig.take(l, sent);
-        rig.engine->onButton(true, 3000);
-        rig.engine->onButton(true, 4000);
-        rig.engine->onButton(false, 4000);
+        holdActingAt(rig, 4000);
         rig.take(l, sent);
         const EffectLog want = {"drop"};
         TEST_ASSERT_TRUE_MESSAGE(l == want, "the reset ended the stream: a HOLD releases (rule 3, no session left)");
@@ -1485,8 +1504,8 @@ static PeerIdentity peerWithIrk()
 // LinkControl fills at CONNECTED (with a resolved RPA that is the released identity, IRK included) and the one read from
 // the bond at the HOLD - is wiped with crypto::secureWipe() before the actions run, so at the drop it is already zero;
 // LinkPolicy keeps the one released copy for the window. The fake records the engine's object and inspects it inside
-// requestDrop(), while the engine's frame is still live. Kills a missing wipe at either site (connectLink(), the HOLD
-// path in onButton()); the released copy itself is checked so the wipe cannot be satisfied by never reading the bond.
+// requestDrop(), while the engine's frame is still live. Kills a missing wipe at either site (connectLink(),
+// holdLetGo()); the released copy itself is checked so the wipe cannot be satisfied by never reading the bond.
 static void test_engine_wipes_its_peer_identity_copies(void)
 {
     EngineRig rig({&v1Key("client_static")});
@@ -1494,10 +1513,8 @@ static void test_engine_wipes_its_peer_identity_copies(void)
     SecureChannel cl;
     sessionOnLink(rig, 1000, a, cl);
     rig.link.checkWipe = true;
-    rig.engine->onButton(true, 4000);
-    rig.engine->onButton(true, 5000); // the HOLD tick: the bond read, then the release
+    holdActingAt(rig, 5000); // let go: the bond read, then the release
     rig.link.checkWipe = false;
-    rig.engine->onButton(false, 5000);
     TEST_ASSERT_TRUE(rig.engine->linkPolicyForTest().releasedPeer().sameAs(a));
     TEST_ASSERT_EQUAL_MESSAGE(1, rig.link.wipedAtDrop.size(), "the HOLD released the link");
     TEST_ASSERT_TRUE_MESSAGE(rig.link.wipedAtDrop[0], "the HOLD path's identity copy is wiped before the drop");
@@ -1598,6 +1615,38 @@ static void test_rule1_established_transaction_wins_over_running_stream(void)
     p.press(1000);
     assertActions(p.hold(2000, PEER_B), {{Kind::HOLD_COMMITS, Why::ENROLLMENT_TRANSACTION}}, "rule 1");
     TEST_ASSERT_TRUE(p.linkUp());
+}
+
+// holdRule() is what the tick decides by: each rule in precedence order, and it changes nothing, so hold() at the release
+// still finds the press edge and decides by the state then. Kills a tick decision that consumes the edge (the
+// transaction established during the press would then commit) or that differs from hold()'s.
+static void test_hold_rule_decides_nothing_and_matches_hold(void)
+{
+    using Rule = LinkPolicy::HoldRule;
+    LinkPolicy p;
+    TEST_ASSERT_TRUE(p.holdRule() == Rule::NO_LINK);
+    p.connected(0, PEER_B);
+    p.sessionEstablished(100, KEY_A);
+    TEST_ASSERT_TRUE(p.holdRule() == Rule::RELEASES);
+    p.stream(200, true);
+    TEST_ASSERT_TRUE(p.holdRule() == Rule::STREAM_RUNNING);
+    p.transaction(300, TxnState::CHALLENGED, KEY_B, 1);
+    p.press(1000);
+    p.transaction(1500, TxnState::WAITING_FOR_HOLD, KEY_B, 1);
+    TEST_ASSERT_TRUE_MESSAGE(p.holdRule() == Rule::STREAM_RUNNING, "the press edge came before WAITING_FOR_HOLD");
+    p.stream(2100, false);
+    TEST_ASSERT_TRUE(p.holdRule() == Rule::RELEASES);
+    TEST_ASSERT_TRUE(p.linkUp());
+    assertActions(p.hold(2500, PEER_B),
+                  {{Kind::CANCEL_TRANSACTION, Why::HOLD_BEFORE_WAITING_FOR_HOLD},
+                   {Kind::SESSION_ENDED, Why::RELEASED_BY_BUTTON},
+                   {Kind::DROP_LINK, Why::RELEASED_BY_BUTTON}},
+                  "the edge survives holdRule()");
+    p.disconnected(200000); // past the window
+    p.connected(200100, PEER_B);
+    p.transaction(200200, TxnState::WAITING_FOR_HOLD, KEY_B, 2);
+    p.press(201000);
+    TEST_ASSERT_TRUE(p.holdRule() == Rule::COMMITS);
 }
 
 // Rule 1 binds the transaction itself: a replacement during the press is not the transaction the press began on.
@@ -1812,6 +1861,7 @@ void setup()
     RUN_TEST(test_hold_with_no_link_opens_no_window);
     RUN_TEST(test_session_ended_before_hold_releases_no_key);
     RUN_TEST(test_rule1_established_transaction_wins_over_running_stream);
+    RUN_TEST(test_hold_rule_decides_nothing_and_matches_hold);
     RUN_TEST(test_rule1_needs_the_same_transaction_at_edge_and_tick);
     RUN_TEST(test_release_order_and_session_key_over_candidate);
     RUN_TEST(test_admission_deadline_outlives_the_window);

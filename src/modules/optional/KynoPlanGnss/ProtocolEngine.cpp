@@ -434,15 +434,6 @@ static uint32_t timerHorizon(uint32_t now, bool frameQueued, uint32_t oldestIngr
     return frameQueued && !Throttle::deadlinePassedAt(oldestIngressMs, now) ? oldestIngressMs : now;
 }
 
-// Rule 1: the HOLD belongs to the established transaction it was pressed on.
-static bool holdCommits(const LinkActions &a)
-{
-    for (uint8_t i = 0; i < a.count; i++)
-        if (a.items[i].kind == LinkAction::Kind::HOLD_COMMITS)
-            return true;
-    return false;
-}
-
 static bool holdCancels(const LinkActions &a)
 {
     for (uint8_t i = 0; i < a.count; i++)
@@ -451,13 +442,29 @@ static bool holdCancels(const LinkActions &a)
     return false;
 }
 
-// Rule 3; a drop that expire() added before rule 4 has another reason.
-static bool holdReleases(const LinkActions &a)
+void ProtocolEngine::holdTick(uint32_t now)
 {
-    for (uint8_t i = 0; i < a.count; i++)
-        if (a.items[i].kind == LinkAction::Kind::DROP_LINK && a.items[i].why == LinkAction::Why::RELEASED_BY_BUTTON)
-            return true;
-    return false;
+    applyLink(policy_.advance(now)); // a deadline due by now comes before the HOLD, also past a queued frame
+    const LinkPolicy::HoldRule rule = policy_.holdRule();
+    if (rule == LinkPolicy::HoldRule::COMMITS && txn_.established()) {
+        arbiter_.claimCommit();
+        signals_.cue(HapticCue::TICK); // 6.2 step 5, before the durable write holds the loop
+        commitHold(now);
+    } else if (rule == LinkPolicy::HoldRule::RELEASES) {
+        signals_.cue(HapticCue::TICK); // let go now: holdLetGo() releases, a longer press is the shutdown's
+    }
+}
+
+bool ProtocolEngine::holdLetGo(uint32_t now)
+{
+    PeerIdentity peer; // the released peer, read from the link's bond at the HOLD
+    if (policy_.linkUp() && linkControl_ && !linkControl_->bondedIdentityNow(peer))
+        peer = PeerIdentity();
+    const LinkActions a = policy_.hold(now, peer);
+    crypto::secureWipe(&peer, sizeof(peer)); // the bond's IRK: LinkPolicy keeps the released copy only
+    const bool cancels = holdCancels(a) && txn_.active();
+    applyLink(a); // rules 2 and 4 do nothing
+    return cancels;
 }
 
 bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint32_t oldestIngressMs)
@@ -469,26 +476,13 @@ bool ProtocolEngine::onButton(bool pressed, uint32_t now, bool frameQueued, uint
         expireTimers(timerHorizon(now, frameQueued, oldestIngressMs));
     syncTransaction(now);
     const Gesture::Event ev = arbiter_.sample(pressed, now, txn_.established());
-    if (ev == Gesture::Event::PRESS) {
+    // Before a PRESS in the same sample: that edge sees the link as this HOLD left it, and owns itself afresh.
+    if (arbiter_.letGo() && holdLetGo(now) && ev == Gesture::Event::RELEASE)
+        arbiter_.claimRelease();
+    if (ev == Gesture::Event::PRESS)
         applyLink(policy_.press(now)); // the transaction rules use this edge (3.4: the HOLD follows establishment)
-    } else if (ev == Gesture::Event::TICK) {
-        PeerIdentity peer; // the released peer, read from the link's bond at the HOLD
-        if (policy_.linkUp() && linkControl_ && !linkControl_->bondedIdentityNow(peer))
-            peer = PeerIdentity();
-        const LinkActions a = policy_.hold(now, peer);
-        crypto::secureWipe(&peer, sizeof(peer)); // the bond's IRK: LinkPolicy keeps the released copy only
-        if (holdCommits(a) && txn_.established()) {
-            arbiter_.claim();
-            signals_.cue(HapticCue::TICK); // 6.2 step 5, before the durable write holds the loop
-            commitHold(now);
-        } else {
-            if (holdCancels(a) && txn_.active())
-                arbiter_.claim(); // the cancelling press stays owned to its release
-            if (holdReleases(a))
-                signals_.cue(HapticCue::TICK); // 6.2 step 5: the handler lets go at the tick
-            applyLink(a);                      // rules 2 and 4 do nothing and signal nothing
-        }
-    }
+    else if (ev == Gesture::Event::TICK)
+        holdTick(now);
     syncTransaction(now);
     syncSession(now);
     return arbiter_.owned();
@@ -1332,7 +1326,7 @@ void ProtocolEngine::handleStream(uint32_t now)
     default: // GetStreamStatus
         break;
     }
-    streamChanged(now); // 3.4 rule 2 is evaluated at the tick against this state
+    streamChanged(now); // 3.4 rule 2 is evaluated when the HOLD would act against this state
     if (code != kynoplan_gnss_v1_ErrorCode_ERROR_NONE) {
         sendSecureResult(code);
         return;

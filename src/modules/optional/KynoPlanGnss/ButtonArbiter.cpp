@@ -8,8 +8,11 @@ namespace kynoplan
 Gesture::Event ButtonArbiter::sample(bool down, uint32_t nowMs, bool established)
 {
     const Gesture::Event ev = gesture_.sample(down, nowMs);
-    if (ev == Gesture::Event::PRESS)
+    letGo_ = gesture_.letGo() && !committed_;
+    if (ev == Gesture::Event::PRESS) {
         latched_ = false;
+        committed_ = false;
+    }
     if (gesture_.pressed() && established)
         latched_ = true; // a press at WAITING_FOR_HOLD stays owned even if the transaction ends before its release
     owned_ = latched_ || established;

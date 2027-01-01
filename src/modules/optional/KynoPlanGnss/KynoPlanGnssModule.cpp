@@ -766,7 +766,7 @@ bool KynoPlanGnssModule::onButton(bool pressed, uint32_t nowMs)
     uint32_t oldestMs = 0;
     // SPEC 10.4: a sample that can act sees the frames that arrived at or before it first (nowMs taken before the look,
     // as in runOnce()); an idle one leaves them to runOnce().
-    const bool canAct = pressed || pressed != lastPressed || lastOwned;
+    const bool canAct = pressed || pressed != lastPressed || lastOwned || engine.buttonPressed();
     for (size_t i = 0; canAct && i < kynoplan::INGRESS_MAILBOX_SLOTS && mailbox.oldestIngressMs(oldestMs) &&
                        Throttle::deadlinePassedAt(nowMs, oldestMs);
          i++)

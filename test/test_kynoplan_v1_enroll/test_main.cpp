@@ -18,7 +18,8 @@
 //  - every ble_enrollment flow (25), lockout_timing flow (7) and enrollment_recovery flow (14): each output byte for
 //    byte and in order, every `after` field (the 7.4 counter and cooldown, the enrolled key ids in slot order, the
 //    transaction id and establishment, the signing identity), the device draws consumed exactly when a Challenge is
-//    sent (a refused Begin draws nothing), nothing at a HOLD's release, and a drop only at a rule 3 HOLD. Untimed
+//    sent (a refused Begin draws nothing), a commit at the HOLD's tick with nothing more at its release, every other
+//    HOLD's outputs only at its release, and a drop only at a rule 3 HOLD. Untimed
 //    fixtures run on synthetic instants (2 000 ms apart, a PRESS 1 000 ms before its HOLD tick); lockout_timing runs on
 //    its uptime instants, a HOLD at t being a press at max(previous step, t - 1 000) and its tick 1 000 ms later;
 //  - the transcripts table (U, both ble-enroll labels, RFC 6979 device signature, H256(U), key_id) and the device side
@@ -27,10 +28,14 @@
 //    write is the tick, FAILURE then Result{STORAGE} with
 //    nothing stored, and a reboot keeps exactly what was durably written;
 //  - ownership: owned on every sample at WAITING_FOR_HOLD and through a committing 4 s hold to its release; not owned
-//    at NONE or CHALLENGED before the tick; a plain HOLD without a transaction is never owned (Q2) and, with the link
+//    at NONE, and at CHALLENGED only on the sample whose release cancels (a press held on for the stock shutdown never
+//    is); a plain HOLD without a transaction is never owned (Q2) and, with the link
 //    up, releases it with nothing sent (rule 3 through LinkPolicy, stage S5b);
+//  - when a HOLD acts: a commit at the 1 000 ms tick; everything that releases or cancels when the button is let go
+//    1 000 to 1 999 ms after the press edge, and never from 2 000 ms on (that press is the stock shutdown's). The tick
+//    still gives the haptic cue to let go;
 //  - the HOLD precedence: rule 1 needs the same transaction established at the press edge and the tick (a replacement
-//    established during the press is cancelled, not committed); rule 2 at the tick (a stream started during the press
+//    established during the press is cancelled, not committed); rule 2 at the release (a stream started during the press
 //    holds the HOLD back silently, one stopped during the press does not); rule 3 sends CANCELLED{RELEASED_BY_BUTTON}
 //    (push), SessionEnded{RELEASED_BY_BUTTON} if a session is live, then asks for the drop;
 //  - Q6 (device_id under 8 bytes: Begin ERROR_UNAVAILABLE, no draw), the zero transaction_id redraw, the 120 s deadline
@@ -40,12 +45,12 @@
 //    bytes, 6.4.3).
 //
 // Regressions guarded by part 2: a snapshot taken at the tick instead of the press edge, a dropped same-transaction
-// check, a commit at the release, a haptic or Result before the write, a removed re-check, a failed Proof not counted or
-// a timeout / replacement / KEY_ID_COLLISION counted, U with fields swapped or the label length missing, the draw order
-// swapped, a CANCELLED echoing the request id, ownership dropped at the commit, a stale S1 ERROR_UNAVAILABLE; a rule 3
-// release without its haptic tick (SPEC 6.2 step 5) or a tick for a timer drop before rule 4; a Begin that draws or
-// signs while its Challenge cannot be sent, or replaces a live transaction then; a cooldown that expires only lazily
-// and reads as running again after the millis() wrap; a Frame{error} sent to the device left unanswered.
+// check, a commit at the release, a release or cancel at the tick or after a 2 s press, a haptic or Result before the
+// write, a removed re-check, a failed Proof not counted or a timeout / replacement / KEY_ID_COLLISION counted, U with
+// fields swapped or the label length missing, the draw order swapped, a CANCELLED echoing the request id, ownership dropped at
+// the commit, a stale S1 ERROR_UNAVAILABLE; a rule 3 release without its haptic tick (SPEC 6.2 step 5) or a tick for a timer drop
+// before rule 4; a Begin that draws or signs while its Challenge cannot be sent, or replaces a live transaction then; a cooldown
+// that expires only lazily and reads as running again after the millis() wrap; a Frame{error} sent to the device left unanswered.
 //
 // Part 1 pins:
 //  - SPEC 6.4.2 pre-session check order on the BLE link, every V1_PRE_SESSION row: size and decode, then the version
@@ -836,6 +841,62 @@ static void test_gesture_release_shorter_than_debounce_is_a_bounce(void)
     TEST_ASSERT_EQUAL(Gesture::Event::TICK, g.sample(true, T0 + 4100 + RELEASE_DEBOUNCE_MS));
 }
 
+// Gesture::letGo(), the instant a releasing HOLD acts: true on exactly the sample that ends a press which had its tick
+// and lasted less than HOLD_MAX_MS from press edge to release edge, across the 32-bit wrap. The debounce and a late
+// confirming sample do not count into the press; a bounce does. Kills an off-by-one at 2000 ms, a duration measured to
+// the confirming sample, letGo() without a tick or left set, and a HOLD lost when the next press comes before any
+// sample confirmed the release.
+static void test_gesture_let_go_only_from_tick_to_below_2000_ms(void)
+{
+    const struct {
+        uint32_t heldMs;
+        uint32_t confirmAfterMs;
+        bool letGo;
+    } rows[] = {{1000, RELEASE_DEBOUNCE_MS, true},  {1500, RELEASE_DEBOUNCE_MS, true},
+                {1999, RELEASE_DEBOUNCE_MS, true},  {1999, 500, true},
+                {2000, RELEASE_DEBOUNCE_MS, false}, {2001, RELEASE_DEBOUNCE_MS, false},
+                {60000, RELEASE_DEBOUNCE_MS, false}};
+    for (const auto &r : rows) {
+        char msg[60];
+        snprintf(msg, sizeof(msg), "held %u ms, confirmed after %u", (unsigned)r.heldMs, (unsigned)r.confirmAfterMs);
+        Gesture g;
+        g.sample(true, T0);
+        TEST_ASSERT_EQUAL(Gesture::Event::TICK, g.sample(true, T0 + HOLD_TICK_MS));
+        TEST_ASSERT_FALSE_MESSAGE(g.letGo(), "not at the tick");
+        g.sample(false, T0 + r.heldMs);
+        TEST_ASSERT_FALSE_MESSAGE(g.letGo(), "not before the release is confirmed");
+        TEST_ASSERT_EQUAL_MESSAGE(Gesture::Event::RELEASE, g.sample(false, T0 + r.heldMs + r.confirmAfterMs), msg);
+        TEST_ASSERT_EQUAL_MESSAGE(r.letGo, g.letGo(), msg);
+        g.sample(false, T0 + r.heldMs + r.confirmAfterMs + 10);
+        TEST_ASSERT_FALSE_MESSAGE(g.letGo(), "one sample only");
+
+        // The same release confirmed by nothing but the next press.
+        Gesture q;
+        q.sample(true, T0);
+        q.sample(true, T0 + HOLD_TICK_MS);
+        q.sample(false, T0 + r.heldMs);
+        TEST_ASSERT_EQUAL_MESSAGE(Gesture::Event::PRESS, q.sample(true, T0 + r.heldMs + r.confirmAfterMs), msg);
+        TEST_ASSERT_EQUAL_MESSAGE(r.letGo, q.letGo(), msg);
+        q.sample(true, T0 + r.heldMs + r.confirmAfterMs + 10);
+        TEST_ASSERT_FALSE_MESSAGE(q.letGo(), "one sample only");
+    }
+
+    Gesture shortPress;
+    shortPress.sample(true, T0);
+    shortPress.sample(false, T0 + 999);
+    TEST_ASSERT_EQUAL(Gesture::Event::RELEASE, shortPress.sample(false, T0 + 999 + RELEASE_DEBOUNCE_MS));
+    TEST_ASSERT_FALSE_MESSAGE(shortPress.letGo(), "no tick, no HOLD");
+
+    Gesture bounced;
+    bounced.sample(true, T0);
+    bounced.sample(true, T0 + HOLD_TICK_MS);
+    bounced.sample(false, T0 + 1990);
+    bounced.sample(true, T0 + 2000);
+    bounced.sample(false, T0 + 2010);
+    TEST_ASSERT_EQUAL(Gesture::Event::RELEASE, bounced.sample(false, T0 + 2010 + RELEASE_DEBOUNCE_MS));
+    TEST_ASSERT_FALSE_MESSAGE(bounced.letGo(), "a bounce at 1990 ms does not end the press");
+}
+
 namespace
 {
 struct PlayerRig {
@@ -1174,12 +1235,14 @@ struct Rig {
         clock.ms = t;
         return engine->onButton(pressed, t);
     }
-    // Press at pressAt, the tick at pressAt + 1000 and the release in the same instant; true if every sample was owned.
+    // Press at pressAt, the tick at pressAt + 1000 and let go in the same instant, the release confirmed
+    // RELEASE_DEBOUNCE_MS later; true if every sample was owned.
     bool hold(uint32_t pressAt)
     {
         bool owned = button(true, pressAt);
         owned = button(true, pressAt + HOLD_TICK_MS) && owned;
-        return button(false, pressAt + HOLD_TICK_MS) && owned;
+        owned = button(false, pressAt + HOLD_TICK_MS) && owned;
+        return button(false, pressAt + HOLD_TICK_MS + RELEASE_DEBOUNCE_MS) && owned;
     }
     void disconnect()
     {
@@ -1389,10 +1452,21 @@ struct Counts {
 
 // Replays one flow against a Rig: every output byte-exact and in order, every `after` field, every device draw consumed
 // exactly when a Challenge is sent (a refused Begin draws nothing). Untimed fixtures get synthetic instants 2 000 ms
-// apart; a PRESS is followed by its HOLD tick 1 000 ms later with the steps between them inside that second.
+// apart; a PRESS is followed by its HOLD tick 1 000 ms later with the steps between them inside that second. A timed
+// cancelling HOLD less than a HOLD away from both its neighbours is pressed before the step that precedes it, so that
+// its confirmed release, where it acts, falls on the fixture's instant.
 template <size_t N>
 void replayFlow(Rig &rig, const char *flow, const std::vector<Step> &steps, const KpV1TestKey (&keys)[N], Counts &counts)
 {
+    constexpr uint32_t ACTS_AFTER_MS = HOLD_TICK_MS + RELEASE_DEBOUNCE_MS; // a releasing HOLD let go at its tick
+    // A commit (its only answer is the EnrollResult) acts at the tick, everything else at the confirmed release.
+    auto commits = [](const Step &s) {
+        return s.outputCount && bodyName(s.outputs[0].frame.data, s.outputs[0].frame.size).compare(0, 6, "result") == 0;
+    };
+    auto pressedEarly = [&](size_t h) {
+        return h > 0 && h + 1 < steps.size() && steps[h].timed && steps[h].kind == Step::HOLD && steps[h].outputCount &&
+               !commits(steps[h]) && std::max(steps[h - 1].t, steps[h].t - HOLD_TICK_MS) + ACTS_AFTER_MS > steps[h + 1].t;
+    };
     uint32_t now = rig.clock.ms;
     uint32_t beginAt = now;
     bool pressPending = false;
@@ -1413,6 +1487,12 @@ void replayFlow(Rig &rig, const char *flow, const std::vector<Step> &steps, cons
             now += HANDSHAKE_EXPIRES_MS;
         else
             now += 2000;
+        if (pressedEarly(i + 1)) {
+            pressAt = steps[i + 1].t - ACTS_AFTER_MS;
+            TEST_ASSERT_TRUE_MESSAGE(prev <= pressAt && pressAt <= now, "harness: the press fits before one step only");
+            rig.button(true, pressAt);
+            pressPending = true;
+        }
 
         rig.entropy.queue.clear();
         rig.entropy.keys.clear();
@@ -1455,12 +1535,20 @@ void replayFlow(Rig &rig, const char *flow, const std::vector<Step> &steps, cons
                 if (s.timed && i + 1 < steps.size())
                     TEST_ASSERT_TRUE_MESSAGE(now <= steps[i + 1].t, "harness: the tick fits before the next step");
             }
-            rig.button(true, now);
-            const std::vector<Bytes> atTick = rig.transport.sent;
+            const uint32_t tick = pressedEarly(i) ? now - RELEASE_DEBOUNCE_MS : now;
+            const bool confirmFits = !s.timed || i + 1 == steps.size() || tick + RELEASE_DEBOUNCE_MS <= steps[i + 1].t;
+            // The HOLD right after the 120 s timeout has no room: it must stay behind the timeout and answers nothing.
+            TEST_ASSERT_TRUE_MESSAGE(commits(s) || !s.outputCount || confirmFits,
+                                     "harness: the release fits before the next step");
+            rig.button(true, tick);
+            rig.button(false, tick);
             const size_t logAtTick = rig.log.size();
-            rig.button(false, now);
-            TEST_ASSERT_TRUE_MESSAGE(atTick == rig.transport.sent, "the HOLD acts at its tick, never at the release");
-            TEST_ASSERT_EQUAL_UINT32_MESSAGE(logAtTick, rig.log.size(), msg);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(commits(s) ? s.outputCount : 0, rig.transport.sent.size(), msg);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, rig.drop.drops, msg);
+            if (confirmFits)
+                rig.button(false, tick + RELEASE_DEBOUNCE_MS);
+            if (commits(s))
+                TEST_ASSERT_EQUAL_UINT32_MESSAGE(logAtTick, rig.log.size(), msg);
             pressPending = false;
             break;
         }
@@ -1909,10 +1997,12 @@ static void test_ownership_commit_press_owned_until_release_4s(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig->store->slotsUsed(), "one press, one commit");
 }
 
-// Ownership at NONE and CHALLENGED: nothing is owned before the tick. A plain HOLD with no transaction is observed, not
+// Ownership at NONE and CHALLENGED. A plain HOLD with no transaction is observed, not
 // owned (Q2); before the first frame there is no link (rule 4), so it sends and drops nothing (the plain release with a
-// link is test_plain_hold_releases_the_link_unowned). A HOLD at CHALLENGED cancels at its tick and is owned from then
-// until its release.
+// link is test_plain_hold_releases_the_link_unowned). A press at CHALLENGED held on past 2 s is never owned, so
+// ButtonThread's own long press can still switch the tracker off, and it cancels nothing; one let go in time cancels on
+// the sample that confirms its release, and only that sample is owned (no stock click). Kills a claim at the tick, which
+// kept the shutdown from a press held at CHALLENGED, a cancel without its claim, and a claim that outlives the press.
 static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(void)
 {
     auto rig = emptyRig();
@@ -1931,13 +2021,23 @@ static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(vo
     TEST_ASSERT_FALSE_MESSAGE(rig->button(false, 7100), "an idle sample at CHALLENGED is not owned");
     TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 8000), "a press at CHALLENGED is not owned");
     TEST_ASSERT_FALSE(rig->button(true, 8999));
-    TEST_ASSERT_TRUE_MESSAGE(rig->button(true, 9000), "the cancelling tick owns the press");
-    TEST_ASSERT_TRUE(rig->button(true, 13000));
-    TEST_ASSERT_TRUE_MESSAGE(rig->button(false, 13050), "until its release");
-    TEST_ASSERT_TRUE(rig->button(false, 13050 + RELEASE_DEBOUNCE_MS));
-    TEST_ASSERT_FALSE(rig->button(false, 13100));
+    for (uint32_t t = 9000; t <= 13000; t += 50)
+        TEST_ASSERT_FALSE_MESSAGE(rig->button(true, t), "a press held on at CHALLENGED is the stock shutdown's");
+    TEST_ASSERT_FALSE(rig->button(false, 13050));
+    TEST_ASSERT_FALSE(rig->button(false, 13050 + RELEASE_DEBOUNCE_MS));
+    const EffectLog cueOnly = {"haptic:tick"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == cueOnly, "held past 2 s: the cue, nothing cancelled, no drop");
+    TEST_ASSERT_TRUE(rig->engine->transactionForTest().active());
+    rig->log.clear();
+
+    TEST_ASSERT_FALSE(rig->button(true, 14000));
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 15000), "the tick claims nothing");
+    TEST_ASSERT_FALSE(rig->button(false, 15500));
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == cueOnly, "nothing cancelled before the release is confirmed");
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(false, 15500 + RELEASE_DEBOUNCE_MS), "the cancelling release is owned");
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(false, 15550), "and nothing after it");
     const EffectLog want = {"haptic:tick", "send:cancelled", "drop"};
-    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "rule 3: tick, CANCELLED, then the drop");
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "rule 3: the cue, then CANCELLED and the drop at the release");
     const Frame c = decodeSent(rig->takeSent()[0]);
     TEST_ASSERT_EQUAL(kynoplan_gnss_v1_CancelReason_CANCEL_REASON_RELEASED_BY_BUTTON, c.body.enroll_status.reason);
     TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, c.body.enroll_status.transaction_id);
@@ -1945,10 +2045,11 @@ static void test_ownership_none_and_challenged_not_owned_plain_hold_not_owned(vo
     TEST_ASSERT_EQUAL_UINT32(0, rig->engine->cooldownForTest().failures());
 }
 
-// SPEC 3.4 rule 3 without a transaction: with the link up and nothing on it, a HOLD releases it at its tick - no frame
-// (nothing to cancel, no session), the haptic tick (6.2 step 5: "press until the haptic tick", so the handler lets go
-// before the stock long press), the drop, and the 120 s window from the tick. It is never owned (the stock long press
-// stays reachable). Kills a plain HOLD that does nothing, one that claims the press, and a release without its tick.
+// SPEC 3.4 rule 3 without a transaction: with the link up and nothing on it, a HOLD gives the haptic tick at 1 000 ms
+// (6.2 step 5: "press until the haptic tick", so the handler lets go before the stock long press) and releases the link
+// once the button is let go - no frame (nothing to cancel, no session), the drop, and the 120 s window from that
+// release. It is never owned (the stock long press stays reachable). Kills a plain HOLD that does nothing, one that
+// releases at the tick, one that claims the press, and a release without its tick.
 static void test_plain_hold_releases_the_link_unowned(void)
 {
     auto rig = emptyRig();
@@ -1957,24 +2058,82 @@ static void test_plain_hold_releases_the_link_unowned(void)
     rig->log.clear();
     TEST_ASSERT_FALSE(rig->button(true, 2000));
     TEST_ASSERT_FALSE(rig->button(true, 2999));
-    TEST_ASSERT_EQUAL_INT_MESSAGE(0, rig->drop.drops, "nothing before the tick");
-    TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 3000), "the releasing tick is not owned");
-    TEST_ASSERT_FALSE(rig->button(true, 6000));
-    TEST_ASSERT_FALSE(rig->button(false, 6050));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig->log.size(), "nothing before the tick");
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 3000), "the tick is not owned");
+    TEST_ASSERT_FALSE(rig->button(true, 3490));
+    TEST_ASSERT_FALSE(rig->button(false, 3500));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, rig->drop.drops, "no drop before the release is confirmed");
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(false, 3500 + RELEASE_DEBOUNCE_MS), "the releasing sample is not owned");
     const EffectLog want = {"haptic:tick", "drop"};
     TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "the tick, then the drop: no frame");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, rig->haptics.cues.size(), "one tick, at the HOLD tick");
     TEST_ASSERT_EQUAL_UINT32(3000, rig->haptics.cues[0].atMs);
     TEST_ASSERT_TRUE(rig->takeSent().empty());
     TEST_ASSERT_TRUE(rig->engine->linkPolicyForTest().windowOpen());
-    TEST_ASSERT_EQUAL_UINT32(3000 + RELEASE_WINDOW_MS, rig->engine->linkPolicyForTest().windowUntilMs());
+    TEST_ASSERT_EQUAL_UINT32(3500 + RELEASE_DEBOUNCE_MS + RELEASE_WINDOW_MS, rig->engine->linkPolicyForTest().windowUntilMs());
+}
+
+// Owner finding: a press held to switch the tracker off must not release the link on its way there. Through the engine
+// with a live session, at an ordinary instant and across the millis() wrap: let go from the tick up to 1 999 ms the HOLD
+// sends SessionEnded and drops the link, but only after the button is let go; at 2 000 ms and longer there is the cue at
+// the tick and nothing else (no frame, no drop, no window, the session lives), and no sample is owned, so the stock
+// shutdown goes on. Kills a release at the tick, a missing upper limit, one off by one, one that counts the debounce into
+// the press, and a wrapping comparison.
+static void test_hold_releases_only_when_let_go_before_2000_ms(void)
+{
+    const struct {
+        uint32_t heldMs;
+        bool releases;
+    } rows[] = {{1000, true}, {1500, true}, {1999, true}, {2000, false}, {2001, false}, {4500, false}};
+    for (const uint32_t pressAt : {(uint32_t)50000, (uint32_t)(0u - 1500u)})
+        for (const auto &r : rows) {
+            char msg[60];
+            snprintf(msg, sizeof(msg), "pressed at %u, held %u ms", (unsigned)pressAt, (unsigned)r.heldMs);
+            Rig rig(key("device_identity"), {&key("client_static")});
+            rig.clock.ms = pressAt - 500;
+            rig.establishFixtureSession();
+            TEST_ASSERT_FALSE(rig.button(true, pressAt));
+            TEST_ASSERT_FALSE(rig.button(true, pressAt + HOLD_TICK_MS));
+            TEST_ASSERT_FALSE(rig.button(true, pressAt + r.heldMs - 1));
+            TEST_ASSERT_FALSE(rig.button(false, pressAt + r.heldMs));
+            const EffectLog cue = {"haptic:tick"};
+            TEST_ASSERT_TRUE_MESSAGE(rig.log == cue, msg);
+            TEST_ASSERT_TRUE_MESSAGE(rig.engine->sessionLive(), msg);
+            TEST_ASSERT_FALSE_MESSAGE(rig.button(false, pressAt + r.heldMs + RELEASE_DEBOUNCE_MS), msg);
+            const EffectLog released = {"haptic:tick", "send:secure", "drop"};
+            TEST_ASSERT_TRUE_MESSAGE(rig.log == (r.releases ? released : cue), msg);
+            TEST_ASSERT_EQUAL_MESSAGE(!r.releases, rig.engine->sessionLive(), msg);
+            TEST_ASSERT_EQUAL_MESSAGE(r.releases, rig.engine->linkPolicyForTest().windowOpen(), msg);
+            TEST_ASSERT_EQUAL_MESSAGE(!r.releases, rig.engine->linkPolicyForTest().linkUp(), msg);
+        }
+}
+
+// The button is pressed again before any sample confirmed the release (ButtonThread samples up to 100 ms apart): the
+// HOLD that was let go still releases the link on that sample, and the new press belongs to the stock button, also when
+// the HOLD cancelled a transaction. Kills a HOLD lost to a quick second press, and a claim that takes the new press.
+static void test_hold_let_go_before_a_quick_second_press_still_cancels(void)
+{
+    auto rig = emptyRig();
+    const KpV1Step &begin = V1_STEPS[V1_FLOWS[0].firstStep];
+    rig->entropy.queue.push_back(u32be(begin.drawTransactionId));
+    rig->entropy.queue.push_back(Bytes(begin.drawDeviceNonce.data, begin.drawDeviceNonce.data + begin.drawDeviceNonce.size));
+    rig->frame(begin.inputFrame, 7000);
+    rig->takeSent();
+    rig->log.clear();
+    rig->button(true, 8000);
+    rig->button(true, 9000);
+    rig->button(false, 9200);
+    TEST_ASSERT_FALSE_MESSAGE(rig->button(true, 9200 + RELEASE_DEBOUNCE_MS), "the second press is not owned");
+    const EffectLog want = {"haptic:tick", "send:cancelled", "drop"};
+    TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "the HOLD let go before it cancels");
+    TEST_ASSERT_FALSE(rig->button(true, 9300));
 }
 
 // SPEC 6.2 step 5 / 3.4: every rule 3 release ticks exactly once at the HOLD tick, before its frames (a session-only
 // release: tick, SessionEnded, drop), while a HOLD that releases nothing stays silent. Rule 4 after a timer drop is the
-// discriminating case: hold() fires the expired admission deadline first (DROP_LINK, ADMISSION_TIMEOUT) and then finds no
+// discriminating case: the tick fires the expired admission deadline first (DROP_LINK, ADMISSION_TIMEOUT) and then finds no
 // link, so the drop is the timer's and no tick may play. Rule 1 (the tick, then SUCCESS) and rule 2 (nothing) are pinned by
-// test_commit_order_write_then_haptic_then_result and test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels.
+// test_commit_order_write_then_haptic_then_result and test_rule2_stream_at_release_ignores_hold_stopped_during_press_cancels.
 // Kills a tick for any DROP_LINK, a second tick from the cancel path, and a release without a tick.
 static void test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent(void)
 {
@@ -1996,18 +2155,19 @@ static void test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent(void
     rig.haptics.cues.clear();
     rig.button(true, at + ADMISSION_MS - HOLD_TICK_MS);
     // A frame queued 1 ms before the deadline keeps onButton()'s own timer pass short of it (10.4 horizon), so the
-    // admission drop is fired by hold() itself, among the actions the tick decision sees.
+    // admission drop is fired at the tick itself, before its decision.
     rig.clock.ms = at + ADMISSION_MS;
     rig.engine->onButton(true, at + ADMISSION_MS, true, at + ADMISSION_MS - 1);
     rig.button(false, at + ADMISSION_MS);
+    rig.button(false, at + ADMISSION_MS + RELEASE_DEBOUNCE_MS);
     const EffectLog timer = {"drop"};
     TEST_ASSERT_TRUE_MESSAGE(rig.log == timer, "the admission drop only: rule 4 plays nothing");
     TEST_ASSERT_EQUAL_UINT32(0, rig.haptics.cues.size());
 }
 
 // ENR-2, same transaction: a press at WAITING_FOR_HOLD of transaction A, then a replacement B that is established before
-// the tick. The tick must not commit B (its press edge came before B existed): rule 3 cancels B. Kills a commit
-// condition that checks only "established at the edge and now".
+// the tick. The tick must not commit B (its press edge came before B existed): rule 3 cancels B when the button is let
+// go. Kills a commit condition that checks only "established at the edge and now".
 static void test_press_edge_on_replaced_transaction_never_commits_the_new_one(void)
 {
     auto rig = emptyRig();
@@ -2024,6 +2184,10 @@ static void test_press_edge_on_replaced_transaction_never_commits_the_new_one(vo
     rig->takeSent();
     TEST_ASSERT_TRUE(rig->button(true, 12000));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig->store->slotsUsed(), "a press before B was established committed B");
+    TEST_ASSERT_TRUE_MESSAGE(rig->takeSent().empty(), "nothing cancelled while the button is held");
+    TEST_ASSERT_TRUE(rig->button(false, 12100));
+    TEST_ASSERT_TRUE_MESSAGE(rig->button(false, 12100 + RELEASE_DEBOUNCE_MS), "the cancelling release is owned");
+    TEST_ASSERT_EQUAL_UINT32(0, rig->store->slotsUsed());
     const std::vector<Bytes> sent = rig->takeSent();
     TEST_ASSERT_EQUAL_UINT32(1, sent.size());
     const Frame c = decodeSent(sent[0]);
@@ -2035,9 +2199,9 @@ static void test_press_edge_on_replaced_transaction_never_commits_the_new_one(vo
 // establishment, may not commit it (3.4: the HOLD follows establishment). Before the debounce, one released 10 ms
 // sample after establishment ended that press and the next pressed sample was a new edge, so the bounce turned it into
 // a press made at WAITING_FOR_HOLD whose tick committed. Under test: ProtocolEngine::onButton() through ButtonArbiter
-// and Gesture: the bounce at +400/+410 keeps the first edge, so the tick at +1000 cancels (rule 3: tick, CANCELLED,
-// drop) and nothing commits up to +1500. Control: a release of 50 ms is real, the next press is a new edge after
-// establishment, and its tick commits. Kills a release taken from a single released sample.
+// and Gesture: the bounce at +400/+410 keeps the first edge, so the tick at +1000 only cues and the release at +1510
+// cancels (rule 3: CANCELLED, drop); nothing commits. Control: a release of 50 ms is real, the next press is a new edge
+// after establishment, and its tick commits. Kills a release taken from a single released sample.
 static void test_release_bounce_after_establishment_never_commits(void)
 {
     for (int bounce = 1; bounce >= 0; bounce--) {
@@ -2061,9 +2225,11 @@ static void test_release_bounce_after_establishment_never_commits(void)
         const uint32_t pressedAgain = releasedUntil + 10;
         for (uint32_t t = pressedAgain; t <= b + 1500; t += 10)
             rig->button(true, t);
+        rig->button(false, b + 1510);
+        rig->button(false, b + 1510 + RELEASE_DEBOUNCE_MS);
         if (bounce) {
             const EffectLog want = {"haptic:tick", "send:cancelled", "drop"};
-            TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "the bounce: rule 3 at the first edge's tick, no commit");
+            TEST_ASSERT_TRUE_MESSAGE(rig->log == want, "the bounce: the first edge's tick, then rule 3, no commit");
             TEST_ASSERT_EQUAL_UINT32(1, rig->haptics.cues.size());
             TEST_ASSERT_EQUAL_UINT32(b + HOLD_TICK_MS, rig->haptics.cues[0].atMs);
             TEST_ASSERT_EQUAL_UINT32(0, rig->store->slotsUsed());
@@ -2106,10 +2272,11 @@ static void test_rule3_with_live_session_sessionEnded_before_drop(void)
     TEST_ASSERT_EQUAL_UINT32(1, rig.store->slotsUsed());
 }
 
-// RC2, rule 2 at the tick: with a CHALLENGED transaction, a stream that runs at the tick (also one started during the
-// press) holds the HOLD back: nothing sent, no haptic (Q8), not owned, the transaction stays. A stream stopped during the
-// press does not: rule 3 cancels.
-static void test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels(void)
+// RC2, rule 2 when the HOLD would act: with a CHALLENGED transaction, a stream that runs when the button is let go (also
+// one started during the press) holds the HOLD back: nothing sent, no haptic (Q8), not owned, the transaction stays. One
+// started after the tick, when the cue to let go has already played, holds it back all the same. A stream stopped during
+// the press does not: rule 3 cancels. Kills a rule 2 that is decided at the press edge or at the tick.
+static void test_rule2_stream_at_release_ignores_hold_stopped_during_press_cancels(void)
 {
     Rig rig(key("device_identity"), {&key("client_static")});
     rig.establishFixtureSession();
@@ -2123,7 +2290,7 @@ static void test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels(
         m.which_body = tag;
         if (tag == kynoplan_gnss_v1_SecureMessage_start_stream_tag) {
             m.body.start_stream.requested_period_ms = 1000;
-            rig.entropy.queue.push_back(u32be(0x0a0b0c0d)); // the stream_id draw
+            rig.entropy.queue.push_back(u32be(0x0a0b0c00 + rid)); // the stream_id draw, a fresh one per stream
         }
         uint8_t f[SECURE_FRAME_BYTES];
         TEST_ASSERT_TRUE(client.seal(m, f));
@@ -2142,25 +2309,42 @@ static void test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels(
     uint32_t t = rig.clock.ms + 100;
     rig.frame(begin.inputFrame, t);
     rig.takeSent();
-    // Started during the press: ignored at the tick.
+    // Started during the press: ignored, and no cue at the tick.
     TEST_ASSERT_FALSE(rig.button(true, t + 100));
     sendSecure(kynoplan_gnss_v1_SecureMessage_start_stream_tag, t + 200);
     TEST_ASSERT_TRUE(rig.engine->wantsReceiverAwake());
     rig.log.clear();
     TEST_ASSERT_FALSE_MESSAGE(rig.button(true, t + 1100), "an ignored HOLD is not owned");
     TEST_ASSERT_FALSE(rig.button(false, t + 1200));
+    TEST_ASSERT_FALSE(rig.button(false, t + 1200 + RELEASE_DEBOUNCE_MS));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.log.size(), "ignored: nothing sent, no haptic, no drop");
     TEST_ASSERT_EQUAL_UINT32(begin.drawTransactionId, rig.engine->transactionForTest().id());
-    // Running at the press and at the tick: ignored.
+    // Running at the press and at the release: ignored.
     rig.hold(t + 1500);
     TEST_ASSERT_EQUAL_UINT32(0, rig.log.size());
     TEST_ASSERT_TRUE(rig.engine->transactionForTest().active());
-    // Stopped during the press: rule 3 cancels.
+    // Started between the tick and the release: the cue has played, the release does nothing.
+    sendSecure(kynoplan_gnss_v1_SecureMessage_stop_stream_tag, t + 2700);
+    rig.log.clear();
     TEST_ASSERT_FALSE(rig.button(true, t + 3000));
-    sendSecure(kynoplan_gnss_v1_SecureMessage_stop_stream_tag, t + 3100);
+    TEST_ASSERT_FALSE(rig.button(true, t + 4000));
+    const EffectLog cue = {"haptic:tick"};
+    TEST_ASSERT_TRUE_MESSAGE(rig.log == cue, "no stream at the tick: the cue");
+    sendSecure(kynoplan_gnss_v1_SecureMessage_start_stream_tag, t + 4200);
+    rig.log.clear();
+    TEST_ASSERT_FALSE(rig.button(false, t + 4500));
+    TEST_ASSERT_FALSE(rig.button(false, t + 4500 + RELEASE_DEBOUNCE_MS));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rig.log.size(), "a stream running at the release: ignored");
+    TEST_ASSERT_TRUE(rig.engine->transactionForTest().active());
+    // Stopped during the press: rule 3 cancels.
+    TEST_ASSERT_FALSE(rig.button(true, t + 6000));
+    sendSecure(kynoplan_gnss_v1_SecureMessage_stop_stream_tag, t + 6100);
     TEST_ASSERT_FALSE(rig.engine->wantsReceiverAwake());
     rig.log.clear();
-    TEST_ASSERT_TRUE(rig.button(true, t + 4000));
+    TEST_ASSERT_FALSE(rig.button(true, t + 7000));
+    TEST_ASSERT_TRUE(rig.engine->transactionForTest().active());
+    TEST_ASSERT_FALSE(rig.button(false, t + 7100));
+    TEST_ASSERT_TRUE(rig.button(false, t + 7100 + RELEASE_DEBOUNCE_MS));
     TEST_ASSERT_FALSE(rig.engine->transactionForTest().active());
     TEST_ASSERT_EQUAL_STRING("send:cancelled", rig.log.at(1).c_str());
 }
@@ -2469,6 +2653,7 @@ void setup()
     RUN_TEST(test_gesture_hold_tick_999_nothing_1000_tick_once);
     RUN_TEST(test_gesture_short_press_no_tick_next_press_restarts);
     RUN_TEST(test_gesture_late_sample_still_one_tick);
+    RUN_TEST(test_gesture_let_go_only_from_tick_to_below_2000_ms);
     RUN_TEST(test_gesture_release_shorter_than_debounce_is_a_bounce);
     RUN_TEST(test_haptic_success_short_at_0_and_300);
     RUN_TEST(test_haptic_failure_long_at_0_and_1000);
@@ -2491,11 +2676,13 @@ void setup()
     RUN_TEST(test_ownership_commit_press_owned_until_release_4s);
     RUN_TEST(test_ownership_none_and_challenged_not_owned_plain_hold_not_owned);
     RUN_TEST(test_plain_hold_releases_the_link_unowned);
+    RUN_TEST(test_hold_releases_only_when_let_go_before_2000_ms);
+    RUN_TEST(test_hold_let_go_before_a_quick_second_press_still_cancels);
     RUN_TEST(test_rule3_release_ticks_once_timer_drop_before_rule4_is_silent);
     RUN_TEST(test_press_edge_on_replaced_transaction_never_commits_the_new_one);
     RUN_TEST(test_release_bounce_after_establishment_never_commits);
     RUN_TEST(test_rule3_with_live_session_sessionEnded_before_drop);
-    RUN_TEST(test_rule2_stream_at_tick_ignores_hold_stopped_during_press_cancels);
+    RUN_TEST(test_rule2_stream_at_release_ignores_hold_stopped_during_press_cancels);
     RUN_TEST(test_short_device_id_begin_unavailable_no_draw);
     RUN_TEST(test_begin_with_link_down_draws_and_signs_nothing_live_transaction_kept);
     RUN_TEST(test_cooldown_expired_by_poll_survives_the_millis_wrap);

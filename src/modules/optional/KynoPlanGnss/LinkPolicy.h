@@ -12,7 +12,7 @@ namespace kynoplan
 {
 
 constexpr uint32_t IDLE_RELEASE_MS = 60000;    // Release (a): from the end of a session on this link
-constexpr uint32_t RELEASE_WINDOW_MS = 120000; // Release (b): handover window from the HOLD tick
+constexpr uint32_t RELEASE_WINDOW_MS = 120000; // Release (b): handover window from the HOLD's release
 constexpr uint32_t ADMISSION_MS = 30000;       // in a window: ClientAuth deadline from CONNECTED
 
 struct LinkAction {
@@ -87,7 +87,12 @@ class LinkPolicy
     LinkActions transaction(uint32_t nowMs, TxnState state, const uint8_t *candidateKeyId, uint32_t generation);
     // A HOLD's press edge: snapshots the transaction for the precedence; call it at every press edge.
     LinkActions press(uint32_t nowMs);
-    // The HOLD tick. peerAtHold: the link's identity read from its bond now (unresolved if none).
+    // What a HOLD acting now would do (3.4 precedence), after the due timers; decides nothing. At the tick: commit, cue
+    // or stay silent.
+    enum class HoldRule : uint8_t { COMMITS, STREAM_RUNNING, RELEASES, NO_LINK };
+    HoldRule holdRule() const;
+    // The HOLD acts: at the release of the press (a commit acts at the tick instead). peerAtHold: the link's identity
+    // read from its bond now (unresolved if none).
     LinkActions hold(uint32_t nowMs, const PeerIdentity &peerAtHold);
 
     bool linkUp() const { return link_.up; }

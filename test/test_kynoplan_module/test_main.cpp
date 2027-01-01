@@ -963,8 +963,8 @@ void test_poll_never_fires_a_deadline_past_a_queued_frame(void)
     TEST_ASSERT_TRUE(kpModule->engineForTest().sessionLive());
 }
 
-/// A HOLD through the button tap ButtonThread calls, on the module's clock: press, the 1000 ms TICK, release. In v1 no
-/// transaction exists, so the module claims none of the edges.
+/// A HOLD through the button tap ButtonThread calls, on the module's clock: press, the 1000 ms TICK, release and the
+/// sample that confirms it. In v1 no transaction exists, so the module claims none of the samples.
 static void holdThroughTap()
 {
     const uint32_t t = Time::getMillis();
@@ -973,6 +973,7 @@ static void holdThroughTap()
     TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t + HOLD_TICK_MS), "the HOLD tick is not claimed");
     runModule();
     TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(false, t + 1500), "the release is not claimed");
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(false, t + 1500 + RELEASE_DEBOUNCE_MS), "nor the sample that confirms it");
     runModule();
 }
 
@@ -1409,14 +1410,15 @@ void test_drop_skips_a_link_that_already_disconnected(void)
     TEST_ASSERT_FALSE(kpModule->dropPendingForTest());
 }
 
-/// A HOLD on the user button 10 ms from the test clock (press, tick, release), then the clock past it.
+/// A HOLD on the user button 10 ms from the test clock (press, tick, release, confirmed), then the clock past it.
 static void holdAtClock()
 {
     const uint32_t t = Time::getMillis() + 10;
     kynoplanGnssOnButton(true, t);
     kynoplanGnssOnButton(true, t + HOLD_TICK_MS);
     kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10);
-    Time::setTestMillis(t + HOLD_TICK_MS + 20);
+    kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10 + RELEASE_DEBOUNCE_MS);
+    Time::setTestMillis(t + HOLD_TICK_MS + 20 + RELEASE_DEBOUNCE_MS);
 }
 
 // SPEC 3.4 / 13 ("only a HOLD frees it") through the real BLE PhoneAPI: a ToRadio disconnect (`disconnect`, the GATT
@@ -2169,6 +2171,7 @@ void test_link_event_before_runOnce_ends_transaction_before_the_hold(void)
         TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t + 10), "no transaction left: not owned");
         kynoplanGnssOnButton(true, t + 10 + HOLD_TICK_MS);
         kynoplanGnssOnButton(false, t + 20 + HOLD_TICK_MS);
+        kynoplanGnssOnButton(false, t + 20 + HOLD_TICK_MS + RELEASE_DEBOUNCE_MS);
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, kpModule->storeForTest().slotsUsed(), "a HOLD after the link event committed");
         TEST_ASSERT_FALSE(kpModule->engineForTest().transactionForTest().active());
         runModule();
@@ -2277,11 +2280,11 @@ void test_proof_queued_before_the_press_counts_for_the_press_edge(void)
     myNodeInfo.device_id = savedId;
 }
 
-// SPEC 10.4 at the button tap, bounded: only a sample that can act (pressed, a release edge, or one the engine owns)
-// handles the frames that arrived at or before it; an idle sample leaves them to runOnce(), one per run. A press then
-// handles every earlier frame, not just one: with a GetAuthorizationStatus queued ahead of the Proof, the press edge
-// still sees WAITING_FOR_HOLD and the HOLD commits. Kills an idle sample that runs the queued (possibly P-256) frames
-// back to back on ButtonThread, and a press that drains a single frame (the edge would see CHALLENGED: rule 3).
+// SPEC 10.4 at the button tap, bounded: only a sample that can act (pressed, a release edge, a release not confirmed yet,
+// or one the engine owns) handles the frames that arrived at or before it; an idle sample leaves them to runOnce(), one
+// per run. A press then handles every earlier frame, not just one: with a GetAuthorizationStatus queued ahead of the
+// Proof, the press edge still sees WAITING_FOR_HOLD and the HOLD commits. Kills an idle sample that runs the queued (possibly
+// P-256) frames back to back on ButtonThread, and a press that drains a single frame (the edge would see CHALLENGED: rule 3).
 void test_idle_button_sample_drains_nothing_a_press_drains_every_earlier_frame(void)
 {
     const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
@@ -2387,8 +2390,11 @@ void test_hold_release_drains_cancelled_then_drops_the_link(void)
     beginThroughModule(); // CHALLENGED, the Proof not sent
     const uint32_t t = Time::getMillis() + 10;
     TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t), "a press at CHALLENGED is not owned");
-    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssOnButton(true, t + HOLD_TICK_MS), "the cancelling tick owns the press");
-    TEST_ASSERT_TRUE(kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10));
+    TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t + HOLD_TICK_MS), "the tick claims nothing");
+    TEST_ASSERT_FALSE(kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10));
+    TEST_ASSERT_FALSE_MESSAGE(kpModule->linkDroppedForTest(), "not before the release is confirmed");
+    TEST_ASSERT_TRUE_MESSAGE(kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10 + RELEASE_DEBOUNCE_MS),
+                             "the cancelling release is owned");
     TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "the link is logically gone at the HOLD");
     runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, KynoPlanGnssModule::physicalDropsForTest_, "not before the CANCELLED drained");
@@ -2400,6 +2406,60 @@ void test_hold_release_drains_cancelled_then_drops_the_link(void)
     runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, KynoPlanGnssModule::physicalDropsForTest_, "dropped once the side queue drained");
     myNodeInfo.device_id = savedId;
+}
+
+// Owner finding, through the glue: holding the button to switch the tracker off while an enrollment is CHALLENGED. The
+// tap returns false on every sample of a 4.5 s press, so ButtonThread (which drops its press state on an owned sample)
+// can reach its own shutdown, and the press cancels nothing and keeps the link. Kills a tick that claims or releases.
+void test_press_held_for_the_shutdown_is_never_owned_and_keeps_the_link(void)
+{
+    const meshtastic_MyNodeInfo_device_id_t savedId = myNodeInfo.device_id;
+    client.reset(new KpClient(deviceSend, deviceRecv));
+    beginThroughModule(); // CHALLENGED, the Proof not sent
+    const uint32_t t = Time::getMillis() + 10;
+    for (uint32_t held = 0; held < 4500; held += 10)
+        TEST_ASSERT_FALSE_MESSAGE(kynoplanGnssOnButton(true, t + held), "the stock long press lost its press");
+    TEST_ASSERT_FALSE(kynoplanGnssOnButton(false, t + 4500));
+    TEST_ASSERT_FALSE(kynoplanGnssOnButton(false, t + 4500 + RELEASE_DEBOUNCE_MS));
+    runModule();
+    TEST_ASSERT_FALSE(kpModule->linkDroppedForTest());
+    TEST_ASSERT_FALSE(kpModule->engineForTest().linkPolicyForTest().windowOpen());
+    TEST_ASSERT_TRUE(kpModule->engineForTest().transactionForTest().active());
+    expectNoKynoFrame("nothing is cancelled");
+    myNodeInfo.device_id = savedId;
+}
+
+// SPEC 10.4 at the release: the sample that confirms the release is a released one like an idle sample, but the HOLD
+// acts on it, so the frames that arrived before it count first. A StartStream queued after the button was let go, not
+// yet run, holds the HOLD back (rule 2); without it the same HOLD releases the link. Kills a tap that treats the
+// confirming sample as idle and releases a link whose phone had already started a stream.
+void test_frame_queued_before_the_confirmed_release_is_handled_first(void)
+{
+    enrolledClient();
+    for (int queued = 1; queued >= 0; queued--) {
+        Time::advanceTestMillis(10);
+        kynoplanGnssOnButton(true, Time::getMillis());
+        Time::advanceTestMillis(HOLD_TICK_MS);
+        kynoplanGnssOnButton(true, Time::getMillis());
+        Time::advanceTestMillis(10);
+        kynoplanGnssOnButton(false, Time::getMillis());
+        Time::advanceTestMillis(10);
+        if (queued) {
+            SecureMessage m = client->msgOf(kynoplan_gnss_v1_SecureMessage_start_stream_tag);
+            m.body.start_stream.requested_period_ms = 1000;
+            writePacket(*ble, port300Packet(client->seal(m)));
+            TEST_ASSERT_EQUAL_UINT32(1, kpModule->mailboxDepthForTest());
+        }
+        Time::advanceTestMillis(RELEASE_DEBOUNCE_MS);
+        TEST_ASSERT_FALSE(kynoplanGnssOnButton(false, Time::getMillis()));
+        TEST_ASSERT_EQUAL_UINT32(0, kpModule->mailboxDepthForTest());
+        TEST_ASSERT_EQUAL_MESSAGE(!queued, kpModule->linkDroppedForTest(), queued ? "the stream came first" : "control");
+        if (queued) {
+            runModule();
+            TEST_ASSERT_EQUAL_UINT32(kynoplan_gnss_v1_SecureMessage_stream_status_tag, client->open(deviceRecv()).which_body);
+            client->secureRequest(client->msgOf(kynoplan_gnss_v1_SecureMessage_stop_stream_tag));
+        }
+    }
 }
 
 // A BLE stack with one bonded phone A (IRK A); the link shows an RPA that is A's or a stranger's.
@@ -2434,8 +2494,8 @@ struct ReleasedPeerStack : kynoplan::BleBondAccess {
     }
 };
 
-/// Phone A in a session on the link; a HOLD releases it; the drop drains; A's link closes. The bond is read at the HOLD
-/// tick, from the button tap (main loop), never on the BLE task's ingress path.
+/// Phone A in a session on the link; a HOLD releases it; the drop drains; A's link closes. The bond is read when the
+/// HOLD is let go, from the button tap (main loop), never on the BLE task's ingress path.
 static void releaseBondedPhoneA(ReleasedPeerStack &stack)
 {
     KynoPlanGnssModule::bondAccessForTest_ = &stack;
@@ -2445,8 +2505,10 @@ static void releaseBondedPhoneA(ReleasedPeerStack &stack)
     kynoplanGnssOnButton(true, t);
     TEST_ASSERT_EQUAL_INT(0, stack.loads);
     kynoplanGnssOnButton(true, t + HOLD_TICK_MS);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(1, stack.loads, "the bond is read at the HOLD tick, in the button tap");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, stack.loads, "no bond read at the tick");
     kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10);
+    kynoplanGnssOnButton(false, t + HOLD_TICK_MS + 10 + RELEASE_DEBOUNCE_MS);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, stack.loads, "the bond is read at the release, in the button tap");
     TEST_ASSERT_TRUE(kpModule->linkDroppedForTest());
     runModule();
     pump(*ble); // SessionEnded{RELEASED_BY_BUTTON}
@@ -3244,7 +3306,7 @@ static void runEndToEnd(Needles *needles)
     // The releasing HOLD: SessionEnded{RELEASED_BY_BUTTON} drains, then the link drops.
     const uint32_t dropsBefore = KynoPlanGnssModule::physicalDropsForTest_;
     TEST_ASSERT_FALSE(holdButton());
-    const uint32_t tHold = Time::getMillis() - 10 - RELEASE_DEBOUNCE_MS; // the tick (holdButton()'s release came after)
+    const uint32_t tHold = Time::getMillis(); // holdButton()'s confirmed release, where the HOLD acts
     TEST_ASSERT_TRUE_MESSAGE(kpModule->linkDroppedForTest(), "rule 3: the HOLD releases A's link");
     runModule();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(dropsBefore, KynoPlanGnssModule::physicalDropsForTest_, "drain first");
@@ -3332,8 +3394,8 @@ static void runEndToEnd(Needles *needles)
 // crypto on both ends and the Bluefruit-like stack of E2eStack (fresh RPAs, IRK resolution, bonds): runEndToEnd(). Why:
 // every stage suite pins one rule in isolation; this is the one place where they must compose - the device key a phone
 // pins at INITIAL signs its later handshakes, rule 2 holds the HOLD back only while the stream runs, the release opens
-// the window at the HOLD tick, the window admits B and drops an unauthenticated link at +30 000 exactly, refuses A by its
-// resolved RPA and by its key, and ends at +120 000; port 300 never reaches the serial PhoneAPI or the radio. Kills a
+// the window when the HOLD is let go, the window admits B and drops an unauthenticated link at +30 000 exactly, refuses
+// A by its resolved RPA and by its key, and ends at +120 000; port 300 never reaches the serial PhoneAPI or the radio. Kills a
 // window that is not enforced (no admission, no peer or key refusal), a HOLD that releases a streaming link, a release
 // without SessionEnded or without the drain, a handshake that the pinned key does not verify, and any port-300 leak.
 void test_e2e_enroll_handshake_stream_release_and_handover(void)
@@ -3634,6 +3696,8 @@ void setup()
     RUN_TEST(test_take_for_phone_allocates_nothing_on_the_ble_task);
     RUN_TEST(test_send_with_packet_pool_dry_queues_nothing);
     RUN_TEST(test_hold_release_drains_cancelled_then_drops_the_link);
+    RUN_TEST(test_press_held_for_the_shutdown_is_never_owned_and_keeps_the_link);
+    RUN_TEST(test_frame_queued_before_the_confirmed_release_is_handled_first);
     RUN_TEST(test_core_portnums_only_answers_rebroadcast_mode);
     RUN_TEST(test_known_only_answers_capabilities_and_handshake);
     RUN_TEST(test_deferred_delivery_keeps_the_ingress_link_generation);

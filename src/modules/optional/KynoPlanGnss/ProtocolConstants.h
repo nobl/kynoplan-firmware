@@ -69,7 +69,8 @@ constexpr uint32_t REQUEST_TIMEOUT_MS = 2000;
 constexpr uint32_t REQUEST_RETRIES = 3;
 
 // Enrollment hold and haptic signals (6.2): no LED
-constexpr uint32_t HOLD_TICK_MS = 1000;            // the HOLD is recognised at this tick, while still pressed
+constexpr uint32_t HOLD_TICK_MS = 1000;            // the haptic tick, while still pressed: a commit acts here
+constexpr uint32_t HOLD_MAX_MS = 2000;             // let go before this: a releasing HOLD; from here on it is a shutdown press
 constexpr uint32_t ENROLL_TRANSACTION_MS = 120000; // 6.2, 10.4: deadline timer from the Begin
 constexpr uint32_t SUCCESS_SECOND_PULSE_MS = 300;  // default: offset of the second short haptic pulse
 constexpr uint32_t FAILURE_SECOND_PULSE_MS = 1000; // default: offset of the second long haptic pulse

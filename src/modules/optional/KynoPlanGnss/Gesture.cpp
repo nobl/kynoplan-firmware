@@ -6,10 +6,18 @@
 namespace kynoplan
 {
 
+void Gesture::endPress()
+{
+    pressed_ = false;
+    releasing_ = false;
+    letGo_ = ticked_ && releasedAtMs_ - pressedAtMs_ < HOLD_MAX_MS; // unsigned: wrap-safe
+}
+
 Gesture::Event Gesture::sample(bool pressed, uint32_t nowMs)
 {
+    letGo_ = false;
     if (pressed && pressed_ && releasing_ && nowMs - releasedAtMs_ >= RELEASE_DEBOUNCE_MS)
-        pressed_ = false; // the release lasted, unsampled: this is a new press
+        endPress(); // the release lasted, unsampled: this is a new press
     if (pressed && !pressed_) {
         pressed_ = true;
         releasing_ = false;
@@ -33,8 +41,7 @@ Gesture::Event Gesture::sample(bool pressed, uint32_t nowMs)
     }
     if (nowMs - releasedAtMs_ < RELEASE_DEBOUNCE_MS)
         return Event::NONE;
-    pressed_ = false;
-    releasing_ = false;
+    endPress();
     return Event::RELEASE;
 }
 
